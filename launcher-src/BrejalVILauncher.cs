@@ -1,0 +1,1397 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Windows.Forms;
+
+namespace BrejalVILauncher
+{
+    internal static class Program
+    {
+        [STAThread]
+        private static void Main()
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new MainForm());
+        }
+    }
+
+    internal static class Native
+    {
+        public const int WM_NCLBUTTONDOWN = 0xA1;
+        public const int HTCAPTION = 0x2;
+        public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        public const int DWMWCP_ROUND = 2;
+
+        [DllImport("user32.dll")]
+        public static extern bool ReleaseCapture();
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr SendMessage(IntPtr hWnd, int msg, int wParam, int lParam);
+
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+    }
+
+    internal sealed class RoundedPanel : Panel
+    {
+        public int Radius { get; set; }
+        public Color FillColor { get; set; }
+        public Color FillColor2 { get; set; }
+        public Color BorderColor { get; set; }
+        public int BorderWidth { get; set; }
+
+        public RoundedPanel()
+        {
+            DoubleBuffered = true;
+            Radius = 14;
+            FillColor = Color.FromArgb(20, 23, 33);
+            FillColor2 = Color.Empty;
+            BorderColor = Color.FromArgb(39, 45, 64);
+            BorderWidth = 1;
+            BackColor = Color.Transparent;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            using (var path = Gfx.RoundedRect(rect, Radius))
+            {
+                if (FillColor2 != Color.Empty)
+                {
+                    using (var brush = new LinearGradientBrush(ClientRectangle, FillColor, FillColor2, 22f))
+                        e.Graphics.FillPath(brush, path);
+                }
+                else
+                {
+                    using (var brush = new SolidBrush(FillColor))
+                        e.Graphics.FillPath(brush, path);
+                }
+                if (BorderWidth > 0 && BorderColor != Color.Transparent)
+                {
+                    using (var pen = new Pen(BorderColor, BorderWidth))
+                        e.Graphics.DrawPath(pen, path);
+                }
+            }
+            base.OnPaint(e);
+        }
+    }
+
+    internal sealed class ModernButton : Control
+    {
+        public int Radius { get; set; }
+        public Color NormalColor { get; set; }
+        public Color NormalColor2 { get; set; }
+        public Color HoverColor { get; set; }
+        public Color BorderCol { get; set; }
+        public bool IsActive { get; set; }
+
+        private bool _hover;
+        private bool _down;
+
+        public ModernButton()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.UserPaint | ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
+            ForeColor = Color.White;
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+            Radius = 10;
+            NormalColor = Color.FromArgb(30, 35, 50);
+            NormalColor2 = Color.Empty;
+            HoverColor = Color.FromArgb(42, 49, 69);
+            BorderCol = Color.FromArgb(50, 58, 82);
+            Cursor = Cursors.Hand;
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hover = false; _down = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { _down = true; Invalidate(); } base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { _down = false; Invalidate(); base.OnMouseUp(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            e.Graphics.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+            var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            using (var path = Gfx.RoundedRect(rect, Radius))
+            {
+                Color c1 = _down ? ControlPaint.Dark(HoverColor, 0.08f)
+                         : (_hover ? HoverColor : NormalColor);
+
+                if (!_hover && !_down && NormalColor2 != Color.Empty)
+                {
+                    using (var brush = new LinearGradientBrush(ClientRectangle, NormalColor, NormalColor2, 0f))
+                        e.Graphics.FillPath(brush, path);
+                }
+                else
+                {
+                    using (var brush = new SolidBrush(c1))
+                        e.Graphics.FillPath(brush, path);
+                }
+
+                if (BorderCol != Color.Transparent)
+                {
+                    using (var pen = new Pen(IsActive ? Color.FromArgb(148, 120, 255) : BorderCol, 1))
+                        e.Graphics.DrawPath(pen, path);
+                }
+            }
+
+            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, ForeColor,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    internal sealed class LogoBox : Control
+    {
+        public Image LogoImage { get; set; }
+        public int Radius { get; set; }
+
+        public LogoBox()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.UserPaint | ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
+            Radius = 18;
+            Cursor = Cursors.Default;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            e.Graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            var rect = new RectangleF(1f, 1f, Width - 2f, Height - 2f);
+
+            using (var path = Gfx.RoundedRect(rect, Radius))
+            {
+                if (LogoImage != null)
+                {
+                    float scale = Math.Min((float)Width / LogoImage.Width, (float)Height / LogoImage.Height);
+                    float dw = LogoImage.Width * scale;
+                    float dh = LogoImage.Height * scale;
+                    e.Graphics.DrawImage(LogoImage, (Width - dw) / 2f, (Height - dh) / 2f, dw, dh);
+                }
+                else
+                {
+                    using (var brush = new LinearGradientBrush(ClientRectangle, Color.FromArgb(124, 92, 255), Color.FromArgb(56, 189, 248), 135f))
+                        e.Graphics.FillPath(brush, path);
+                    using (var pen = new Pen(Color.FromArgb(140, 255, 255, 255), 1.2f))
+                        e.Graphics.DrawPath(pen, path);
+                    using (var font = new Font("Segoe UI", Height * 0.27f, FontStyle.Bold))
+                    {
+                        TextRenderer.DrawText(e.Graphics, "BVI", font, ClientRectangle, Color.White,
+                            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                    }
+                }
+            }
+        }
+    }
+
+    internal static class Gfx
+    {
+        public static GraphicsPath RoundedRect(RectangleF r, float radius)
+        {
+            float d = radius * 2f;
+            var path = new GraphicsPath();
+            if (radius <= 0f) { path.AddRectangle(r); return path; }
+            path.AddArc(r.X, r.Y, d, d, 180, 90);
+            path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+    }
+
+    internal sealed class MainForm : Form
+    {
+        private readonly string _rootDir;
+        private readonly string _launcherSrcDir;
+        private readonly string _settingsFile;
+
+        // Navigation
+        private ModernButton _tabHome;
+        private ModernButton _tabGraphics;
+        private ModernButton _tabTools;
+        private Panel _pageHome;
+        private Panel _pageGraphics;
+        private Panel _pageTools;
+
+        // Logo & Header
+        private LogoBox _logoHero;
+        private LogoBox _logoMini;
+        private Label _lblExeStatus;
+        private Label _lblProfileSummary;
+        private Label _lblFooter;
+
+        // Controls
+        private TextBox _txtGameDir;
+        private ComboBox _cmbUpscaler;
+        private ComboBox _cmbFg;
+        private ComboBox _cmbConsole;
+        private ComboBox _cmbFps;
+        private ComboBox _cmbAniso;
+        private NumericUpDown _numStream;
+        private NumericUpDown _numCard;
+        private CheckBox _chkShaderExtra;
+        private CheckBox _chkAmdShaderOpt;
+        private CheckBox _chkMeasure;
+        private CheckBox _chkSkipIntro;
+
+        // Stats
+        private Label _lblStatFps;
+        private Label _lblStatP50;
+        private Label _lblStatVram;
+        private Label _lblStatRam;
+        private Label _lblStatMeta;
+
+        // Palette
+        private static readonly Color BgDark = Color.FromArgb(11, 13, 19);
+        private static readonly Color HeaderDark = Color.FromArgb(16, 18, 28);
+        private static readonly Color CardBg = Color.FromArgb(19, 22, 32);
+        private static readonly Color CardBg2 = Color.FromArgb(24, 21, 40);
+        private static readonly Color CardBorder = Color.FromArgb(39, 45, 64);
+        private static readonly Color InputBg = Color.FromArgb(28, 32, 46);
+        private static readonly Color TextPrimary = Color.FromArgb(244, 246, 251);
+        private static readonly Color TextMuted = Color.FromArgb(148, 163, 184);
+        private static readonly Color Accent = Color.FromArgb(124, 92, 255);
+        private static readonly Color AccentHover = Color.FromArgb(140, 112, 255);
+        private static readonly Color CyanAccent = Color.FromArgb(56, 189, 248);
+        private static readonly Color PlayGreen1 = Color.FromArgb(22, 199, 108);
+        private static readonly Color PlayGreen2 = Color.FromArgb(16, 163, 127);
+        private static readonly Color PlayGreenHover = Color.FromArgb(34, 216, 124);
+        private static readonly Color WarnAmber = Color.FromArgb(251, 191, 36);
+
+        private sealed class OptionItem
+        {
+            public string Value { get; private set; }
+            public string Label { get; private set; }
+            public OptionItem(string value, string label) { Value = value; Label = label; }
+            public override string ToString() { return Label; }
+        }
+
+        public MainForm()
+        {
+            _rootDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+            _launcherSrcDir = Path.Combine(_rootDir, "launcher-src");
+            _settingsFile = Path.Combine(_rootDir, "launcher-settings.ini");
+
+            Text = "BrejalVI Beta 0.1";
+            ClientSize = new Size(860, 560);
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.CenterScreen;
+            BackColor = BgDark;
+            ForeColor = TextPrimary;
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
+            DoubleBuffered = true;
+
+            BuildChrome();
+            BuildHomePage();
+            BuildGraphicsPage();
+            BuildToolsPage();
+
+            LoadSettings();
+            LoadLogo();
+            RefreshExeStatus();
+            RefreshLatestMetrics();
+            UpdateProfileSummary();
+            SwitchTab(0);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            try
+            {
+                int val = Native.DWMWCP_ROUND;
+                Native.DwmSetWindowAttribute(Handle, Native.DWMWA_WINDOW_CORNER_PREFERENCE, ref val, sizeof(int));
+            }
+            catch { /* Windows 10 fallback */ }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            using (var pen = new Pen(Color.FromArgb(46, 52, 74), 1))
+                e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+            using (var lg = new LinearGradientBrush(new Rectangle(0, 0, Width, 3), Color.FromArgb(255, 68, 152), Color.FromArgb(34, 211, 238), 0f))
+                e.Graphics.FillRectangle(lg, 0, 0, Width, 3);
+        }
+
+        private void DragWindow(object sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                Native.ReleaseCapture();
+                Native.SendMessage(Handle, Native.WM_NCLBUTTONDOWN, Native.HTCAPTION, 0);
+            }
+        }
+
+        private void BuildChrome()
+        {
+            // Top bar
+            var topBar = new Panel { Location = new Point(1, 2), Size = new Size(Width - 2, 58), BackColor = HeaderDark };
+            topBar.MouseDown += DragWindow;
+
+            _logoMini = new LogoBox { Location = new Point(16, 10), Size = new Size(106, 39), Radius = 0 };
+            _logoMini.MouseDown += DragWindow;
+            topBar.Controls.Add(_logoMini);
+
+            var badge = new RoundedPanel
+            {
+                Location = new Point(128, 20),
+                Size = new Size(44, 20),
+                Radius = 6,
+                FillColor = Color.FromArgb(220, 56, 138),
+                FillColor2 = Accent,
+                BorderWidth = 0
+            };
+            badge.Controls.Add(new Label
+            {
+                Text = "BETA",
+                Font = new Font("Segoe UI", 7.3f, FontStyle.Bold),
+                ForeColor = Color.White,
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleCenter,
+                BackColor = Color.Transparent
+            });
+            topBar.Controls.Add(badge);
+
+            // Nav tabs
+            _tabHome = CreateNavButton("Início", 232, 13, 94);
+            _tabGraphics = CreateNavButton("Gráficos", 332, 13, 102);
+            _tabTools = CreateNavButton("Ferramentas", 440, 13, 114);
+            _tabHome.Click += (s, e) => SwitchTab(0);
+            _tabGraphics.Click += (s, e) => SwitchTab(1);
+            _tabTools.Click += (s, e) => SwitchTab(2);
+            topBar.Controls.AddRange(new Control[] { _tabHome, _tabGraphics, _tabTools });
+
+            // Window controls
+            var btnMin = new ModernButton
+            {
+                Text = "—",
+                Location = new Point(Width - 88, 14),
+                Size = new Size(34, 30),
+                Radius = 8,
+                NormalColor = Color.Transparent,
+                HoverColor = Color.FromArgb(40, 46, 66),
+                BorderCol = Color.Transparent
+            };
+            btnMin.Click += (s, e) => WindowState = FormWindowState.Minimized;
+            topBar.Controls.Add(btnMin);
+
+            var btnClose = new ModernButton
+            {
+                Text = "✕",
+                Location = new Point(Width - 48, 14),
+                Size = new Size(34, 30),
+                Radius = 8,
+                NormalColor = Color.Transparent,
+                HoverColor = Color.FromArgb(220, 53, 69),
+                BorderCol = Color.Transparent
+            };
+            btnClose.Click += (s, e) => { SaveSettings(); Close(); };
+            topBar.Controls.Add(btnClose);
+
+            var sep = new Panel { Location = new Point(0, 57), Size = new Size(Width - 2, 1), BackColor = CardBorder };
+            topBar.Controls.Add(sep);
+            Controls.Add(topBar);
+
+            // Footer
+            _lblFooter = new Label
+            {
+                Text = "F9: painel de desempenho   •   F10: menu gráfico no jogo   •   Alt+Enter: tela cheia",
+                Font = new Font("Segoe UI", 8f),
+                ForeColor = TextMuted,
+                TextAlign = ContentAlignment.MiddleCenter,
+                Size = new Size(Width - 48, 22),
+                Location = new Point(24, Height - 28)
+            };
+            Controls.Add(_lblFooter);
+        }
+
+        private ModernButton CreateNavButton(string text, int x, int y, int w)
+        {
+            return new ModernButton
+            {
+                Text = text,
+                Location = new Point(x, y),
+                Size = new Size(w, 32),
+                Radius = 9,
+                Font = new Font("Segoe UI", 9.2f, FontStyle.Bold),
+                NormalColor = Color.Transparent,
+                HoverColor = Color.FromArgb(34, 40, 58),
+                BorderCol = Color.Transparent,
+                ForeColor = TextMuted
+            };
+        }
+
+        private void SwitchTab(int index)
+        {
+            _pageHome.Visible = (index == 0);
+            _pageGraphics.Visible = (index == 1);
+            _pageTools.Visible = (index == 2);
+
+            ModernButton[] tabs = { _tabHome, _tabGraphics, _tabTools };
+            for (int i = 0; i < tabs.Length; i++)
+            {
+                bool active = (i == index);
+                tabs[i].IsActive = active;
+                tabs[i].NormalColor = active ? Color.FromArgb(36, 30, 62) : Color.Transparent;
+                tabs[i].BorderCol = active ? Accent : Color.Transparent;
+                tabs[i].ForeColor = active ? TextPrimary : TextMuted;
+                tabs[i].Invalidate();
+            }
+            UpdateProfileSummary();
+        }
+
+        private void BuildHomePage()
+        {
+            _pageHome = new Panel { Location = new Point(24, 76), Size = new Size(812, 448), BackColor = Color.Transparent };
+
+            // Hero Card (Vice City subtle gradient glow)
+            var hero = new RoundedPanel
+            {
+                Location = new Point(0, 0),
+                Size = new Size(812, 186),
+                Radius = 18,
+                FillColor = Color.FromArgb(30, 16, 38),
+                FillColor2 = Color.FromArgb(14, 24, 42),
+                BorderColor = Color.FromArgb(92, 54, 126)
+            };
+
+            _logoHero = new LogoBox { Location = new Point(26, 28), Size = new Size(344, 128), Radius = 0 };
+            hero.Controls.Add(_logoHero);
+
+            var lblHeroTitle = new Label
+            {
+                Text = "BETA 0.1  •  WINDOWS PORT",
+                Font = new Font("Segoe UI", 10.5f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(255, 118, 178),
+                AutoSize = true,
+                Location = new Point(394, 34),
+                BackColor = Color.Transparent
+            };
+            hero.Controls.Add(lblHeroTitle);
+
+            var lblHeroSub = new Label
+            {
+                Text = "Xbox Series → Windows  •  Otimizado para AMD RX 7600",
+                Font = new Font("Segoe UI", 9.8f),
+                ForeColor = TextMuted,
+                AutoSize = true,
+                Location = new Point(394, 64),
+                BackColor = Color.Transparent
+            };
+            hero.Controls.Add(lblHeroSub);
+
+            _lblProfileSummary = new Label
+            {
+                Text = "FSR 4 Ultra Quality  •  XeSS FG 2x + XeLL  •  Series S  •  16x AF  •  Shader-Extra 10/10",
+                Font = new Font("Segoe UI", 8.6f, FontStyle.Bold),
+                ForeColor = CyanAccent,
+                AutoSize = false,
+                Size = new Size(394, 24),
+                Location = new Point(394, 96),
+                BackColor = Color.Transparent
+            };
+            hero.Controls.Add(_lblProfileSummary);
+
+            _lblExeStatus = new Label
+            {
+                Text = "verificando...",
+                Font = new Font("Segoe UI", 8.8f, FontStyle.Bold),
+                ForeColor = PlayGreen1,
+                AutoSize = false,
+                Size = new Size(394, 22),
+                Location = new Point(394, 134),
+                BackColor = Color.Transparent
+            };
+            hero.Controls.Add(_lblExeStatus);
+
+            _pageHome.Controls.Add(hero);
+
+            // KPI Row (4 cards)
+            int kw = 191, gap = 16, ky = 204;
+            _lblStatFps = CreateKpiCard(_pageHome, 0, ky, kw, 98, "FPS MÉDIO (BASE)", "-", PlayGreen1);
+            _lblStatP50 = CreateKpiCard(_pageHome, kw + gap, ky, kw, 98, "FPS MEDIANO (p50)", "-", CyanAccent);
+            _lblStatVram = CreateKpiCard(_pageHome, (kw + gap) * 2, ky, kw, 98, "VRAM PICO", "-", TextPrimary);
+            _lblStatRam = CreateKpiCard(_pageHome, (kw + gap) * 3, ky, kw, 98, "RAM COMMIT PICO", "-", TextPrimary);
+
+            _lblStatMeta = new Label
+            {
+                Text = "Última sessão: carregando...",
+                Font = new Font("Segoe UI", 8.5f),
+                ForeColor = TextMuted,
+                Location = new Point(4, 310),
+                Size = new Size(640, 20)
+            };
+            _pageHome.Controls.Add(_lblStatMeta);
+
+            var btnRefresh = new ModernButton
+            {
+                Text = "Atualizar Métricas",
+                Location = new Point(664, 306),
+                Size = new Size(148, 28),
+                Radius = 8,
+                Font = new Font("Segoe UI", 8.2f, FontStyle.Bold),
+                NormalColor = CardBg,
+                HoverColor = InputBg,
+                BorderCol = CardBorder,
+                ForeColor = TextMuted
+            };
+            btnRefresh.Click += (s, e) => { RefreshExeStatus(); RefreshLatestMetrics(); };
+            _pageHome.Controls.Add(btnRefresh);
+
+            // Bottom Launch Bar
+            var launchCard = new RoundedPanel
+            {
+                Location = new Point(0, 344),
+                Size = new Size(812, 96),
+                Radius = 16,
+                FillColor = CardBg,
+                BorderColor = CardBorder
+            };
+
+            launchCard.Controls.Add(new Label
+            {
+                Text = "PASTA DO JOGO",
+                Font = new Font("Segoe UI", 7.6f, FontStyle.Bold),
+                ForeColor = Accent,
+                AutoSize = true,
+                Location = new Point(18, 14),
+                BackColor = Color.Transparent
+            });
+
+            _txtGameDir = new TextBox
+            {
+                Location = new Point(18, 38),
+                Size = new Size(444, 28),
+                BackColor = InputBg,
+                ForeColor = TextPrimary,
+                BorderStyle = BorderStyle.FixedSingle,
+                Font = new Font("Segoe UI", 9.5f),
+                Text = ""
+            };
+            launchCard.Controls.Add(_txtGameDir);
+
+            var btnBrowse = new ModernButton
+            {
+                Text = "Procurar",
+                Location = new Point(472, 35),
+                Size = new Size(92, 32),
+                Radius = 9,
+                Font = new Font("Segoe UI", 8.8f, FontStyle.Bold),
+                NormalColor = InputBg,
+                HoverColor = Color.FromArgb(42, 48, 68),
+                BorderCol = CardBorder
+            };
+            btnBrowse.Click += (s, e) =>
+            {
+                using (var dlg = new FolderBrowserDialog { Description = "Selecione a pasta que contem game_scarlett_master.exe", SelectedPath = _txtGameDir.Text })
+                {
+                    if (dlg.ShowDialog() == DialogResult.OK) _txtGameDir.Text = dlg.SelectedPath;
+                }
+            };
+            launchCard.Controls.Add(btnBrowse);
+
+            var btnPlay = new ModernButton
+            {
+                Text = "▶   JOGAR",
+                Location = new Point(580, 20),
+                Size = new Size(214, 56),
+                Radius = 14,
+                Font = new Font("Segoe UI", 14f, FontStyle.Bold),
+                NormalColor = PlayGreen1,
+                NormalColor2 = PlayGreen2,
+                HoverColor = PlayGreenHover,
+                BorderCol = Color.Transparent,
+                ForeColor = Color.White
+            };
+            btnPlay.Click += (s, e) => LaunchGame();
+            launchCard.Controls.Add(btnPlay);
+
+            _pageHome.Controls.Add(launchCard);
+            Controls.Add(_pageHome);
+        }
+
+        private Label CreateKpiCard(Control parent, int x, int y, int w, int h, string title, string value, Color valColor)
+        {
+            var card = new RoundedPanel { Location = new Point(x, y), Size = new Size(w, h), Radius = 14, FillColor = CardBg, BorderColor = CardBorder };
+            card.Controls.Add(new Label
+            {
+                Text = title,
+                Font = new Font("Segoe UI", 7.3f, FontStyle.Bold),
+                ForeColor = TextMuted,
+                Location = new Point(16, 16),
+                Size = new Size(w - 32, 16),
+                BackColor = Color.Transparent
+            });
+            var lblVal = new Label
+            {
+                Text = value,
+                Font = new Font("Segoe UI", 21f, FontStyle.Bold),
+                ForeColor = valColor,
+                Location = new Point(14, 38),
+                Size = new Size(w - 28, 42),
+                BackColor = Color.Transparent
+            };
+            card.Controls.Add(lblVal);
+            parent.Controls.Add(card);
+            return lblVal;
+        }
+
+        private void BuildGraphicsPage()
+        {
+            _pageGraphics = new Panel { Location = new Point(24, 76), Size = new Size(812, 448), BackColor = Color.Transparent, Visible = false };
+
+            // Quick Quality Presets strip
+            var presetBar = new RoundedPanel { Location = new Point(0, 0), Size = new Size(812, 54), Radius = 14, FillColor = CardBg, BorderColor = CardBorder };
+            presetBar.Controls.Add(new Label
+            {
+                Text = "PERFIL RÁPIDO",
+                Font = new Font("Segoe UI", 8f, FontStyle.Bold),
+                ForeColor = Accent,
+                AutoSize = true,
+                Location = new Point(18, 19),
+                BackColor = Color.Transparent
+            });
+
+            var btnPresetFps = CreatePresetButton("Max FPS", 124, 10, 138, CyanAccent);
+            btnPresetFps.Click += (s, e) => ApplyQualityPreset("max-fps");
+            var btnPresetBal = CreatePresetButton("Equilibrado", 272, 10, 148, PlayGreen1);
+            btnPresetBal.Click += (s, e) => ApplyQualityPreset("balanced");
+            var btnPresetHigh = CreatePresetButton("Visual Alto", 430, 10, 148, Accent);
+            btnPresetHigh.Click += (s, e) => ApplyQualityPreset("high-visual");
+            presetBar.Controls.AddRange(new Control[] { btnPresetFps, btnPresetBal, btnPresetHigh });
+
+            presetBar.Controls.Add(new Label
+            {
+                Text = "Aplica settings.ini + opções abaixo",
+                Font = new Font("Segoe UI", 8f),
+                ForeColor = TextMuted,
+                Location = new Point(590, 18),
+                Size = new Size(206, 20),
+                TextAlign = ContentAlignment.MiddleRight,
+                BackColor = Color.Transparent
+            });
+            _pageGraphics.Controls.Add(presetBar);
+
+            var cardLeft = new RoundedPanel { Location = new Point(0, 66), Size = new Size(462, 294), Radius = 16, FillColor = CardBg, BorderColor = CardBorder };
+            cardLeft.Controls.Add(CreateSectionTitle("RENDERIZAÇÃO & UPSCALING", 20, 14));
+
+            int y = 44;
+            AddComboRow(cardLeft, "Upscaler:", y, out _cmbUpscaler, new[]
+            {
+                new OptionItem("fsr4-ultraq", "FSR 4 — Ultra Quality (0.77x)"),
+                new OptionItem("fsr4-85", "FSR 4 — 0.85x (1632×918 → 1080p)"),
+                new OptionItem("fsr4-quality", "FSR 4 — Quality (+FPS)"),
+                new OptionItem("fsr4-native", "FSR 4 — Native AA (1080p real)"),
+                new OptionItem("xbox-native", "Xbox Nativo (TAA original)"),
+                new OptionItem("fsr3-quality", "FSR 3.1 — Quality")
+            }); y += 46;
+
+            AddComboRow(cardLeft, "Frame Gen:", y, out _cmbFg, new[]
+            {
+                new OptionItem("xess-fg", "Intel XeSS FG 2x + XeLL (campeão)"),
+                new OptionItem("amd-proxy", "AMD FSR FG Swapchain"),
+                new OptionItem("off", "Desligado (sem FG)")
+            }); y += 46;
+
+            AddComboRow(cardLeft, "Console:", y, out _cmbConsole, new[]
+            {
+                new OptionItem("series-s", "Xbox Series S (seguro 8 GB)"),
+                new OptionItem("series-x", "Xbox Series X (experimental 1080p)")
+            }); y += 46;
+
+            AddComboRow(cardLeft, "FPS base:", y, out _cmbFps, new[]
+            {
+                new OptionItem("30", "30 FPS (~60 mostrados com FG 2x)"),
+                new OptionItem("40", "40 FPS"),
+                new OptionItem("60", "60 FPS (destravado)")
+            }); y += 46;
+
+            AddComboRow(cardLeft, "Anisotropia:", y, out _cmbAniso, new[]
+            {
+                new OptionItem("16", "16x (texturas nítidas, custo quase zero)"),
+                new OptionItem("8", "8x"),
+                new OptionItem("4", "4x"),
+                new OptionItem("title", "Padrão do jogo")
+            });
+
+            _pageGraphics.Controls.Add(cardLeft);
+
+            var cardRight = new RoundedPanel { Location = new Point(480, 66), Size = new Size(332, 294), Radius = 16, FillColor = CardBg, BorderColor = CardBorder };
+            cardRight.Controls.Add(CreateSectionTitle("MEMÓRIA & SHADERS", 20, 14));
+
+            cardRight.Controls.Add(CreateFieldLabel("Stream Budget (MB):", 20, 46));
+            _numStream = CreateNumeric(192, 42, 118, 1000, 6236, 2200, 100);
+            cardRight.Controls.Add(_numStream);
+
+            cardRight.Controls.Add(CreateFieldLabel("Card Budget (MB):", 20, 86));
+            _numCard = CreateNumeric(192, 82, 118, 3000, 16384, 6800, 100);
+            cardRight.Controls.Add(_numCard);
+
+            _chkShaderExtra = CreateCheck("Shader-Extra (10/10 passes c/ LICM)", 20, 122, true);
+            _chkAmdShaderOpt = CreateCheck("Leituras avançadas (Beta 0.1)", 20, 152, true);
+            _chkSkipIntro = CreateCheck("Pular vídeo de introdução", 20, 182, true);
+            _chkMeasure = CreateCheck("Medir tempo por shader (CSV)", 20, 212, false);
+
+            cardRight.Controls.AddRange(new Control[] { _chkShaderExtra, _chkAmdShaderOpt, _chkSkipIntro, _chkMeasure });
+
+            cardRight.Controls.Add(new Label
+            {
+                Text = "Perfil campeão (27–29 FPS base / ~54–58 c/ XeSS FG). Usa cache-shader-amd-opt\\ isolado.",
+                Font = new Font("Segoe UI", 8.0f),
+                ForeColor = TextMuted,
+                Location = new Point(20, 242),
+                Size = new Size(292, 42),
+                BackColor = Color.Transparent
+            });
+
+            _pageGraphics.Controls.Add(cardRight);
+
+            // Save + Play bar
+            var bar = new RoundedPanel { Location = new Point(0, 372), Size = new Size(812, 68), Radius = 16, FillColor = CardBg, BorderColor = CardBorder };
+            var btnSave = new ModernButton
+            {
+                Text = "Salvar Configurações",
+                Location = new Point(18, 15),
+                Size = new Size(192, 38),
+                Radius = 10,
+                NormalColor = Color.FromArgb(46, 38, 80),
+                HoverColor = AccentHover,
+                BorderCol = Accent
+            };
+            btnSave.Click += (s, e) => { SaveSettings(); UpdateProfileSummary(); _lblFooter.Text = "Configurações salvas em launcher-settings.ini!"; };
+            bar.Controls.Add(btnSave);
+
+            var btnPlay2 = new ModernButton
+            {
+                Text = "▶   SALVAR E JOGAR",
+                Location = new Point(564, 13),
+                Size = new Size(230, 42),
+                Radius = 11,
+                Font = new Font("Segoe UI", 11.5f, FontStyle.Bold),
+                NormalColor = PlayGreen1,
+                NormalColor2 = PlayGreen2,
+                HoverColor = PlayGreenHover,
+                BorderCol = Color.Transparent
+            };
+            btnPlay2.Click += (s, e) => LaunchGame();
+            bar.Controls.Add(btnPlay2);
+
+            _pageGraphics.Controls.Add(bar);
+            Controls.Add(_pageGraphics);
+        }
+
+        private ModernButton CreatePresetButton(string text, int x, int y, int w, Color border)
+        {
+            return new ModernButton
+            {
+                Text = text,
+                Location = new Point(x, y),
+                Size = new Size(w, 34),
+                Radius = 9,
+                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+                NormalColor = Color.FromArgb(29, 34, 50),
+                HoverColor = Color.FromArgb(44, 50, 74),
+                BorderCol = border,
+                ForeColor = TextPrimary
+            };
+        }
+
+        private void ApplyQualityPreset(string id)
+        {
+            var patch = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            patch["vrs_enabled"] = "off";
+            patch["tree_tessellation_enabled"] = "off";
+            patch["vignette"] = "off";
+            patch["film_grain"] = "off";
+            patch["lens_flares"] = "off";
+            patch["depth_of_field"] = "off";
+            patch["heat_haze"] = "off";
+            patch["motion_blur"] = "off";
+            patch["rt_dynamic_shadows"] = "off";
+            patch["shadow_particle_shadows"] = "off";
+            patch["shadow_soft_shadows"] = "low";
+            patch["shadow_alpha_shadow_quality"] = "low";
+            patch["volumetrics_quality"] = "low";
+            patch["volumetrics_lighting_quality"] = "low";
+            patch["water_lighting_quality"] = "low";
+            patch["water_simulation_quality"] = "low";
+            patch["water_surface_wave_sim_quality"] = "low";
+
+            string label;
+            switch (id)
+            {
+                case "max-fps":
+                    SetSelected(_cmbUpscaler, "fsr4-quality");
+                    SetSelected(_cmbFg, "xess-fg");
+                    SetSelected(_cmbConsole, "series-s");
+                    SetSelected(_cmbFps, "30");
+                    SetSelected(_cmbAniso, "16");
+                    _chkShaderExtra.Checked = true;
+                    _chkAmdShaderOpt.Checked = true;
+                    patch["texture_distance_all"] = "1";
+                    patch["tree_quality"] = "low";
+                    patch["imposter_quality"] = "low";
+                    patch["vehicle_texture_limit"] = "medium";
+                    patch["weapon_texture_limit"] = "medium";
+                    patch["alpha_transmission"] = "medium";
+                    patch["decal_quality"] = "medium";
+                    patch["object_detail_distance"] = "0.5";
+                    patch["grass_lod"] = "0.25";
+                    patch["directional_shadow_quality"] = "low";
+                    patch["mirror_quality"] = "low";
+                    patch["reflection_quality"] = "low";
+                    patch["ssro_sample_count"] = "1";
+                    patch["small_cull_threshold"] = "4";
+                    patch["crowd_density"] = "50%";
+                    patch["traffic_density"] = "50%";
+                    patch["texture_upgrades_a_frame"] = "1";
+                    patch["texture_level_bias"] = "-1";
+                    label = "Max FPS (FSR 4 Quality + XeSS FG)";
+                    break;
+
+                case "high-visual":
+                    SetSelected(_cmbUpscaler, "fsr4-native");
+                    SetSelected(_cmbFg, "xess-fg");
+                    SetSelected(_cmbConsole, "series-s");
+                    SetSelected(_cmbFps, "30");
+                    SetSelected(_cmbAniso, "16");
+                    _chkShaderExtra.Checked = true;
+                    _chkAmdShaderOpt.Checked = true;
+                    patch["texture_distance_all"] = "1.5";
+                    patch["tree_quality"] = "high";
+                    patch["imposter_quality"] = "high";
+                    patch["vehicle_texture_limit"] = "high";
+                    patch["weapon_texture_limit"] = "high";
+                    patch["alpha_transmission"] = "high";
+                    patch["decal_quality"] = "high";
+                    patch["object_detail_distance"] = "1";
+                    patch["grass_lod"] = "0.75";
+                    patch["directional_shadow_quality"] = "high";
+                    patch["mirror_quality"] = "high";
+                    patch["reflection_quality"] = "medium";
+                    patch["ssro_sample_count"] = "2";
+                    patch["small_cull_threshold"] = "1";
+                    patch["crowd_density"] = "75%";
+                    patch["traffic_density"] = "75%";
+                    patch["texture_upgrades_a_frame"] = "2";
+                    patch["texture_level_bias"] = "-2";
+                    label = "Visual Alto (FSR 4 Native AA + XeSS FG)";
+                    break;
+
+                default:
+                    SetSelected(_cmbUpscaler, "fsr4-85");
+                    SetSelected(_cmbFg, "xess-fg");
+                    SetSelected(_cmbConsole, "series-s");
+                    SetSelected(_cmbFps, "30");
+                    SetSelected(_cmbAniso, "16");
+                    _chkShaderExtra.Checked = true;
+                    _chkAmdShaderOpt.Checked = true;
+                    patch["texture_distance_all"] = "1.5";
+                    patch["tree_quality"] = "medium";
+                    patch["imposter_quality"] = "medium";
+                    patch["vehicle_texture_limit"] = "high";
+                    patch["weapon_texture_limit"] = "high";
+                    patch["alpha_transmission"] = "high";
+                    patch["decal_quality"] = "high";
+                    patch["object_detail_distance"] = "0.75";
+                    patch["grass_lod"] = "0.5";
+                    patch["directional_shadow_quality"] = "medium";
+                    patch["mirror_quality"] = "medium";
+                    patch["reflection_quality"] = "low";
+                    patch["ssro_sample_count"] = "1";
+                    patch["small_cull_threshold"] = "4";
+                    patch["crowd_density"] = "50%";
+                    patch["traffic_density"] = "50%";
+                    patch["texture_upgrades_a_frame"] = "1";
+                    patch["texture_level_bias"] = "-2";
+                    label = "Equilibrado (FSR 4 0.85x + XeSS FG)";
+                    break;
+            }
+
+            int updated = ApplyIniPatch(patch);
+            SaveSettings();
+            UpdateProfileSummary();
+            _lblFooter.Text = string.Format("Perfil {0} aplicado ({1} chaves no settings.ini)!", label, updated);
+        }
+
+        private int ApplyIniPatch(Dictionary<string, string> patch)
+        {
+            var ini = Path.Combine(_rootDir, @"run-data\7952987A\settings.ini");
+            if (!File.Exists(ini))
+            {
+                MessageBox.Show("settings.ini não encontrado em:\n" + ini, "BrejalVI Beta", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return 0;
+            }
+
+            var lines = File.ReadAllLines(ini).ToList();
+            var applied = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int count = 0;
+
+            for (int i = 0; i < lines.Count; i++)
+            {
+                var trimmed = lines[i].Trim();
+                if (trimmed.Length == 0 || trimmed.StartsWith(";") || trimmed.StartsWith("#") || trimmed.StartsWith("["))
+                    continue;
+                int eq = trimmed.IndexOf('=');
+                if (eq <= 0) continue;
+                var key = trimmed.Substring(0, eq).Trim();
+                string newVal;
+                if (patch.TryGetValue(key, out newVal))
+                {
+                    lines[i] = key + " = " + newVal;
+                    applied.Add(key);
+                    count++;
+                }
+            }
+
+            foreach (var kv in patch)
+            {
+                if (!applied.Contains(kv.Key))
+                {
+                    lines.Add(kv.Key + " = " + kv.Value);
+                    count++;
+                }
+            }
+
+            File.WriteAllLines(ini, lines, new UTF8Encoding(false));
+            return count;
+        }
+
+        private void BuildToolsPage()
+        {
+            _pageTools = new Panel { Location = new Point(24, 76), Size = new Size(812, 448), BackColor = Color.Transparent, Visible = false };
+
+            var card = new RoundedPanel { Location = new Point(0, 0), Size = new Size(812, 440), Radius = 16, FillColor = CardBg, BorderColor = CardBorder };
+            card.Controls.Add(CreateSectionTitle("FERRAMENTAS & MANUTENÇÃO", 24, 20));
+
+            AddToolCard(card, 24, 62, "Recompilar brejalvi.exe", "Roda testes unitários e gera novo release otimizado", "Recompilar", () => StartCmd("COMPILAR.cmd"), Accent);
+            AddToolCard(card, 414, 62, "Logs & Métricas", "Abre a pasta run-logs com todos os CSVs", "Abrir Logs", () => OpenPath(Path.Combine(_rootDir, "run-logs")), CyanAccent);
+            AddToolCard(card, 24, 166, "Saves do Jogo", "Abre run-data\\7952987A\\saves", "Abrir Saves", () => OpenPath(Path.Combine(_rootDir, @"run-data\7952987A\saves")), CyanAccent);
+            AddToolCard(card, 414, 166, "Editar settings.ini", "Ajustes gráficos finos (Series X Híbrido)", "Abrir INI", () => OpenPath(Path.Combine(_rootDir, @"run-data\7952987A\settings.ini")), CyanAccent);
+            AddToolCard(card, 24, 270, "Restaurar Backup", "Volta o settings.ini para antes do perfil Híbrido", "Restaurar", RestoreBackup, WarnAmber);
+            AddToolCard(card, 414, 270, "Pasta do Launcher", "Abre a pasta onde o BrejalVI está salvo", "Abrir Pasta", () => OpenPath(_rootDir), Accent);
+
+            _pageTools.Controls.Add(card);
+            Controls.Add(_pageTools);
+        }
+
+        private void AddToolCard(Control parent, int x, int y, string title, string desc, string btnText, Action action, Color accent)
+        {
+            var p = new RoundedPanel { Location = new Point(x, y), Size = new Size(374, 88), Radius = 13, FillColor = Color.FromArgb(25, 29, 42), BorderColor = CardBorder };
+            p.Controls.Add(new Label
+            {
+                Text = title,
+                Font = new Font("Segoe UI", 10.5f, FontStyle.Bold),
+                ForeColor = TextPrimary,
+                Location = new Point(16, 16),
+                Size = new Size(230, 22),
+                BackColor = Color.Transparent
+            });
+            p.Controls.Add(new Label
+            {
+                Text = desc,
+                Font = new Font("Segoe UI", 8.2f),
+                ForeColor = TextMuted,
+                Location = new Point(16, 40),
+                Size = new Size(230, 36),
+                BackColor = Color.Transparent
+            });
+            var b = new ModernButton
+            {
+                Text = btnText,
+                Location = new Point(252, 26),
+                Size = new Size(106, 36),
+                Radius = 9,
+                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+                NormalColor = Color.FromArgb(36, 41, 58),
+                HoverColor = Color.FromArgb(52, 58, 82),
+                BorderCol = accent,
+                ForeColor = TextPrimary
+            };
+            b.Click += (s, e) => action();
+            p.Controls.Add(b);
+            parent.Controls.Add(p);
+        }
+
+        private Label CreateSectionTitle(string text, int x, int y)
+        {
+            return new Label
+            {
+                Text = text,
+                Font = new Font("Segoe UI", 8f, FontStyle.Bold),
+                ForeColor = Accent,
+                AutoSize = true,
+                Location = new Point(x, y),
+                BackColor = Color.Transparent
+            };
+        }
+
+        private Label CreateFieldLabel(string text, int x, int y)
+        {
+            return new Label
+            {
+                Text = text,
+                Font = new Font("Segoe UI", 9.2f),
+                ForeColor = TextMuted,
+                AutoSize = true,
+                Location = new Point(x, y),
+                BackColor = Color.Transparent
+            };
+        }
+
+        private void AddComboRow(Control parent, string label, int y, out ComboBox combo, OptionItem[] items)
+        {
+            parent.Controls.Add(CreateFieldLabel(label, 20, y + 4));
+            combo = new ComboBox
+            {
+                Location = new Point(122, y),
+                Size = new Size(318, 28),
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                BackColor = InputBg,
+                ForeColor = TextPrimary,
+                FlatStyle = FlatStyle.Flat
+            };
+            combo.Items.AddRange(items);
+            combo.SelectedIndex = 0;
+            combo.SelectedIndexChanged += (s, e) => UpdateProfileSummary();
+            parent.Controls.Add(combo);
+        }
+
+        private NumericUpDown CreateNumeric(int x, int y, int w, decimal min, decimal max, decimal val, decimal step)
+        {
+            return new NumericUpDown
+            {
+                Location = new Point(x, y),
+                Size = new Size(w, 28),
+                Minimum = min,
+                Maximum = max,
+                Value = val,
+                Increment = step,
+                BackColor = InputBg,
+                ForeColor = TextPrimary,
+                BorderStyle = BorderStyle.FixedSingle
+            };
+        }
+
+        private CheckBox CreateCheck(string text, int x, int y, bool check)
+        {
+            var c = new CheckBox
+            {
+                Text = text,
+                Location = new Point(x, y),
+                AutoSize = true,
+                Checked = check,
+                ForeColor = TextPrimary,
+                BackColor = Color.Transparent
+            };
+            c.CheckedChanged += (s, e) => UpdateProfileSummary();
+            return c;
+        }
+
+        private void LoadLogo()
+        {
+            string[] candidates =
+            {
+                Path.Combine(_rootDir, "logo.png"),
+                Path.Combine(_rootDir, "logo.jpg"),
+                Path.Combine(_rootDir, "logo.bmp"),
+                Path.Combine(_launcherSrcDir, "logo.png"),
+                Path.Combine(_launcherSrcDir, "logo.jpg")
+            };
+            foreach (var path in candidates)
+            {
+                if (!File.Exists(path)) continue;
+                try
+                {
+                    using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    using (var tmp = Image.FromStream(fs))
+                    {
+                        var bmp = new Bitmap(tmp);
+                        if (_logoHero.LogoImage != null) _logoHero.LogoImage.Dispose();
+                        _logoHero.LogoImage = bmp;
+                        _logoMini.LogoImage = bmp;
+                        _logoHero.Invalidate();
+                        _logoMini.Invalidate();
+                    }
+                    break;
+                }
+                catch { }
+            }
+
+            string[] icoCandidates = { Path.Combine(_rootDir, "logo.ico"), Path.Combine(_launcherSrcDir, "logo.ico") };
+            foreach (var ico in icoCandidates)
+            {
+                if (!File.Exists(ico)) continue;
+                try { Icon = new Icon(ico); break; } catch { }
+            }
+        }
+
+        private void UpdateProfileSummary()
+        {
+            if (_lblProfileSummary == null || _cmbUpscaler == null) return;
+            string up = GetSelected(_cmbUpscaler);
+            string fg = GetSelected(_cmbFg);
+            string con = GetSelected(_cmbConsole);
+            string af = GetSelected(_cmbAniso);
+            string sh = _chkShaderExtra != null && _chkShaderExtra.Checked ? "Shader-Extra 10/10" : "Shaders Padrão";
+            if (_chkAmdShaderOpt != null && _chkAmdShaderOpt.Checked) sh += " + Leituras+";
+            _lblProfileSummary.Text = string.Format("{0}  •  {1}  •  {2}  •  AF {3}  •  {4}",
+                up.ToUpperInvariant(), fg.ToUpperInvariant(), con.ToUpperInvariant(), af, sh);
+        }
+
+        private static string GetSelected(ComboBox cmb)
+        {
+            var item = cmb.SelectedItem as OptionItem;
+            return item != null ? item.Value : string.Empty;
+        }
+
+        private static void SetSelected(ComboBox cmb, string val)
+        {
+            for (int i = 0; i < cmb.Items.Count; i++)
+            {
+                var item = cmb.Items[i] as OptionItem;
+                if (item != null && string.Equals(item.Value, val, StringComparison.OrdinalIgnoreCase))
+                {
+                    cmb.SelectedIndex = i;
+                    return;
+                }
+            }
+        }
+
+        private void LoadSettings()
+        {
+            if (!File.Exists(_settingsFile)) return;
+            try
+            {
+                foreach (var raw in File.ReadAllLines(_settingsFile))
+                {
+                    var line = raw.Trim();
+                    if (line.Length == 0 || line.StartsWith("#") || line.StartsWith(";")) continue;
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    var key = line.Substring(0, eq).Trim().ToLowerInvariant();
+                    var val = line.Substring(eq + 1).Trim();
+                    decimal d;
+                    switch (key)
+                    {
+                        case "game_dir": if (!string.IsNullOrEmpty(val)) _txtGameDir.Text = val; break;
+                        case "preset": SetSelected(_cmbUpscaler, val); break;
+                        case "fg_mode": SetSelected(_cmbFg, val); break;
+                        case "console": SetSelected(_cmbConsole, val); break;
+                        case "frame_rate": SetSelected(_cmbFps, val); break;
+                        case "anisotropy": SetSelected(_cmbAniso, val); break;
+                        case "stream_mb": if (decimal.TryParse(val, out d)) _numStream.Value = Math.Max(_numStream.Minimum, Math.Min(_numStream.Maximum, d)); break;
+                        case "card_mb": if (decimal.TryParse(val, out d)) _numCard.Value = Math.Max(_numCard.Minimum, Math.Min(_numCard.Maximum, d)); break;
+                        case "shader_extra": _chkShaderExtra.Checked = val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase); break;
+                        case "amd_shader_opt": _chkAmdShaderOpt.Checked = val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase); break;
+                        case "skip_intro": _chkSkipIntro.Checked = val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase); break;
+                        case "measure_shaders": _chkMeasure.Checked = val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase); break;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void SaveSettings()
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("# Configuracoes do BrejalVI-Launcher");
+            sb.AppendLine("game_dir = " + _txtGameDir.Text.Trim());
+            sb.AppendLine("preset = " + GetSelected(_cmbUpscaler));
+            sb.AppendLine("fg_mode = " + GetSelected(_cmbFg));
+            sb.AppendLine("console = " + GetSelected(_cmbConsole));
+            sb.AppendLine("frame_rate = " + GetSelected(_cmbFps));
+            sb.AppendLine("anisotropy = " + GetSelected(_cmbAniso));
+            sb.AppendLine("stream_mb = " + _numStream.Value.ToString(CultureInfo.InvariantCulture));
+            sb.AppendLine("card_mb = " + _numCard.Value.ToString(CultureInfo.InvariantCulture));
+            sb.AppendLine("shader_extra = " + (_chkShaderExtra.Checked ? "1" : "0"));
+            sb.AppendLine("amd_shader_opt = " + (_chkAmdShaderOpt.Checked ? "1" : "0"));
+            sb.AppendLine("skip_intro = " + (_chkSkipIntro.Checked ? "1" : "0"));
+            sb.AppendLine("measure_shaders = " + (_chkMeasure.Checked ? "1" : "0"));
+            File.WriteAllText(_settingsFile, sb.ToString(), Encoding.UTF8);
+        }
+
+        private void RefreshExeStatus()
+        {
+            var localExe = Path.Combine(_rootDir, "brejalvi.exe");
+            var devExe = Path.Combine(_rootDir, @"clancy-src\target\release\brejalvi.exe");
+            var exe = File.Exists(localExe) ? localExe : devExe;
+            if (File.Exists(exe))
+            {
+                var info = new FileInfo(exe);
+                _lblExeStatus.Text = string.Format("● brejalvi.exe pronto  ({0:dd/MM HH:mm})", info.LastWriteTime);
+                _lblExeStatus.ForeColor = PlayGreen1;
+            }
+            else
+            {
+                _lblExeStatus.Text = "● brejalvi.exe não encontrado";
+                _lblExeStatus.ForeColor = WarnAmber;
+            }
+        }
+
+        private void RefreshLatestMetrics()
+        {
+            try
+            {
+                var logsDir = Path.Combine(_rootDir, "run-logs");
+                if (!Directory.Exists(logsDir)) return;
+                var latest = new DirectoryInfo(logsDir).GetFiles("metrics-*.csv")
+                    .Where(f => f.Length > 0)
+                    .OrderByDescending(f => f.LastWriteTime)
+                    .FirstOrDefault();
+                if (latest == null) return;
+
+                var frameMs = new List<double>();
+                double vramMax = 0, ramMax = 0;
+
+                using (var sr = new StreamReader(latest.FullName))
+                {
+                    var header = sr.ReadLine();
+                    if (header == null) return;
+                    var cols = header.Split(',').Select(c => c.Trim()).ToArray();
+                    int iMs = Array.IndexOf(cols, "frame_ms");
+                    int iDr = Array.IndexOf(cols, "draws");
+                    int iVr = Array.IndexOf(cols, "vram_used_mb");
+                    int iRa = Array.IndexOf(cols, "ram_commit_mb");
+                    if (iMs < 0 || iDr < 0) return;
+
+                    string line;
+                    while ((line = sr.ReadLine()) != null)
+                    {
+                        var p = line.Split(',');
+                        if (p.Length <= Math.Max(Math.Max(iMs, iDr), Math.Max(iVr, iRa))) continue;
+                        int draws;
+                        double ms;
+                        if (!int.TryParse(p[iDr].Trim(), out draws) || draws <= 1000) continue;
+                        if (!double.TryParse(p[iMs].Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out ms)) continue;
+                        frameMs.Add(ms);
+                        double v;
+                        if (iVr >= 0 && double.TryParse(p[iVr].Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out v) && v > vramMax) vramMax = v;
+                        if (iRa >= 0 && double.TryParse(p[iRa].Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out v) && v > ramMax) ramMax = v;
+                    }
+                }
+
+                if (frameMs.Count == 0) return;
+                frameMs.Sort();
+                double avg = frameMs.Average();
+                double p50 = frameMs[(int)(frameMs.Count * 0.50)];
+                double p99 = frameMs[Math.Min(frameMs.Count - 1, (int)(frameMs.Count * 0.99))];
+
+                _lblStatFps.Text = string.Format("{0:0.0}", 1000.0 / avg);
+                _lblStatP50.Text = string.Format("{0:0.0}", 1000.0 / p50);
+                _lblStatVram.Text = string.Format("{0:0} MB", vramMax);
+                _lblStatRam.Text = string.Format("{0:0} MB", ramMax);
+                _lblStatMeta.Text = string.Format("Última sessão ({0:dd/MM HH:mm})  •  {1:N0} frames  •  p99: {2:0.0} ms  •  {3}",
+                    latest.LastWriteTime, frameMs.Count, p99, latest.Name);
+            }
+            catch { }
+        }
+
+        private void LaunchGame()
+        {
+            var gameDir = _txtGameDir.Text.Trim();
+            if (string.IsNullOrEmpty(gameDir) || !File.Exists(Path.Combine(gameDir, "game_scarlett_master.exe")))
+            {
+                MessageBox.Show("Selecione a pasta do jogo (onde está game_scarlett_master.exe) usando o botão 'Procurar'.", "BrejalVI Beta 0.1", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            var script = Path.Combine(_rootDir, "run-rx7600-tuned.ps1");
+            if (!File.Exists(script))
+            {
+                MessageBox.Show("Script não encontrado:\n" + script, "BrejalVI Beta", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
+            SaveSettings();
+
+            var args = new StringBuilder();
+            args.Append("-NoProfile -ExecutionPolicy Bypass -File \"").Append(script).Append("\"");
+            args.Append(" -GameDir \"").Append(gameDir).Append("\"");
+            args.Append(" -Preset ").Append(GetSelected(_cmbUpscaler));
+            args.Append(" -FgMode ").Append(GetSelected(_cmbFg));
+            args.Append(" -Console ").Append(GetSelected(_cmbConsole));
+            args.Append(" -FrameRate ").Append(GetSelected(_cmbFps));
+            args.Append(" -Anisotropy ").Append(GetSelected(_cmbAniso));
+            args.Append(" -StreamBudgetMB ").Append((int)_numStream.Value);
+            args.Append(" -CardBudgetMB ").Append((int)_numCard.Value);
+            if (_chkShaderExtra.Checked) args.Append(" -ShaderExtra");
+            else args.Append(" -ReuseClancyCache");
+            if (_chkAmdShaderOpt.Checked) args.Append(" -AmdShaderOpt");
+            if (!_chkSkipIntro.Checked) args.Append(" -NoSkipIntro");
+            if (_chkMeasure.Checked) args.Append(" -MeasureShaders");
+
+            try
+            {
+                var proc = Process.Start(new ProcessStartInfo("powershell.exe", args.ToString())
+                {
+                    WorkingDirectory = _rootDir,
+                    UseShellExecute = true
+                });
+                _lblFooter.Text = "Jogo iniciado! F9: painel  •  F10: menu gráfico  •  As métricas atualizam ao fechar.";
+                if (proc != null)
+                {
+                    proc.EnableRaisingEvents = true;
+                    proc.Exited += (s, e) =>
+                    {
+                        try { BeginInvoke((Action)(() => { RefreshLatestMetrics(); _lblFooter.Text = "Sessão encerrada — métricas atualizadas!"; })); }
+                        catch { }
+                    };
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Erro ao iniciar o jogo:\n" + ex.Message, "BrejalVI Beta", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void StartCmd(string fileName)
+        {
+            var path = Path.Combine(_rootDir, fileName);
+            if (!File.Exists(path))
+            {
+                MessageBox.Show("Arquivo não encontrado:\n" + path, "BrejalVI Beta", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            Process.Start(new ProcessStartInfo("cmd.exe", "/c \"" + path + "\"") { WorkingDirectory = _rootDir, UseShellExecute = true });
+        }
+
+        private static void OpenPath(string path)
+        {
+            if (Directory.Exists(path) || File.Exists(path))
+                Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+            else
+                MessageBox.Show("Caminho não encontrado:\n" + path, "BrejalVI Beta", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        private void RestoreBackup()
+        {
+            var ini = Path.Combine(_rootDir, @"run-data\7952987A\settings.ini");
+            var bak = Path.Combine(_rootDir, @"run-data\7952987A\settings.ini.pre-hybrid.bak");
+            if (!File.Exists(bak))
+            {
+                MessageBox.Show("Backup settings.ini.pre-hybrid.bak não encontrado.", "BrejalVI Beta", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (MessageBox.Show("Restaurar settings.ini para antes do perfil Series X Híbrido?", "BrejalVI Beta", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+            {
+                File.Copy(bak, ini, true);
+                MessageBox.Show("settings.ini restaurado com sucesso!", "BrejalVI Beta", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+        }
+    }
+}

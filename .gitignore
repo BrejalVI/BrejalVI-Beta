@@ -1,0 +1,25 @@
+# Build & caches (nunca subir para o GitHub)
+target/
+clancy-src/target/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.zip
+
+# Dados pessoais, saves, logs e caches de shader
+run-data/
+run-cache/
+run-logs/
+cache-shader-*/
+saves/
+*.csv
+*.log
+
+# Configuracao local do usuario
+launcher-settings.ini
+
+# Release gerada (subir na aba Releases, nao no Git)
+release-v0.1/
+github-repo-v0.1/
