@@ -770,11 +770,11 @@ namespace BrejalVILauncher
             cardRight.Controls.Add(CreateSectionTitle("MEMÓRIA & SHADERS", 20, 14));
 
             cardRight.Controls.Add(CreateFieldLabel("Stream Budget (MB):", 20, 46));
-            _numStream = CreateNumeric(192, 42, 118, 1000, 6236, 1800, 100);
+            _numStream = CreateNumeric(192, 42, 118, 1000, 6236, 2200, 100);
             cardRight.Controls.Add(_numStream);
 
             cardRight.Controls.Add(CreateFieldLabel("Card Budget (MB):", 20, 86));
-            _numCard = CreateNumeric(192, 82, 118, 3000, 16384, 6400, 100);
+            _numCard = CreateNumeric(192, 82, 118, 3000, 16384, 6800, 100);
             cardRight.Controls.Add(_numCard);
 
             _chkShaderExtra = CreateCheck("Shader-Extra (10/10 passes c/ LICM)", 20, 122, true);
@@ -878,13 +878,19 @@ namespace BrejalVILauncher
                     SetSelected(_cmbAniso, "16");
                     _chkShaderExtra.Checked = true;
                     _chkAmdShaderOpt.Checked = true;
-                    patch["texture_distance_all"] = "1";
+                    patch["texture_distance_all"] = "default";
                     patch["tree_quality"] = "low";
                     patch["imposter_quality"] = "low";
                     patch["vehicle_texture_limit"] = "medium";
                     patch["weapon_texture_limit"] = "medium";
                     patch["alpha_transmission"] = "medium";
                     patch["decal_quality"] = "medium";
+                    patch["people_texture_limit"] = "high";
+                    patch["people_props_texture_limit"] = "medium";
+                    patch["texture_distance_hd_models"] = "1";
+                    patch["hair_gpu_memory_budget"] = "medium";
+                    patch["hair_simulation_quality"] = "default";
+                    patch["subsurface_scatter_quality"] = "default";
                     patch["object_detail_distance"] = "0.5";
                     patch["grass_lod"] = "0.25";
                     patch["directional_shadow_quality"] = "low";
@@ -894,8 +900,8 @@ namespace BrejalVILauncher
                     patch["small_cull_threshold"] = "4";
                     patch["crowd_density"] = "50%";
                     patch["traffic_density"] = "50%";
-                    patch["texture_upgrades_a_frame"] = "1";
-                    patch["texture_level_bias"] = "-1";
+                    patch["texture_upgrades_a_frame"] = "2";
+                    patch["texture_level_bias"] = "default";
                     label = "Max FPS (FSR 4 Quality + XeSS FG)";
                     break;
 
@@ -914,6 +920,12 @@ namespace BrejalVILauncher
                     patch["weapon_texture_limit"] = "high";
                     patch["alpha_transmission"] = "high";
                     patch["decal_quality"] = "high";
+                    patch["people_texture_limit"] = "ultra";
+                    patch["people_props_texture_limit"] = "high";
+                    patch["texture_distance_hd_models"] = "1.5";
+                    patch["hair_gpu_memory_budget"] = "high";
+                    patch["hair_simulation_quality"] = "high";
+                    patch["subsurface_scatter_quality"] = "high";
                     patch["object_detail_distance"] = "1";
                     patch["grass_lod"] = "0.75";
                     patch["directional_shadow_quality"] = "high";
@@ -923,8 +935,8 @@ namespace BrejalVILauncher
                     patch["small_cull_threshold"] = "1";
                     patch["crowd_density"] = "75%";
                     patch["traffic_density"] = "75%";
-                    patch["texture_upgrades_a_frame"] = "2";
-                    patch["texture_level_bias"] = "-2";
+                    patch["texture_upgrades_a_frame"] = "5";
+                    patch["texture_level_bias"] = "-0.5";
                     label = "Visual Alto (FSR 4 Native AA + XeSS FG)";
                     break;
 
@@ -936,13 +948,19 @@ namespace BrejalVILauncher
                     SetSelected(_cmbAniso, "16");
                     _chkShaderExtra.Checked = true;
                     _chkAmdShaderOpt.Checked = true;
-                    patch["texture_distance_all"] = "1.5";
+                    patch["texture_distance_all"] = "default";
                     patch["tree_quality"] = "medium";
                     patch["imposter_quality"] = "medium";
                     patch["vehicle_texture_limit"] = "high";
                     patch["weapon_texture_limit"] = "high";
                     patch["alpha_transmission"] = "high";
                     patch["decal_quality"] = "high";
+                    patch["people_texture_limit"] = "ultra";
+                    patch["people_props_texture_limit"] = "high";
+                    patch["texture_distance_hd_models"] = "1.5";
+                    patch["hair_gpu_memory_budget"] = "high";
+                    patch["hair_simulation_quality"] = "high";
+                    patch["subsurface_scatter_quality"] = "high";
                     patch["object_detail_distance"] = "0.75";
                     patch["grass_lod"] = "0.5";
                     patch["directional_shadow_quality"] = "medium";
@@ -952,8 +970,8 @@ namespace BrejalVILauncher
                     patch["small_cull_threshold"] = "4";
                     patch["crowd_density"] = "50%";
                     patch["traffic_density"] = "50%";
-                    patch["texture_upgrades_a_frame"] = "1";
-                    patch["texture_level_bias"] = "-2";
+                    patch["texture_upgrades_a_frame"] = "5";
+                    patch["texture_level_bias"] = "default";
                     label = "Equilibrado (FSR 4 0.85x + XeSS FG)";
                     break;
             }

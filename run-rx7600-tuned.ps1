@@ -9,8 +9,8 @@ param(
     [string]$GameDir = '',
     [switch]$ReuseClancyCache,
     [switch]$ReuseClancySaves,
-    [int]$StreamBudgetMB = 1800,
-    [int]$CardBudgetMB = 6400,
+    [int]$StreamBudgetMB = 2200,
+    [int]$CardBudgetMB = 6800,
     [ValidateSet('fsr4-ultraq', 'fsr4-85', 'fsr4-quality', 'fsr4-native', 'xbox-native', 'fsr3-quality')]
     [string]$Preset = 'fsr4-85',
     [ValidateSet('default', 'amd-proxy', 'xess-fg', 'off')]
@@ -83,7 +83,8 @@ $env:CLANCY_PHYS_PRESSURE = '1'     # Reacao por RAM fisica livre
 $env:CLANCY_COMMIT_PRESSURE = '1'   # Evita thrashing de page file
 $env:CLANCY_SPILL_GUARD = '1'       # Solta heaps vazios cedo em 8 GB VRAM
 $env:CLANCY_SMALL_HEAPS = '1'       # Heaps menores (32 MB)
-$env:CLANCY_PIPELINE_BLOBS_MEMORY_MB = '64' # Reduz blobs retidos na RAM (128 -> 64 MB, runtime-only)
+$env:CLANCY_PIPELINE_BLOBS_MEMORY_MB = '128' # Equilibrio: evita reloads de 64 MB sem estourar 16 GB RAM como 256 MB
+$env:CLANCY_PIPELINE_WAIT_MS = '16' # Limita espera de pipeline nao-critico a 16 ms (evita travadas longas)
 if ($NoKeepDrawn) {
     $env:CLANCY_KEEP_DRAWN_PIPELINES = '0'  # Impede acumulo de pipes_kept em sessoes longas
 } else {
@@ -136,7 +137,7 @@ Remove-Item Env:CLANCY_UPSCALER, Env:CLANCY_FSR_VERSION, Env:CLANCY_UPSCALER_SCA
 switch ($Preset) {
     'xbox-native'  { $env:CLANCY_UPSCALER = 'off' }
     'fsr4-ultraq'  { $env:CLANCY_UPSCALER = 'fsr'; $env:CLANCY_FSR_VERSION = '4'; $env:CLANCY_UPSCALER_SCALE = 'ultra quality'; $env:CLANCY_SHARPENING = '0.3' }
-    'fsr4-85'      { $env:CLANCY_UPSCALER = 'fsr'; $env:CLANCY_FSR_VERSION = '4'; $env:CLANCY_UPSCALER_SCALE = '0.85'; $env:CLANCY_SHARPENING = '0.35' }
+    'fsr4-85'      { $env:CLANCY_UPSCALER = 'fsr'; $env:CLANCY_FSR_VERSION = '4'; $env:CLANCY_UPSCALER_SCALE = '0.85'; $env:CLANCY_SHARPENING = '0.5' }
     'fsr4-quality' { $env:CLANCY_UPSCALER = 'fsr'; $env:CLANCY_FSR_VERSION = '4'; $env:CLANCY_UPSCALER_SCALE = 'quality'; $env:CLANCY_SHARPENING = '0.3' }
     'fsr4-native'  { $env:CLANCY_UPSCALER = 'fsr'; $env:CLANCY_FSR_VERSION = '4'; $env:CLANCY_UPSCALER_SCALE = 'native'; $env:CLANCY_SHARPENING = '0.4' }
     'fsr3-quality' { $env:CLANCY_UPSCALER = 'fsr'; $env:CLANCY_FSR_VERSION = '3'; $env:CLANCY_UPSCALER_SCALE = 'quality'; $env:CLANCY_SHARPENING = '0.2' }

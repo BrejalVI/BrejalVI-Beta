@@ -20,7 +20,8 @@ Acesse [**Releases → `v0.2-beta`**](https://github.com/BrejalVI/BrejalVI-Beta/
 ## Novidades da Beta 0.2
 - **Correção de estabilidade (`AppHangB1`):** retorno do binário para **`lto = "thin"`** (`31.007.744 bytes`), eliminando o travamento de 20 s (`PipelineWait`) observado com `Fat-LTO + x86-64-v3` na `v0.1-beta`.
 - **Rede de segurança automática de `CLANCY_SLAB_REUSE`** *(inspirada no `VIctory Bogdy V2.7.0`)*: se uma sessão encerrar com erro ou *stall* enquanto `SLAB_REUSE=1` estiver ativo, as próximas **3 partidas** rodam automaticamente com `CLANCY_SLAB_REUSE=0` (e depois voltam ao normal sozinhas).
-- **Orçamentos mais enxutos para 8 GB VRAM:** padrão ajustado para `StreamBudgetMB = 1800` e `CardBudgetMB = 6400` para evitar *spill* excessivo para a RAM compartilhada (PCIe).
+- **Orçamentos e pipelines equilibrados para 16 GB RAM / 8 GB VRAM:** padrão **`StreamBudgetMB = 2200`** e **`CardBudgetMB = 6800`**, com **`CLANCY_PIPELINE_BLOBS_MEMORY_MB=128`** e **`CLANCY_PIPELINE_WAIT_MS=16`** (reduz travadas longas de recarregamento sem estourar os 16 GB de RAM) e botão **`Enxugar Pipelines`** na aba **Ferramentas**.
+- **Preset `Equilibrado` revisado para nitidez do personagem e cabelo:** FSR 4 `0.85x` (nitidez **`0.5`**), `texture_level_bias = default`, `texture_distance_all = default`, `texture_upgrades_a_frame = 5`, `people_texture_limit = ultra`, `people_props_texture_limit = high`, `texture_distance_hd_models = 1.5`, `hair_gpu_memory_budget = high`, `hair_simulation_quality = high` e `subsurface_scatter_quality = high`.
 
 ---
 
