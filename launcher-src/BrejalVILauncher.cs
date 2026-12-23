@@ -878,6 +878,7 @@ namespace BrejalVILauncher
                     SetSelected(_cmbAniso, "16");
                     _chkShaderExtra.Checked = true;
                     _chkAmdShaderOpt.Checked = true;
+                    if (_chkNoKeepDrawn != null) _chkNoKeepDrawn.Checked = true;
                     patch["texture_distance_all"] = "default";
                     patch["tree_quality"] = "low";
                     patch["imposter_quality"] = "low";
@@ -948,6 +949,7 @@ namespace BrejalVILauncher
                     SetSelected(_cmbAniso, "16");
                     _chkShaderExtra.Checked = true;
                     _chkAmdShaderOpt.Checked = true;
+                    if (_chkNoKeepDrawn != null) _chkNoKeepDrawn.Checked = true;
                     patch["texture_distance_all"] = "default";
                     patch["tree_quality"] = "medium";
                     patch["imposter_quality"] = "medium";
@@ -955,12 +957,12 @@ namespace BrejalVILauncher
                     patch["weapon_texture_limit"] = "high";
                     patch["alpha_transmission"] = "high";
                     patch["decal_quality"] = "high";
-                    patch["people_texture_limit"] = "ultra";
+                    patch["people_texture_limit"] = "high";
                     patch["people_props_texture_limit"] = "high";
                     patch["texture_distance_hd_models"] = "1.5";
-                    patch["hair_gpu_memory_budget"] = "high";
-                    patch["hair_simulation_quality"] = "high";
-                    patch["subsurface_scatter_quality"] = "high";
+                    patch["hair_gpu_memory_budget"] = "default";
+                    patch["hair_simulation_quality"] = "default";
+                    patch["subsurface_scatter_quality"] = "default";
                     patch["object_detail_distance"] = "0.75";
                     patch["grass_lod"] = "0.5";
                     patch["directional_shadow_quality"] = "medium";
