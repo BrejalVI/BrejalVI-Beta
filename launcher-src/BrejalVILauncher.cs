@@ -6,9 +6,13 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace BrejalVILauncher
@@ -219,13 +223,31 @@ namespace BrejalVILauncher
         private readonly string _launcherSrcDir;
         private readonly string _settingsFile;
 
+        private const string CurrentVersionTag = "v0.2-beta";
+        private const string RepoReleasesUrl = "https://github.com/BrejalVI/BrejalVI-Beta/releases/latest";
+        private const string RepoLatestApiUrl = "https://api.github.com/repos/BrejalVI/BrejalVI-Beta/releases/latest";
+
         // Navigation
         private ModernButton _tabHome;
         private ModernButton _tabGraphics;
+        private ModernButton _tabMods;
+        private ModernButton _tabUpdate;
         private ModernButton _tabTools;
         private Panel _pageHome;
         private Panel _pageGraphics;
+        private Panel _pageMods;
+        private Panel _pageUpdate;
         private Panel _pageTools;
+
+        // Mods Controls
+        private ListView _lvMods;
+        private CheckBox _chkNoMods;
+        private Label _lblModsInfo;
+
+        // Update & Scan Controls
+        private ListView _lvScan;
+        private Label _lblUpdateStatus;
+        private Label _lblScanSummary;
 
         // Logo & Header
         private LogoBox _logoHero;
@@ -298,12 +320,16 @@ namespace BrejalVILauncher
             BuildChrome();
             BuildHomePage();
             BuildGraphicsPage();
+            BuildModsPage();
+            BuildUpdatePage();
             BuildToolsPage();
 
             LoadSettings();
             LoadLogo();
             RefreshExeStatus();
             RefreshLatestMetrics();
+            RefreshModsList();
+            RunFileScan();
             UpdateProfileSummary();
             SwitchTab(0);
         }
@@ -368,13 +394,17 @@ namespace BrejalVILauncher
             topBar.Controls.Add(badge);
 
             // Nav tabs
-            _tabHome = CreateNavButton("Início", 232, 13, 94);
-            _tabGraphics = CreateNavButton("Gráficos", 332, 13, 102);
-            _tabTools = CreateNavButton("Ferramentas", 440, 13, 114);
+            _tabHome = CreateNavButton("Início", 190, 13, 78);
+            _tabGraphics = CreateNavButton("Gráficos", 274, 13, 88);
+            _tabMods = CreateNavButton("Mods", 368, 13, 76);
+            _tabUpdate = CreateNavButton("Update", 450, 13, 84);
+            _tabTools = CreateNavButton("Ferramentas", 540, 13, 112);
             _tabHome.Click += (s, e) => SwitchTab(0);
             _tabGraphics.Click += (s, e) => SwitchTab(1);
-            _tabTools.Click += (s, e) => SwitchTab(2);
-            topBar.Controls.AddRange(new Control[] { _tabHome, _tabGraphics, _tabTools });
+            _tabMods.Click += (s, e) => SwitchTab(2);
+            _tabUpdate.Click += (s, e) => SwitchTab(3);
+            _tabTools.Click += (s, e) => SwitchTab(4);
+            topBar.Controls.AddRange(new Control[] { _tabHome, _tabGraphics, _tabMods, _tabUpdate, _tabTools });
 
             // Window controls
             var btnMin = new ModernButton
@@ -440,9 +470,11 @@ namespace BrejalVILauncher
         {
             _pageHome.Visible = (index == 0);
             _pageGraphics.Visible = (index == 1);
-            _pageTools.Visible = (index == 2);
+            _pageMods.Visible = (index == 2);
+            _pageUpdate.Visible = (index == 3);
+            _pageTools.Visible = (index == 4);
 
-            ModernButton[] tabs = { _tabHome, _tabGraphics, _tabTools };
+            ModernButton[] tabs = { _tabHome, _tabGraphics, _tabMods, _tabUpdate, _tabTools };
             for (int i = 0; i < tabs.Length; i++)
             {
                 bool active = (i == index);
@@ -452,6 +484,8 @@ namespace BrejalVILauncher
                 tabs[i].ForeColor = active ? TextPrimary : TextMuted;
                 tabs[i].Invalidate();
             }
+            if (index == 2) RefreshModsList();
+            if (index == 3) RunFileScan();
             UpdateProfileSummary();
         }
 
@@ -972,6 +1006,508 @@ namespace BrejalVILauncher
             return count;
         }
 
+        private void BuildModsPage()
+        {
+            _pageMods = new Panel { Location = new Point(24, 76), Size = new Size(812, 448), BackColor = Color.Transparent, Visible = false };
+
+            var header = new RoundedPanel { Location = new Point(0, 0), Size = new Size(812, 74), Radius = 14, FillColor = CardBg, BorderColor = CardBorder };
+            header.Controls.Add(CreateSectionTitle("MODS NATIVOS (.ASI / .DLL)", 20, 14));
+            _lblModsInfo = new Label
+            {
+                Text = "Carrega mods automaticamente da pasta oficial do brejalvi.exe (desativar renomeia para .off).",
+                Font = new Font("Segoe UI", 8.2f),
+                ForeColor = TextMuted,
+                Location = new Point(20, 38),
+                Size = new Size(510, 22),
+                BackColor = Color.Transparent
+            };
+            header.Controls.Add(_lblModsInfo);
+
+            _chkNoMods = new CheckBox
+            {
+                Text = "Desativar todos (CLANCY_NO_MODS)",
+                Location = new Point(542, 34),
+                AutoSize = true,
+                ForeColor = TextPrimary,
+                BackColor = Color.Transparent,
+                Font = new Font("Segoe UI", 8.4f, FontStyle.Bold)
+            };
+            header.Controls.Add(_chkNoMods);
+            _pageMods.Controls.Add(header);
+
+            var listCard = new RoundedPanel { Location = new Point(0, 86), Size = new Size(812, 276), Radius = 14, FillColor = CardBg, BorderColor = CardBorder };
+            _lvMods = new ListView
+            {
+                Location = new Point(14, 14),
+                Size = new Size(784, 248),
+                View = View.Details,
+                FullRowSelect = true,
+                MultiSelect = false,
+                HideSelection = false,
+                BackColor = InputBg,
+                ForeColor = TextPrimary,
+                BorderStyle = BorderStyle.FixedSingle,
+                Font = new Font("Segoe UI", 9f)
+            };
+            _lvMods.Columns.Add("Status", 96);
+            _lvMods.Columns.Add("Arquivo do Mod", 330);
+            _lvMods.Columns.Add("Tamanho", 94);
+            _lvMods.Columns.Add("Pasta", 242);
+            listCard.Controls.Add(_lvMods);
+            _pageMods.Controls.Add(listCard);
+
+            var bar = new RoundedPanel { Location = new Point(0, 374), Size = new Size(812, 66), Radius = 14, FillColor = CardBg, BorderColor = CardBorder };
+            var btnAdd = CreateActionButton("+ Adicionar Mod", 16, 15, 162, PlayGreen1);
+            btnAdd.Click += (s, e) => AddModDialog();
+            var btnToggle = CreateActionButton("Ativar / Desativar", 188, 15, 154, Accent);
+            btnToggle.Click += (s, e) => ToggleSelectedMod();
+            var btnRemove = CreateActionButton("Remover", 352, 15, 112, Color.FromArgb(220, 76, 100));
+            btnRemove.Click += (s, e) => RemoveSelectedMod();
+            var btnOpen = CreateActionButton("Abrir Pasta", 474, 15, 130, CyanAccent);
+            btnOpen.Click += (s, e) =>
+            {
+                string dir = GetPrimaryModsDir();
+                Directory.CreateDirectory(dir);
+                OpenPath(dir);
+            };
+            var btnRefresh = CreateActionButton("Atualizar", 614, 15, 180, CardBorder);
+            btnRefresh.Click += (s, e) => RefreshModsList();
+            bar.Controls.AddRange(new Control[] { btnAdd, btnToggle, btnRemove, btnOpen, btnRefresh });
+
+            _pageMods.Controls.Add(bar);
+            Controls.Add(_pageMods);
+        }
+
+        private void BuildUpdatePage()
+        {
+            _pageUpdate = new Panel { Location = new Point(24, 76), Size = new Size(812, 448), BackColor = Color.Transparent, Visible = false };
+
+            var top = new RoundedPanel { Location = new Point(0, 0), Size = new Size(812, 84), Radius = 14, FillColor = CardBg, BorderColor = CardBorder };
+            top.Controls.Add(CreateSectionTitle("ATUALIZAÇÃO DO BREJALVI (GITHUB)", 20, 14));
+            _lblUpdateStatus = new Label
+            {
+                Text = "Versão instalada: " + CurrentVersionTag + "  •  Clique em 'Verificar Atualização' para consultar o GitHub.",
+                Font = new Font("Segoe UI", 9f),
+                ForeColor = TextPrimary,
+                Location = new Point(20, 39),
+                Size = new Size(462, 32),
+                BackColor = Color.Transparent
+            };
+            top.Controls.Add(_lblUpdateStatus);
+
+            var btnCheck = CreateActionButton("Verificar Atualização", 492, 24, 166, Accent);
+            btnCheck.Click += (s, e) => CheckForUpdatesAsync();
+            var btnOpenRel = CreateActionButton("Abrir Releases", 668, 24, 126, CyanAccent);
+            btnOpenRel.Click += (s, e) => OpenUrl(RepoReleasesUrl);
+            top.Controls.AddRange(new Control[] { btnCheck, btnOpenRel });
+            _pageUpdate.Controls.Add(top);
+
+            var scanCard = new RoundedPanel { Location = new Point(0, 96), Size = new Size(812, 268), Radius = 14, FillColor = CardBg, BorderColor = CardBorder };
+            scanCard.Controls.Add(CreateSectionTitle("VARREDURA DE ARQUIVOS (FSR / DLSS / XESS / ENGINE)", 20, 13));
+            _lblScanSummary = new Label
+            {
+                Text = "Aguardando varredura...",
+                Font = new Font("Segoe UI", 8.2f, FontStyle.Bold),
+                ForeColor = CyanAccent,
+                Location = new Point(430, 11),
+                Size = new Size(364, 20),
+                TextAlign = ContentAlignment.MiddleRight,
+                BackColor = Color.Transparent
+            };
+            scanCard.Controls.Add(_lblScanSummary);
+
+            _lvScan = new ListView
+            {
+                Location = new Point(14, 38),
+                Size = new Size(784, 216),
+                View = View.Details,
+                FullRowSelect = true,
+                HideSelection = false,
+                BackColor = InputBg,
+                ForeColor = TextPrimary,
+                BorderStyle = BorderStyle.FixedSingle,
+                Font = new Font("Segoe UI", 9f)
+            };
+            _lvScan.Columns.Add("Componente", 210);
+            _lvScan.Columns.Add("Status", 128);
+            _lvScan.Columns.Add("Detalhe / Localização", 424);
+            scanCard.Controls.Add(_lvScan);
+            _pageUpdate.Controls.Add(scanCard);
+
+            var bar = new RoundedPanel { Location = new Point(0, 376), Size = new Size(812, 64), Radius = 14, FillColor = CardBg, BorderColor = CardBorder };
+            var btnScan = CreateActionButton("Fazer Varredura", 16, 14, 184, PlayGreen1);
+            btnScan.Click += (s, e) => RunFileScan();
+            var btnBin = CreateActionButton("Abrir pasta bin\\", 212, 14, 168, CyanAccent);
+            btnBin.Click += (s, e) =>
+            {
+                string bin = Path.Combine(_rootDir, "bin");
+                Directory.CreateDirectory(Path.Combine(bin, "fsr"));
+                Directory.CreateDirectory(Path.Combine(bin, "dlss"));
+                Directory.CreateDirectory(Path.Combine(bin, "xess"));
+                OpenPath(bin);
+            };
+            bar.Controls.Add(new Label
+            {
+                Text = "Dica: coloque DLLs extras de FSR/DLSS/XeSS em bin\\fsr, bin\\dlss ou bin\\xess.",
+                Font = new Font("Segoe UI", 8.2f),
+                ForeColor = TextMuted,
+                Location = new Point(394, 22),
+                Size = new Size(402, 22),
+                TextAlign = ContentAlignment.MiddleRight,
+                BackColor = Color.Transparent
+            });
+            bar.Controls.AddRange(new Control[] { btnScan, btnBin });
+            _pageUpdate.Controls.Add(bar);
+
+            Controls.Add(_pageUpdate);
+        }
+
+        private ModernButton CreateActionButton(string text, int x, int y, int w, Color border)
+        {
+            return new ModernButton
+            {
+                Text = text,
+                Location = new Point(x, y),
+                Size = new Size(w, 36),
+                Radius = 9,
+                Font = new Font("Segoe UI", 8.6f, FontStyle.Bold),
+                NormalColor = Color.FromArgb(30, 35, 52),
+                HoverColor = Color.FromArgb(46, 52, 76),
+                BorderCol = border,
+                ForeColor = TextPrimary
+            };
+        }
+
+        private string GetActiveExePath()
+        {
+            var localExe = Path.Combine(_rootDir, "brejalvi.exe");
+            var devExe = Path.Combine(_rootDir, @"clancy-src\target\release\brejalvi.exe");
+            return File.Exists(localExe) ? localExe : devExe;
+        }
+
+        private string GetPrimaryModsDir()
+        {
+            var exe = GetActiveExePath();
+            var exeDir = Path.GetDirectoryName(exe);
+            if (!string.IsNullOrEmpty(exeDir)) return Path.Combine(exeDir, "mods");
+            return Path.Combine(_rootDir, "mods");
+        }
+
+        private List<string> GetAllModDirs()
+        {
+            var dirs = new List<string>();
+            var exe = GetActiveExePath();
+            var exeDir = Path.GetDirectoryName(exe);
+            if (!string.IsNullOrEmpty(exeDir))
+            {
+                var parent = Directory.GetParent(exeDir);
+                if (parent != null)
+                {
+                    string rootMods = Path.Combine(parent.FullName, "mods");
+                    if (!dirs.Contains(rootMods, StringComparer.OrdinalIgnoreCase)) dirs.Add(rootMods);
+                }
+                string binMods = Path.Combine(exeDir, "mods");
+                if (!dirs.Contains(binMods, StringComparer.OrdinalIgnoreCase)) dirs.Add(binMods);
+            }
+            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrEmpty(localApp))
+            {
+                string appMods = Path.Combine(localApp, @"clancy\mods");
+                if (!dirs.Contains(appMods, StringComparer.OrdinalIgnoreCase)) dirs.Add(appMods);
+            }
+            return dirs;
+        }
+
+        private void RefreshModsList()
+        {
+            if (_lvMods == null) return;
+            _lvMods.BeginUpdate();
+            _lvMods.Items.Clear();
+            int countOn = 0, countOff = 0;
+
+            foreach (var dir in GetAllModDirs())
+            {
+                if (!Directory.Exists(dir)) continue;
+                foreach (var file in Directory.GetFiles(dir).OrderBy(p => Path.GetFileName(p)))
+                {
+                    string fname = Path.GetFileName(file);
+                    bool active = true;
+                    string baseName = fname;
+                    if (fname.EndsWith(".off", StringComparison.OrdinalIgnoreCase))
+                    {
+                        active = false;
+                        baseName = fname.Substring(0, fname.Length - 4);
+                    }
+                    string lower = baseName.ToLowerInvariant();
+                    if (!lower.EndsWith(".asi") && !lower.EndsWith(".dll")) continue;
+
+                    long bytes = new FileInfo(file).Length;
+                    string sz = bytes >= 1048576 ? string.Format("{0:0.0} MB", bytes / 1048576.0) : string.Format("{0:0} KB", Math.Max(1, bytes / 1024.0));
+
+                    var item = new ListViewItem(active ? "● Ativo" : "○ Desativado");
+                    item.SubItems.Add(baseName);
+                    item.SubItems.Add(sz);
+                    item.SubItems.Add(dir);
+                    item.Tag = file;
+                    item.ForeColor = active ? PlayGreen1 : TextMuted;
+                    _lvMods.Items.Add(item);
+                    if (active) countOn++; else countOff++;
+                }
+            }
+
+            _lvMods.EndUpdate();
+            if (_lblModsInfo != null)
+            {
+                _lblModsInfo.Text = string.Format("{0} ativo(s), {1} desativado(s)  •  Pasta principal: {2}",
+                    countOn, countOff, Path.GetFileName(Path.GetDirectoryName(GetPrimaryModsDir())) + @"\mods");
+            }
+        }
+
+        private void AddModDialog()
+        {
+            using (var dlg = new OpenFileDialog
+            {
+                Title = "Selecione um mod (.asi, .dll ou .zip)",
+                Filter = "Mods (*.asi;*.dll;*.zip)|*.asi;*.dll;*.zip|Todos os arquivos (*.*)|*.*",
+                Multiselect = true
+            })
+            {
+                if (dlg.ShowDialog() != DialogResult.OK) return;
+                string targetDir = GetPrimaryModsDir();
+                Directory.CreateDirectory(targetDir);
+                int added = 0;
+
+                foreach (var src in dlg.FileNames)
+                {
+                    try
+                    {
+                        if (src.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                        {
+                            using (var zip = ZipFile.OpenRead(src))
+                            {
+                                foreach (var entry in zip.Entries)
+                                {
+                                    string el = entry.Name.ToLowerInvariant();
+                                    if (!el.EndsWith(".asi") && !el.EndsWith(".dll")) continue;
+                                    string dst = Path.Combine(targetDir, entry.Name);
+                                    entry.ExtractToFile(dst, true);
+                                    added++;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            string dst = Path.Combine(targetDir, Path.GetFileName(src));
+                            File.Copy(src, dst, true);
+                            added++;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        MessageBox.Show("Erro ao adicionar " + Path.GetFileName(src) + ":\n" + ex.Message, "BrejalVI Beta 0.2", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                }
+                RefreshModsList();
+                _lblFooter.Text = string.Format("{0} arquivo(s) de mod adicionado(s) em {1}.", added, targetDir);
+            }
+        }
+
+        private void ToggleSelectedMod()
+        {
+            if (_lvMods.SelectedItems.Count == 0) return;
+            string path = _lvMods.SelectedItems[0].Tag as string;
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+            try
+            {
+                string target = path.EndsWith(".off", StringComparison.OrdinalIgnoreCase)
+                    ? path.Substring(0, path.Length - 4)
+                    : path + ".off";
+                if (File.Exists(target)) File.Delete(target);
+                File.Move(path, target);
+                RefreshModsList();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Não foi possível alternar o mod:\n" + ex.Message, "BrejalVI Beta 0.2", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private void RemoveSelectedMod()
+        {
+            if (_lvMods.SelectedItems.Count == 0) return;
+            string path = _lvMods.SelectedItems[0].Tag as string;
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+            if (MessageBox.Show("Remover o mod:\n" + Path.GetFileName(path) + "?", "BrejalVI Beta 0.2", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            try
+            {
+                File.Delete(path);
+                RefreshModsList();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Erro ao remover mod:\n" + ex.Message, "BrejalVI Beta 0.2", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private void RunFileScan()
+        {
+            if (_lvScan == null) return;
+            _lvScan.BeginUpdate();
+            _lvScan.Items.Clear();
+            int ok = 0, missingReq = 0, missingOpt = 0;
+
+            string gameDir = _txtGameDir != null ? _txtGameDir.Text.Trim() : "";
+            string exe = GetActiveExePath();
+            if (File.Exists(exe))
+            {
+                var fi = new FileInfo(exe);
+                AddScanRow("brejalvi.exe", "✔ OK", string.Format("{0:0.0} MB  ({1:dd/MM HH:mm})", fi.Length / 1048576.0, fi.LastWriteTime), PlayGreen1);
+                ok++;
+            }
+            else
+            {
+                AddScanRow("brejalvi.exe", "✖ Ausente", "Obrigatório — baixe a versão Full na aba Releases.", Color.FromArgb(248, 113, 113));
+                missingReq++;
+            }
+
+            string d3d = Path.Combine(Path.GetDirectoryName(exe) ?? _rootDir, @"D3D12\D3D12Core.dll");
+            if (!File.Exists(d3d)) d3d = Path.Combine(_rootDir, @"D3D12\D3D12Core.dll");
+            if (File.Exists(d3d)) { AddScanRow("D3D12 Agility SDK", "✔ OK", d3d, PlayGreen1); ok++; }
+            else { AddScanRow("D3D12 Agility SDK", "✖ Ausente", "D3D12\\D3D12Core.dll não encontrado.", Color.FromArgb(248, 113, 113)); missingReq++; }
+
+            string srLocal = Path.Combine(_rootDir, "shader-replace");
+            string srDev = Path.Combine(_rootDir, @"clancy-src\target\shader-replace");
+            string sr = Directory.Exists(srLocal) ? srLocal : srDev;
+            if (Directory.Exists(sr))
+            {
+                int nDxil = Directory.GetFiles(sr, "*.dxil", SearchOption.AllDirectories).Length;
+                AddScanRow("shader-replace", "✔ OK", string.Format("{0} arquivo(s) .dxil prontos", nDxil), PlayGreen1);
+                ok++;
+            }
+            else { AddScanRow("shader-replace", "✖ Ausente", "Pasta shader-replace não encontrada.", Color.FromArgb(248, 113, 113)); missingReq++; }
+
+            string script = Path.Combine(_rootDir, "run-rx7600-tuned.ps1");
+            if (File.Exists(script)) { AddScanRow("Script de execução", "✔ OK", "run-rx7600-tuned.ps1", PlayGreen1); ok++; }
+            else { AddScanRow("Script de execução", "✖ Ausente", "run-rx7600-tuned.ps1 não encontrado.", Color.FromArgb(248, 113, 113)); missingReq++; }
+
+            string gameExe = string.IsNullOrEmpty(gameDir) ? "" : Path.Combine(gameDir, "game_scarlett_master.exe");
+            if (!string.IsNullOrEmpty(gameExe) && File.Exists(gameExe)) { AddScanRow("Jogo (Scarlett)", "✔ OK", gameDir, PlayGreen1); ok++; }
+            else { AddScanRow("Jogo (Scarlett)", "⚠ Selecione", "Use 'Procurar' na aba Início para apontar game_scarlett_master.exe.", WarnAmber); missingOpt++; }
+
+            ScanDllGroup("AMD FSR", "fsr", new[] { "amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll" }, gameDir, ref ok, ref missingOpt);
+            ScanDllGroup("NVIDIA DLSS", "dlss", new[] { "nvngx_dlss.dll", "nvngx_dlssd.dll", "nvngx_dlssg.dll" }, gameDir, ref ok, ref missingOpt);
+            ScanDllGroup("Intel XeSS FG", "xess", new[] { "libxess_fg.dll", "libxell.dll" }, gameDir, ref ok, ref missingOpt);
+
+            _lvScan.EndUpdate();
+            if (_lblScanSummary != null)
+            {
+                _lblScanSummary.Text = string.Format("OK: {0}  •  Obrigatórios faltando: {1}  •  Opcionais: {2}", ok, missingReq, missingOpt);
+                _lblScanSummary.ForeColor = missingReq > 0 ? Color.FromArgb(248, 113, 113) : PlayGreen1;
+            }
+        }
+
+        private void ScanDllGroup(string label, string sub, string[] expected, string gameDir, ref int ok, ref int missingOpt)
+        {
+            string[] bases = string.IsNullOrEmpty(gameDir)
+                ? new[] { Path.Combine(_rootDir, "bin\\" + sub) }
+                : new[] { Path.Combine(_rootDir, "bin\\" + sub), Path.Combine(gameDir, @"clancy\bin\" + sub) };
+
+            string foundDir = null;
+            int foundCount = 0;
+            var missing = new List<string>();
+            foreach (var b in bases)
+            {
+                if (!Directory.Exists(b)) continue;
+                int c = expected.Count(f => File.Exists(Path.Combine(b, f)));
+                if (c > foundCount)
+                {
+                    foundCount = c;
+                    foundDir = b;
+                }
+            }
+            if (foundDir != null)
+            {
+                foreach (var f in expected)
+                    if (!File.Exists(Path.Combine(foundDir, f))) missing.Add(f);
+            }
+
+            if (foundCount == expected.Length)
+            {
+                AddScanRow(label, "✔ Completo", string.Format("{0}/{1} DLLs ({2})", foundCount, expected.Length, foundDir), PlayGreen1);
+                ok++;
+            }
+            else if (foundCount > 0)
+            {
+                AddScanRow(label, "⚠ Parcial", string.Format("{0}/{1} — falta: {2}", foundCount, expected.Length, string.Join(", ", missing)), WarnAmber);
+                missingOpt++;
+            }
+            else
+            {
+                AddScanRow(label, "○ Ausente", "Opcional — coloque em bin\\" + sub + "\\ se for usar.", TextMuted);
+                missingOpt++;
+            }
+        }
+
+        private void AddScanRow(string component, string status, string detail, Color col)
+        {
+            var item = new ListViewItem(component);
+            item.SubItems.Add(status);
+            item.SubItems.Add(detail);
+            item.ForeColor = col;
+            _lvScan.Items.Add(item);
+        }
+
+        private void CheckForUpdatesAsync()
+        {
+            _lblUpdateStatus.Text = "Consultando GitHub Releases...";
+            _lblUpdateStatus.ForeColor = CyanAccent;
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
+                    using (var wc = new WebClient())
+                    {
+                        wc.Headers.Add("User-Agent", "BrejalVI-Launcher");
+                        wc.Encoding = Encoding.UTF8;
+                        string json = wc.DownloadString(RepoLatestApiUrl);
+                        var m = Regex.Match(json, "\"tag_name\"\\s*:\\s*\"([^\"]+)\"");
+                        string tag = m.Success ? m.Groups[1].Value : "desconhecida";
+                        bool upToDate = string.Equals(tag, CurrentVersionTag, StringComparison.OrdinalIgnoreCase);
+
+                        BeginInvoke((Action)(() =>
+                        {
+                            if (upToDate)
+                            {
+                                _lblUpdateStatus.Text = string.Format("✔ Você já está na versão mais recente ({0})!", tag);
+                                _lblUpdateStatus.ForeColor = PlayGreen1;
+                            }
+                            else
+                            {
+                                _lblUpdateStatus.Text = string.Format("⬆ Nova versão disponível: {0} (instalada: {1}). Clique em 'Abrir Releases'!", tag, CurrentVersionTag);
+                                _lblUpdateStatus.ForeColor = WarnAmber;
+                            }
+                        }));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    BeginInvoke((Action)(() =>
+                    {
+                        _lblUpdateStatus.Text = "Erro ao verificar atualização: " + ex.Message;
+                        _lblUpdateStatus.ForeColor = Color.FromArgb(248, 113, 113);
+                    }));
+                }
+            });
+        }
+
+        private static void OpenUrl(string url)
+        {
+            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
+            catch (Exception ex) { MessageBox.Show("Erro ao abrir link:\n" + ex.Message, "BrejalVI Beta 0.2", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+        }
+
         private void BuildToolsPage()
         {
             _pageTools = new Panel { Location = new Point(24, 76), Size = new Size(812, 448), BackColor = Color.Transparent, Visible = false };
@@ -1200,6 +1736,7 @@ namespace BrejalVILauncher
                         case "shader_extra": _chkShaderExtra.Checked = val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase); break;
                         case "amd_shader_opt": _chkAmdShaderOpt.Checked = val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase); break;
                         case "skip_intro": _chkSkipIntro.Checked = val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase); break;
+                        case "no_mods": if (_chkNoMods != null) _chkNoMods.Checked = val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase); break;
                         case "measure_shaders": _chkMeasure.Checked = val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase); break;
                     }
                 }
@@ -1222,6 +1759,7 @@ namespace BrejalVILauncher
             sb.AppendLine("shader_extra = " + (_chkShaderExtra.Checked ? "1" : "0"));
             sb.AppendLine("amd_shader_opt = " + (_chkAmdShaderOpt.Checked ? "1" : "0"));
             sb.AppendLine("skip_intro = " + (_chkSkipIntro.Checked ? "1" : "0"));
+            sb.AppendLine("no_mods = " + (_chkNoMods != null && _chkNoMods.Checked ? "1" : "0"));
             sb.AppendLine("measure_shaders = " + (_chkMeasure.Checked ? "1" : "0"));
             File.WriteAllText(_settingsFile, sb.ToString(), Encoding.UTF8);
         }
@@ -1333,6 +1871,7 @@ namespace BrejalVILauncher
             else args.Append(" -ReuseClancyCache");
             if (_chkAmdShaderOpt.Checked) args.Append(" -AmdShaderOpt");
             if (!_chkSkipIntro.Checked) args.Append(" -NoSkipIntro");
+            if (_chkNoMods != null && _chkNoMods.Checked) args.Append(" -NoMods");
             if (_chkMeasure.Checked) args.Append(" -MeasureShaders");
 
             try

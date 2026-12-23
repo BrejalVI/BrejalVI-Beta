@@ -25,7 +25,8 @@ param(
     [switch]$MeasureShaders,
     [switch]$ShaderExtra,
     [switch]$NoLicm,
-    [switch]$AmdShaderOpt
+    [switch]$AmdShaderOpt,
+    [switch]$NoMods
 )
 
 $ErrorActionPreference = 'Stop'
@@ -68,6 +69,7 @@ $env:CLANCY_DATA_DIR = $DataDir
 $env:CLANCY_CACHE_DIR = $CacheDir
 $env:CLANCY_DISPLAY_SIZE = 'host'
 $env:CLANCY_SKIP_INTRO = if ($NoSkipIntro) { '0' } else { '1' }
+if ($NoMods) { $env:CLANCY_NO_MODS = '1' } else { Remove-Item Env:CLANCY_NO_MODS -ErrorAction SilentlyContinue }
 $env:CLANCY_PRIORITY = 'above_normal'
 $env:CLANCY_MMCSS = '1'
 $env:CLANCY_METRICS = Join-Path $LogsDir ("metrics-{0}.csv" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
