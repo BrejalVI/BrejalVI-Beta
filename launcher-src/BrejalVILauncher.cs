@@ -1025,7 +1025,7 @@ namespace BrejalVILauncher
 
             _chkNoMods = new CheckBox
             {
-                Text = "Desativar todos (CLANCY_NO_MODS)",
+                Text = "Desativar todos os mods (BrejalVI)",
                 Location = new Point(542, 34),
                 AutoSize = true,
                 ForeColor = TextPrimary,
@@ -1244,10 +1244,13 @@ namespace BrejalVILauncher
                     long bytes = new FileInfo(file).Length;
                     string sz = bytes >= 1048576 ? string.Format("{0:0.0} MB", bytes / 1048576.0) : string.Format("{0:0} KB", Math.Max(1, bytes / 1024.0));
 
+                    string displayDir = string.Equals(dir, GetPrimaryModsDir(), StringComparison.OrdinalIgnoreCase)
+                        ? @"BrejalVI\mods"
+                        : @"BrejalVI (Local)\mods";
                     var item = new ListViewItem(active ? "● Ativo" : "○ Desativado");
                     item.SubItems.Add(baseName);
                     item.SubItems.Add(sz);
-                    item.SubItems.Add(dir);
+                    item.SubItems.Add(displayDir);
                     item.Tag = file;
                     item.ForeColor = active ? PlayGreen1 : TextMuted;
                     _lvMods.Items.Add(item);
@@ -1258,8 +1261,8 @@ namespace BrejalVILauncher
             _lvMods.EndUpdate();
             if (_lblModsInfo != null)
             {
-                _lblModsInfo.Text = string.Format("{0} ativo(s), {1} desativado(s)  •  Pasta principal: {2}",
-                    countOn, countOff, Path.GetFileName(Path.GetDirectoryName(GetPrimaryModsDir())) + @"\mods");
+                _lblModsInfo.Text = string.Format("{0} ativo(s), {1} desativado(s)  •  Pasta principal: BrejalVI\\mods",
+                    countOn, countOff);
             }
         }
 
