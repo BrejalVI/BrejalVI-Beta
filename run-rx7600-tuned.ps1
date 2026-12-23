@@ -26,7 +26,8 @@ param(
     [switch]$ShaderExtra,
     [switch]$NoLicm,
     [switch]$AmdShaderOpt,
-    [switch]$NoMods
+    [switch]$NoMods,
+    [switch]$NoKeepDrawn
 )
 
 $ErrorActionPreference = 'Stop'
@@ -82,6 +83,12 @@ $env:CLANCY_PHYS_PRESSURE = '1'     # Reacao por RAM fisica livre
 $env:CLANCY_COMMIT_PRESSURE = '1'   # Evita thrashing de page file
 $env:CLANCY_SPILL_GUARD = '1'       # Solta heaps vazios cedo em 8 GB VRAM
 $env:CLANCY_SMALL_HEAPS = '1'       # Heaps menores (32 MB)
+$env:CLANCY_PIPELINE_BLOBS_MEMORY_MB = '64' # Reduz blobs retidos na RAM (128 -> 64 MB, runtime-only)
+if ($NoKeepDrawn) {
+    $env:CLANCY_KEEP_DRAWN_PIPELINES = '0'  # Impede acumulo de pipes_kept em sessoes longas
+} else {
+    Remove-Item Env:CLANCY_KEEP_DRAWN_PIPELINES -ErrorAction SilentlyContinue
+}
 
 $env:CLANCY_FRAME_RATE = $FrameRate
 if ($Anisotropy -eq 'title') {

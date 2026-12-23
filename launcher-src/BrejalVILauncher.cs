@@ -269,6 +269,7 @@ namespace BrejalVILauncher
         private CheckBox _chkAmdShaderOpt;
         private CheckBox _chkMeasure;
         private CheckBox _chkSkipIntro;
+        private CheckBox _chkNoKeepDrawn;
 
         // Stats
         private Label _lblStatFps;
@@ -1525,8 +1526,82 @@ namespace BrejalVILauncher
             AddToolCard(card, 24, 270, "Restaurar Backup", "Volta o settings.ini para antes do perfil Híbrido", "Restaurar", RestoreBackup, WarnAmber);
             AddToolCard(card, 414, 270, "Pasta do Launcher", "Abre a pasta onde o BrejalVI está salvo", "Abrir Pasta", () => OpenPath(_rootDir), Accent);
 
+            // Compact RAM/VRAM maintenance strip
+            var ramBar = new RoundedPanel { Location = new Point(24, 372), Size = new Size(764, 52), Radius = 12, FillColor = Color.FromArgb(25, 29, 42), BorderColor = CardBorder };
+            _chkNoKeepDrawn = new CheckBox
+            {
+                Text = "Liberar pipelines antigos automaticamente (-RAM / -VRAM em sessões longas)",
+                Location = new Point(16, 15),
+                AutoSize = true,
+                ForeColor = TextPrimary,
+                BackColor = Color.Transparent,
+                Font = new Font("Segoe UI", 8.6f, FontStyle.Bold)
+            };
+            ramBar.Controls.Add(_chkNoKeepDrawn);
+
+            var btnTrimPipes = new ModernButton
+            {
+                Text = "Enxugar Pipelines",
+                Location = new Point(604, 9),
+                Size = new Size(146, 34),
+                Radius = 9,
+                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+                NormalColor = Color.FromArgb(36, 41, 58),
+                HoverColor = Color.FromArgb(52, 58, 82),
+                BorderCol = PlayGreen1,
+                ForeColor = TextPrimary
+            };
+            btnTrimPipes.Click += (s, e) => TrimPipelineLists();
+            ramBar.Controls.Add(btnTrimPipes);
+            card.Controls.Add(ramBar);
+
             _pageTools.Controls.Add(card);
             Controls.Add(_pageTools);
+        }
+
+        private void TrimPipelineLists()
+        {
+            string[] cacheCandidates =
+            {
+                Path.Combine(_rootDir, @"cache-shader-amd-opt\pipelines"),
+                Path.Combine(_rootDir, @"cache-shader-extra\pipelines"),
+                Path.Combine(_rootDir, @"run-cache\pipelines")
+            };
+            string[] files = { "drawn-pipelines.txt", "dispatched-pipelines.txt", "quad-pipelines.txt" };
+            int trimmed = 0;
+            int linesCleared = 0;
+
+            foreach (var dir in cacheCandidates)
+            {
+                if (!Directory.Exists(dir)) continue;
+                foreach (var fn in files)
+                {
+                    string fp = Path.Combine(dir, fn);
+                    if (!File.Exists(fp)) continue;
+                    try
+                    {
+                        var lines = File.ReadAllLines(fp);
+                        if (lines.Length == 0) continue;
+                        File.Copy(fp, fp + ".bak", true);
+                        linesCleared += lines.Length;
+                        File.WriteAllText(fp, string.Empty, Encoding.ASCII);
+                        trimmed++;
+                    }
+                    catch { }
+                }
+            }
+
+            if (trimmed > 0)
+            {
+                MessageBox.Show(
+                    string.Format("Listas enxugadas com sucesso!\n{0} arquivo(s) limpo(s) ({1:N0} entradas removidas).\nBackup salvo como .bak.\n\nOs shaders e o cache dstorage permanecem intactos!", trimmed, linesCleared),
+                    "BrejalVI Beta 0.2", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                _lblFooter.Text = string.Format("Pipelines enxugados ({0:N0} entradas liberadas)!", linesCleared);
+            }
+            else
+            {
+                MessageBox.Show("As listas de pipelines já estão limpas!", "BrejalVI Beta 0.2", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
         }
 
         private void AddToolCard(Control parent, int x, int y, string title, string desc, string btnText, Action action, Color accent)
@@ -1740,6 +1815,7 @@ namespace BrejalVILauncher
                         case "amd_shader_opt": _chkAmdShaderOpt.Checked = val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase); break;
                         case "skip_intro": _chkSkipIntro.Checked = val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase); break;
                         case "no_mods": if (_chkNoMods != null) _chkNoMods.Checked = val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase); break;
+                        case "no_keep_drawn": if (_chkNoKeepDrawn != null) _chkNoKeepDrawn.Checked = val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase); break;
                         case "measure_shaders": _chkMeasure.Checked = val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase); break;
                     }
                 }
@@ -1763,6 +1839,7 @@ namespace BrejalVILauncher
             sb.AppendLine("amd_shader_opt = " + (_chkAmdShaderOpt.Checked ? "1" : "0"));
             sb.AppendLine("skip_intro = " + (_chkSkipIntro.Checked ? "1" : "0"));
             sb.AppendLine("no_mods = " + (_chkNoMods != null && _chkNoMods.Checked ? "1" : "0"));
+            sb.AppendLine("no_keep_drawn = " + (_chkNoKeepDrawn != null && _chkNoKeepDrawn.Checked ? "1" : "0"));
             sb.AppendLine("measure_shaders = " + (_chkMeasure.Checked ? "1" : "0"));
             File.WriteAllText(_settingsFile, sb.ToString(), Encoding.UTF8);
         }
@@ -1875,6 +1952,7 @@ namespace BrejalVILauncher
             if (_chkAmdShaderOpt.Checked) args.Append(" -AmdShaderOpt");
             if (!_chkSkipIntro.Checked) args.Append(" -NoSkipIntro");
             if (_chkNoMods != null && _chkNoMods.Checked) args.Append(" -NoMods");
+            if (_chkNoKeepDrawn != null && _chkNoKeepDrawn.Checked) args.Append(" -NoKeepDrawn");
             if (_chkMeasure.Checked) args.Append(" -MeasureShaders");
 
             try
