@@ -1,16 +1,16 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Executa o BrejalVI Beta 0.1 (Windows / D3D12, Fat-LTO + x86-64-v3) com a
-  configuracao campea de 18:14 (27,0/28,9 FPS base ~54-58 com XeSS FG 2x,
-  8,5% oscilacao, 6.288 MB VRAM, 14.984 MB RAM) sem alterar os arquivos do jogo.
+  Executa o BrejalVI Beta 0.2 (Windows / D3D12, thin-LTO estavel) com a
+  configuracao campea de 18:14 + rede de seguranca de SLAB_REUSE (inspirada
+  no VIctory Bogdy V2.7.0) sem alterar os arquivos originais do jogo.
 #>
 param(
     [string]$GameDir = '',
     [switch]$ReuseClancyCache,
     [switch]$ReuseClancySaves,
-    [int]$StreamBudgetMB = 2200,
-    [int]$CardBudgetMB = 6800,
+    [int]$StreamBudgetMB = 1800,
+    [int]$CardBudgetMB = 6400,
     [ValidateSet('fsr4-ultraq', 'fsr4-85', 'fsr4-quality', 'fsr4-native', 'xbox-native', 'fsr3-quality')]
     [string]$Preset = 'fsr4-85',
     [ValidateSet('default', 'amd-proxy', 'xess-fg', 'off')]
@@ -94,6 +94,27 @@ $env:CLANCY_GEOMETRY_CHUNK_MB = '2'
 $env:CLANCY_BARRIER_BATCH = '1'
 $env:CLANCY_SLAB_REUSE = '1'
 
+# Rede de seguranca SLAB_REUSE (inspirada no VIctory Bogdy V2.7.0):
+# Se uma sessao terminar com erro enquanto SLAB_REUSE=1 estava ativo,
+# as proximas 3 partidas rodam automaticamente com CLANCY_SLAB_REUSE=0.
+$SlabFallbackFile = Join-Path $LogsDir 'gpu-hang-slab-reuse-off.txt'
+$SlabForcedOff = $false
+if (Test-Path -LiteralPath $SlabFallbackFile -PathType Leaf) {
+    $rawLeft = (Get-Content -LiteralPath $SlabFallbackFile -TotalCount 1 -ErrorAction SilentlyContinue)
+    $left = 1
+    if ("$rawLeft".Trim() -match '^\d+$') { $left = [Math]::Min([int]"$rawLeft".Trim(), 3) }
+    if ($left -gt 1) {
+        Set-Content -LiteralPath $SlabFallbackFile -Value ($left - 1) -Encoding ASCII
+    } else {
+        Remove-Item -LiteralPath $SlabFallbackFile -Force -ErrorAction SilentlyContinue
+    }
+    if ($left -gt 0) {
+        $env:CLANCY_SLAB_REUSE = '0'
+        $SlabForcedOff = $true
+        Write-Host ("Rede de seguranca: CLANCY_SLAB_REUSE=0 nesta partida (restam {0} antes de voltar ao normal)." -f ([Math]::Max(0, $left - 1))) -ForegroundColor Yellow
+    }
+}
+
 # Leitura rapida de disco (vencedor de 18:14, sem invalidar cache de shaders)
 $env:CLANCY_FAST_BCPACK = '1'
 $env:CLANCY_DSTORAGE_WORKERS = '6'
@@ -149,7 +170,7 @@ switch ($FgMode) {
     }
 }
 
-Write-Host "BrejalVI Beta 0.1 | Preset: $Preset | FG: $FgMode | Console: $Console" -ForegroundColor Yellow
+Write-Host "BrejalVI Beta 0.2 | Preset: $Preset | FG: $FgMode | Console: $Console" -ForegroundColor Yellow
 
 # Passes extras de shader (10/10)
 if ($ShaderExtra) {
@@ -196,8 +217,20 @@ if ($Console -eq 'series-x') {
     Remove-Item Env:CLANCY_RESOLUTION -ErrorAction SilentlyContinue
 }
 
-Write-Host "Iniciando (stream=${StreamBudgetMB}MB, card=${CardBudgetMB}MB) | Cache: $CacheDir" -ForegroundColor Cyan
+Write-Host "Iniciando (stream=${StreamBudgetMB}MB, card=${CardBudgetMB}MB) | SLAB_REUSE=$($env:CLANCY_SLAB_REUSE) | Cache: $CacheDir" -ForegroundColor Cyan
 Write-Host "Metricas em: $LogsDir" -ForegroundColor DarkGray
 
+$StallsLog = Join-Path $DataDir 'stalls.log'
+$StallBefore = if (Test-Path $StallsLog) { (Get-Item $StallsLog).LastWriteTimeUtc } else { [datetime]::MinValue }
+
 & $Exe run --lang pt-BR --console $Console --execute --stream-budget $StreamBudgetMB --card-budget $CardBudgetMB $GameExe
-exit $LASTEXITCODE
+$rc = $LASTEXITCODE
+
+$StallAfter = if (Test-Path $StallsLog) { (Get-Item $StallsLog).LastWriteTimeUtc } else { [datetime]::MinValue }
+$HadNewStall = $StallAfter -gt $StallBefore
+if (-not $SlabForcedOff -and $env:CLANCY_SLAB_REUSE -eq '1' -and ($rc -ne 0 -or $HadNewStall)) {
+    Set-Content -LiteralPath $SlabFallbackFile -Value '3' -Encoding ASCII
+    Write-Host "Aviso: encerramento anormal/stall detectado (RC=$rc). Proximas 3 partidas rodarao com CLANCY_SLAB_REUSE=0 automaticamente." -ForegroundColor Yellow
+}
+
+exit $rc

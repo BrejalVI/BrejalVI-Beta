@@ -79,9 +79,9 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# Across crates: full Fat-LTO (as larp-more-better v0.8+ & victory-bogdy)
-# maximizes inlining across clancy-hle <-> clancy-gpu <-> clancy-shader.
-lto = "fat"
+# Across crates: every title call enters `clancy-hle` and crosses into
+# `clancy-gpu`, and without this nothing is inlined over that line.
+lto = "thin"
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p clancy --features diagnostics`),

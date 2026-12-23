@@ -286,7 +286,7 @@ namespace BrejalVILauncher
             _launcherSrcDir = Path.Combine(_rootDir, "launcher-src");
             _settingsFile = Path.Combine(_rootDir, "launcher-settings.ini");
 
-            Text = "BrejalVI Beta 0.1";
+            Text = "BrejalVI Beta 0.2";
             ClientSize = new Size(860, 560);
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
@@ -475,7 +475,7 @@ namespace BrejalVILauncher
 
             var lblHeroTitle = new Label
             {
-                Text = "BETA 0.1  •  WINDOWS PORT",
+                Text = "BETA 0.2  •  WINDOWS PORT",
                 Font = new Font("Segoe UI", 10.5f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(255, 118, 178),
                 AutoSize = true,
@@ -735,15 +735,15 @@ namespace BrejalVILauncher
             cardRight.Controls.Add(CreateSectionTitle("MEMÓRIA & SHADERS", 20, 14));
 
             cardRight.Controls.Add(CreateFieldLabel("Stream Budget (MB):", 20, 46));
-            _numStream = CreateNumeric(192, 42, 118, 1000, 6236, 2200, 100);
+            _numStream = CreateNumeric(192, 42, 118, 1000, 6236, 1800, 100);
             cardRight.Controls.Add(_numStream);
 
             cardRight.Controls.Add(CreateFieldLabel("Card Budget (MB):", 20, 86));
-            _numCard = CreateNumeric(192, 82, 118, 3000, 16384, 6800, 100);
+            _numCard = CreateNumeric(192, 82, 118, 3000, 16384, 6400, 100);
             cardRight.Controls.Add(_numCard);
 
             _chkShaderExtra = CreateCheck("Shader-Extra (10/10 passes c/ LICM)", 20, 122, true);
-            _chkAmdShaderOpt = CreateCheck("Leituras avançadas (Beta 0.1)", 20, 152, true);
+            _chkAmdShaderOpt = CreateCheck("Leituras avançadas (Beta 0.2)", 20, 152, true);
             _chkSkipIntro = CreateCheck("Pular vídeo de introdução", 20, 182, true);
             _chkMeasure = CreateCheck("Medir tempo por shader (CSV)", 20, 212, false);
 
@@ -1307,7 +1307,7 @@ namespace BrejalVILauncher
             var gameDir = _txtGameDir.Text.Trim();
             if (string.IsNullOrEmpty(gameDir) || !File.Exists(Path.Combine(gameDir, "game_scarlett_master.exe")))
             {
-                MessageBox.Show("Selecione a pasta do jogo (onde está game_scarlett_master.exe) usando o botão 'Procurar'.", "BrejalVI Beta 0.1", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("Selecione a pasta do jogo (onde está game_scarlett_master.exe) usando o botão 'Procurar'.", "BrejalVI Beta 0.2", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             var script = Path.Combine(_rootDir, "run-rx7600-tuned.ps1");
