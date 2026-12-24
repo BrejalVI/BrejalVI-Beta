@@ -224,7 +224,7 @@ namespace BrejalVILauncher
         private readonly string _launcherSrcDir;
         private readonly string _settingsFile;
 
-        private const string CurrentVersionTag = "v0.2-beta";
+        private const string CurrentVersionTag = "v0.3-beta";
         private const string RepoReleasesUrl = "https://github.com/BrejalVI/BrejalVI-Beta/releases/latest";
         private const string RepoLatestApiUrl = "https://api.github.com/repos/BrejalVI/BrejalVI-Beta/releases/latest";
 
@@ -310,7 +310,7 @@ namespace BrejalVILauncher
             _launcherSrcDir = Path.Combine(_rootDir, "launcher-src");
             _settingsFile = Path.Combine(_rootDir, "launcher-settings.ini");
 
-            Text = "BrejalVI Beta 0.2";
+            Text = "BrejalVI Beta 0.3";
             ClientSize = new Size(860, 560);
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
@@ -511,7 +511,7 @@ namespace BrejalVILauncher
 
             var lblHeroTitle = new Label
             {
-                Text = "BETA 0.2  •  WINDOWS PORT",
+                Text = "BETA 0.3  •  WINDOWS PORT",
                 Font = new Font("Segoe UI", 10.5f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(255, 118, 178),
                 AutoSize = true,
@@ -797,7 +797,7 @@ namespace BrejalVILauncher
             cardRight.Controls.Add(_numCard);
 
             _chkShaderExtra = CreateCheck("Shader-Extra (10/10 passes c/ LICM)", 20, 122, true);
-            _chkAmdShaderOpt = CreateCheck("Leituras avançadas (Beta 0.2)", 20, 152, true);
+            _chkAmdShaderOpt = CreateCheck("Leituras avançadas (Beta 0.3)", 20, 152, true);
             _chkSkipIntro = CreateCheck("Pular vídeo de introdução", 20, 182, true);
             _chkMeasure = CreateCheck("Medir tempo por shader (CSV)", 20, 212, false);
 
@@ -1349,7 +1349,7 @@ namespace BrejalVILauncher
                     }
                     catch (Exception ex)
                     {
-                        MessageBox.Show("Erro ao adicionar " + Path.GetFileName(src) + ":\n" + ex.Message, "BrejalVI Beta 0.2", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        MessageBox.Show("Erro ao adicionar " + Path.GetFileName(src) + ":\n" + ex.Message, "BrejalVI Beta 0.3", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     }
                 }
                 RefreshModsList();
@@ -1373,7 +1373,7 @@ namespace BrejalVILauncher
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Não foi possível alternar o mod:\n" + ex.Message, "BrejalVI Beta 0.2", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("Não foi possível alternar o mod:\n" + ex.Message, "BrejalVI Beta 0.3", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
@@ -1382,7 +1382,7 @@ namespace BrejalVILauncher
             if (_lvMods.SelectedItems.Count == 0) return;
             string path = _lvMods.SelectedItems[0].Tag as string;
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
-            if (MessageBox.Show("Remover o mod:\n" + Path.GetFileName(path) + "?", "BrejalVI Beta 0.2", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            if (MessageBox.Show("Remover o mod:\n" + Path.GetFileName(path) + "?", "BrejalVI Beta 0.3", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             try
             {
                 File.Delete(path);
@@ -1390,7 +1390,7 @@ namespace BrejalVILauncher
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Erro ao remover mod:\n" + ex.Message, "BrejalVI Beta 0.2", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("Erro ao remover mod:\n" + ex.Message, "BrejalVI Beta 0.3", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
@@ -1762,7 +1762,7 @@ namespace BrejalVILauncher
         private static void OpenUrl(string url)
         {
             try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
-            catch (Exception ex) { MessageBox.Show("Erro ao abrir link:\n" + ex.Message, "BrejalVI Beta 0.2", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+            catch (Exception ex) { MessageBox.Show("Erro ao abrir link:\n" + ex.Message, "BrejalVI Beta 0.3", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         }
 
         private void BuildToolsPage()
@@ -1848,12 +1848,12 @@ namespace BrejalVILauncher
             {
                 MessageBox.Show(
                     string.Format("Listas enxugadas com sucesso!\n{0} arquivo(s) limpo(s) ({1:N0} entradas removidas).\nBackup salvo como .bak.\n\nOs shaders e o cache dstorage permanecem intactos!", trimmed, linesCleared),
-                    "BrejalVI Beta 0.2", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    "BrejalVI Beta 0.3", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 _lblFooter.Text = string.Format("Pipelines enxugados ({0:N0} entradas liberadas)!", linesCleared);
             }
             else
             {
-                MessageBox.Show("As listas de pipelines já estão limpas!", "BrejalVI Beta 0.2", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("As listas de pipelines já estão limpas!", "BrejalVI Beta 0.3", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
         }
 
@@ -2183,7 +2183,7 @@ namespace BrejalVILauncher
             var gameDir = _txtGameDir.Text.Trim();
             if (string.IsNullOrEmpty(gameDir) || !File.Exists(Path.Combine(gameDir, "game_scarlett_master.exe")))
             {
-                MessageBox.Show("Selecione a pasta do jogo (onde está game_scarlett_master.exe) usando o botão 'Procurar'.", "BrejalVI Beta 0.2", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("Selecione a pasta do jogo (onde está game_scarlett_master.exe) usando o botão 'Procurar'.", "BrejalVI Beta 0.3", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             var script = Path.Combine(_rootDir, "run-rx7600-tuned.ps1");

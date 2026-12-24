@@ -1,9 +1,9 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
-  Executa o BrejalVI Beta 0.2 (Windows / D3D12, thin-LTO estavel) com a
-  configuracao campea de 18:14 + rede de seguranca de SLAB_REUSE (inspirada
-  no VIctory Bogdy V2.7.0) sem alterar os arquivos originais do jogo.
+  Executa o BrejalVI Beta 0.3 (base Clancy v2.1.0-test.2, Windows / D3D12,
+  thin-LTO estavel) com melhorias de nitidez, streaming e memoria para
+  16 GB RAM / 8 GB VRAM sem alterar os arquivos originais do jogo.
 #>
 param(
     [string]$GameDir = '',
@@ -36,12 +36,25 @@ if ([string]::IsNullOrWhiteSpace($GameDir)) {
     throw "Informe -GameDir com a pasta que contem game_scarlett_master.exe (ou abra pelo BrejalVI-Launcher.exe)."
 }
 
-$Exe = Join-Path $PSScriptRoot 'brejalvi.exe'
+$Exe = Join-Path $PSScriptRoot 'clancy-src-v21\target\release\brejalvi.exe'
+if (-not (Test-Path $Exe)) {
+    $Exe = Join-Path $PSScriptRoot 'brejalvi.exe'
+}
 if (-not (Test-Path $Exe)) {
     $Exe = Join-Path $PSScriptRoot 'clancy-src\target\release\brejalvi.exe'
 }
 if (-not (Test-Path $Exe)) {
     throw "brejalvi.exe nao encontrado em $PSScriptRoot."
+}
+
+$ReplaceCandidates = @(
+    (Join-Path $PSScriptRoot 'shader-replace'),
+    (Join-Path $PSScriptRoot 'bin\shader-replace'),
+    (Join-Path $PSScriptRoot 'clancy-src-v21\shader-replace-compiled')
+)
+$SelectedReplace = $ReplaceCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($SelectedReplace) {
+    $env:CLANCY_SHADER_REPLACE = $SelectedReplace
 }
 
 $GameExe = Join-Path $GameDir 'game_scarlett_master.exe'
@@ -86,6 +99,7 @@ $env:CLANCY_SPILL_GUARD = '1'       # Solta heaps vazios cedo em 8 GB VRAM
 $env:CLANCY_SMALL_HEAPS = '1'       # Heaps menores (32 MB)
 $env:CLANCY_PIPELINE_BLOBS_MEMORY_MB = '128' # Equilibrio: evita reloads de 64 MB sem estourar 16 GB RAM como 256 MB
 $env:CLANCY_PIPELINE_WAIT_MS = '16' # Limita espera de pipeline nao-critico a 16 ms (evita travadas longas)
+$env:CLANCY_KEEP_WORLD_LOAD = '0'   # Nao prende todos os pipelines da carga do mundo na RAM (16 GB)
 if ($NoKeepDrawn) {
     $env:CLANCY_KEEP_DRAWN_PIPELINES = '0'  # Impede acumulo de pipes_kept em sessoes longas
 } else {
@@ -104,6 +118,20 @@ $env:CLANCY_GEOMETRY_CHUNK_MB = '2'
 # Nivel 1 (sem perda, barreiras e fragmentacao de VRAM)
 $env:CLANCY_BARRIER_BATCH = '1'
 $env:CLANCY_SLAB_REUSE = '1'
+
+# Melhorias v0.3 sobre base Clancy 2.1.0-test.2 (thin-LTO estavel)
+$env:CLANCY_TEX_KEEP_HOT = '1'           # Descarta mips frios antes dos reutilizados
+$env:CLANCY_AMD_TRILINEAR_ANISO = '1'    # Sobe samplers trilineares wrap/mirror para 16x AF na AMD
+$env:CLANCY_STATIC_ANISO = 'wrap+clamp'  # Sobe samplers estaticos (root signature) para 16x AF
+$env:CLANCY_ASYNC_SAVES = '1'            # Grava saves em thread propria sem micro-trava
+$env:CLANCY_HEAP_KEEP = '1'              # v2.1: segura blocos de VRAM por 2 min em placas 8 GB
+$env:CLANCY_TEXHEAP_COMPACT_MS = '1'     # v2.0: compactacao de heaps <= 1 ms/frame
+$env:CLANCY_MIP_CHANGES_APART = '1'      # v2.0: separa mudancas de mip das de buffer
+$env:CLANCY_PIECES_READ_IN_PLACE = '1'   # v2.0: le geometria streamed direto da arena
+$env:CLANCY_SKIP_TITLE_CLWB = '1'        # v2.0: corta loop CLWB redundante
+$env:CLANCY_SLOT_VIEWS_SKIP = '1'        # v2.0: pula tabelas sem views
+$env:CLANCY_PIPELINE_ASK_AHEAD = '1'     # v2.0: pede pipeline no bind antes do 1o draw
+Remove-Item Env:CLANCY_GPU_DETILE -ErrorAction SilentlyContinue # OFF: suspeito dos quadros P&B
 
 # Rede de seguranca SLAB_REUSE (inspirada no VIctory Bogdy V2.7.0):
 # Se uma sessao terminar com erro enquanto SLAB_REUSE=1 estava ativo,
@@ -134,14 +162,14 @@ $env:CLANCY_DSTORAGE_WORKERS = '6'
 Remove-Item Env:CLANCY_HOST_MAX_WAVE, Env:CLANCY_PIPELINE_HOLD, Env:CLANCY_PIPELINE_BACKGROUND_THREADS, Env:CLANCY_HOST_FLOAT, Env:CLANCY_QUAD_SWIZZLE, Env:CLANCY_DSTORAGE_STAGING_MB, Env:CLANCY_DSTORAGE_PRIORITY, Env:MIMALLOC_ALLOW_LARGE_OS_PAGES -ErrorAction SilentlyContinue
 
 # Upscaler
-Remove-Item Env:CLANCY_UPSCALER, Env:CLANCY_FSR_VERSION, Env:CLANCY_UPSCALER_SCALE, Env:CLANCY_SHARPENING -ErrorAction SilentlyContinue
+Remove-Item Env:CLANCY_UPSCALER, Env:CLANCY_FSR_VERSION, Env:CLANCY_UPSCALER_SCALE, Env:CLANCY_SHARPENING, Env:CLANCY_MIP_BIAS -ErrorAction SilentlyContinue
 switch ($Preset) {
     'xbox-native'  { $env:CLANCY_UPSCALER = 'off' }
-    'fsr4-ultraq'  { $env:CLANCY_UPSCALER = 'fsr'; $env:CLANCY_FSR_VERSION = '4'; $env:CLANCY_UPSCALER_SCALE = 'ultra quality'; $env:CLANCY_SHARPENING = '0.3' }
-    'fsr4-85'      { $env:CLANCY_UPSCALER = 'fsr'; $env:CLANCY_FSR_VERSION = '4'; $env:CLANCY_UPSCALER_SCALE = '0.85'; $env:CLANCY_SHARPENING = '0.5' }
-    'fsr4-quality' { $env:CLANCY_UPSCALER = 'fsr'; $env:CLANCY_FSR_VERSION = '4'; $env:CLANCY_UPSCALER_SCALE = 'quality'; $env:CLANCY_SHARPENING = '0.3' }
+    'fsr4-ultraq'  { $env:CLANCY_UPSCALER = 'fsr'; $env:CLANCY_FSR_VERSION = '4'; $env:CLANCY_UPSCALER_SCALE = 'ultra quality'; $env:CLANCY_SHARPENING = '0.35'; $env:CLANCY_MIP_BIAS = '-0.38' }
+    'fsr4-85'      { $env:CLANCY_UPSCALER = 'fsr'; $env:CLANCY_FSR_VERSION = '4'; $env:CLANCY_UPSCALER_SCALE = '0.85'; $env:CLANCY_SHARPENING = '0.5'; $env:CLANCY_MIP_BIAS = '-0.23' }
+    'fsr4-quality' { $env:CLANCY_UPSCALER = 'fsr'; $env:CLANCY_FSR_VERSION = '4'; $env:CLANCY_UPSCALER_SCALE = 'quality'; $env:CLANCY_SHARPENING = '0.35'; $env:CLANCY_MIP_BIAS = '-0.58' }
     'fsr4-native'  { $env:CLANCY_UPSCALER = 'fsr'; $env:CLANCY_FSR_VERSION = '4'; $env:CLANCY_UPSCALER_SCALE = 'native'; $env:CLANCY_SHARPENING = '0.4' }
-    'fsr3-quality' { $env:CLANCY_UPSCALER = 'fsr'; $env:CLANCY_FSR_VERSION = '3'; $env:CLANCY_UPSCALER_SCALE = 'quality'; $env:CLANCY_SHARPENING = '0.2' }
+    'fsr3-quality' { $env:CLANCY_UPSCALER = 'fsr'; $env:CLANCY_FSR_VERSION = '3'; $env:CLANCY_UPSCALER_SCALE = 'quality'; $env:CLANCY_SHARPENING = '0.25'; $env:CLANCY_MIP_BIAS = '-0.58' }
 }
 
 # Localiza DLLs de FSR e XeSS sem caminho fixo
@@ -181,7 +209,7 @@ switch ($FgMode) {
     }
 }
 
-Write-Host "BrejalVI Beta 0.2 | Preset: $Preset | FG: $FgMode | Console: $Console" -ForegroundColor Yellow
+Write-Host "BrejalVI Beta 0.3 | Preset: $Preset | FG: $FgMode | Console: $Console" -ForegroundColor Yellow
 
 # Passes extras de shader (10/10)
 if ($ShaderExtra) {
@@ -189,7 +217,7 @@ if ($ShaderExtra) {
     $env:CLANCY_SHADER_DOM_LOADS = '1'
     $env:CLANCY_SHADER_MEM_FENCE = '1'
     $env:CLANCY_SHADER_RANGES = '1'
-    if ($NoLicm) { Remove-Item Env:CLANCY_SHADER_LICM -ErrorAction SilentlyContinue } else { $env:CLANCY_SHADER_LICM = '1' }
+    Remove-Item Env:CLANCY_SHADER_LICM -ErrorAction SilentlyContinue # Desligado na v2.0 (regressao AMD)
     $env:CLANCY_SHADER_GUARDED = '1'
     $env:CLANCY_SHADER_HOIST = '1'
     $env:CLANCY_SHADER_WAVE_UNIFORM = '1'
@@ -205,7 +233,7 @@ if ($ShaderExtra) {
 if ($AmdShaderOpt) {
     $env:CLANCY_WIDE_LOADS = '1'
     $env:CLANCY_UNIFORM_LOADS = '1'
-    $env:CLANCY_NATIVE_F16 = '1'
+    Remove-Item Env:CLANCY_NATIVE_F16 -ErrorAction SilentlyContinue # Desligado na v2.0 (regressao AMD)
     $env:CLANCY_NATIVE_BIT_OPS = '1'
     $env:CLANCY_LDS_BATCH = '1'
     $env:CLANCY_SHADER_LOWER_OPT = '1'
@@ -228,7 +256,16 @@ if ($Console -eq 'series-x') {
     Remove-Item Env:CLANCY_RESOLUTION -ErrorAction SilentlyContinue
 }
 
-if ($PrepareOnly) { Write-Host "Aviso: preparacao automatica (CLANCY_PREPARE_ONLY) chega na v0.3-beta. Iniciando normalmente para aquecer o cache..." -ForegroundColor Yellow }
+if ($PrepareOnly) {
+    $env:CLANCY_PREPARE_ONLY = '1'
+    $env:CLANCY_PRELOAD_THREADS = '8' # Limite seguro AMD (dobro do padrao 4 em 16 GB RAM)
+    Write-Host "=== MODO PREPARAR SHADERS ===" -ForegroundColor Magenta
+    Write-Host "Compilando e salvando o cache de shaders e pipelines com suas flags atuais (8 threads)." -ForegroundColor Yellow
+    Write-Host "A janela fechara sozinha quando concluir (nao precisa abrir o menu do jogo)." -ForegroundColor Yellow
+} else {
+    Remove-Item Env:CLANCY_PREPARE_ONLY, Env:CLANCY_PRELOAD_THREADS -ErrorAction SilentlyContinue
+}
+
 Write-Host "Iniciando (stream=${StreamBudgetMB}MB, card=${CardBudgetMB}MB) | SLAB_REUSE=$($env:CLANCY_SLAB_REUSE) | Cache: $CacheDir" -ForegroundColor Cyan
 Write-Host "Metricas em: $LogsDir" -ForegroundColor DarkGray
 
