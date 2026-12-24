@@ -10,6 +10,7 @@ using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -611,7 +612,7 @@ namespace BrejalVILauncher
             _txtGameDir = new TextBox
             {
                 Location = new Point(18, 38),
-                Size = new Size(444, 28),
+                Size = new Size(368, 28),
                 BackColor = InputBg,
                 ForeColor = TextPrimary,
                 BorderStyle = BorderStyle.FixedSingle,
@@ -623,10 +624,10 @@ namespace BrejalVILauncher
             var btnBrowse = new ModernButton
             {
                 Text = "Procurar",
-                Location = new Point(472, 35),
-                Size = new Size(92, 32),
+                Location = new Point(394, 35),
+                Size = new Size(86, 32),
                 Radius = 9,
-                Font = new Font("Segoe UI", 8.8f, FontStyle.Bold),
+                Font = new Font("Segoe UI", 8.6f, FontStyle.Bold),
                 NormalColor = InputBg,
                 HoverColor = Color.FromArgb(42, 48, 68),
                 BorderCol = CardBorder
@@ -640,20 +641,38 @@ namespace BrejalVILauncher
             };
             launchCard.Controls.Add(btnBrowse);
 
+            var btnShaders = new ModernButton
+            {
+                Text = "Shaders",
+                Location = new Point(490, 20),
+                Size = new Size(122, 56),
+                Radius = 14,
+                Font = new Font("Segoe UI", 10.5f, FontStyle.Bold),
+                NormalColor = Color.FromArgb(40, 32, 72),
+                NormalColor2 = Color.FromArgb(24, 48, 76),
+                HoverColor = Color.FromArgb(58, 44, 98),
+                BorderCol = CyanAccent,
+                ForeColor = CyanAccent
+            };
+            btnShaders.Click += (s, e) => LaunchGame(true);
+            var tipShaders = new ToolTip();
+            tipShaders.SetToolTip(btnShaders, "Compila e salva o cache de shaders e pipelines com suas configuracoes atuais e fecha sozinho ao concluir.");
+            launchCard.Controls.Add(btnShaders);
+
             var btnPlay = new ModernButton
             {
                 Text = "▶   JOGAR",
-                Location = new Point(580, 20),
-                Size = new Size(214, 56),
+                Location = new Point(622, 20),
+                Size = new Size(172, 56),
                 Radius = 14,
-                Font = new Font("Segoe UI", 14f, FontStyle.Bold),
+                Font = new Font("Segoe UI", 13.5f, FontStyle.Bold),
                 NormalColor = PlayGreen1,
                 NormalColor2 = PlayGreen2,
                 HoverColor = PlayGreenHover,
                 BorderCol = Color.Transparent,
                 ForeColor = Color.White
             };
-            btnPlay.Click += (s, e) => LaunchGame();
+            btnPlay.Click += (s, e) => LaunchGame(false);
             launchCard.Controls.Add(btnPlay);
 
             _pageHome.Controls.Add(launchCard);
@@ -1156,9 +1175,11 @@ namespace BrejalVILauncher
             _pageUpdate.Controls.Add(scanCard);
 
             var bar = new RoundedPanel { Location = new Point(0, 376), Size = new Size(812, 64), Radius = 14, FillColor = CardBg, BorderColor = CardBorder };
-            var btnScan = CreateActionButton("Fazer Varredura", 16, 14, 184, PlayGreen1);
+            var btnScan = CreateActionButton("Fazer Varredura", 16, 14, 146, PlayGreen1);
             btnScan.Click += (s, e) => RunFileScan();
-            var btnBin = CreateActionButton("Abrir pasta bin\\", 212, 14, 168, CyanAccent);
+            var btnDownloadDeps = CreateActionButton("Baixar FSR / XeSS / DLSS", 172, 14, 224, Accent);
+            btnDownloadDeps.Click += (s, e) => DownloadDepsAsync(btnDownloadDeps);
+            var btnBin = CreateActionButton("Abrir pasta bin\\", 406, 14, 148, CyanAccent);
             btnBin.Click += (s, e) =>
             {
                 string bin = Path.Combine(_rootDir, "bin");
@@ -1169,15 +1190,15 @@ namespace BrejalVILauncher
             };
             bar.Controls.Add(new Label
             {
-                Text = "Dica: coloque DLLs extras de FSR/DLSS/XeSS em bin\\fsr, bin\\dlss ou bin\\xess.",
+                Text = "Fontes oficiais AMD / Intel / NVIDIA",
                 Font = new Font("Segoe UI", 8.2f),
                 ForeColor = TextMuted,
-                Location = new Point(394, 22),
-                Size = new Size(402, 22),
+                Location = new Point(564, 22),
+                Size = new Size(232, 22),
                 TextAlign = ContentAlignment.MiddleRight,
                 BackColor = Color.Transparent
             });
-            bar.Controls.AddRange(new Control[] { btnScan, btnBin });
+            bar.Controls.AddRange(new Control[] { btnScan, btnDownloadDeps, btnBin });
             _pageUpdate.Controls.Add(bar);
 
             Controls.Add(_pageUpdate);
@@ -1428,6 +1449,218 @@ namespace BrejalVILauncher
                 _lblScanSummary.Text = string.Format("OK: {0}  •  Obrigatórios faltando: {1}  •  Opcionais: {2}", ok, missingReq, missingOpt);
                 _lblScanSummary.ForeColor = missingReq > 0 ? Color.FromArgb(248, 113, 113) : PlayGreen1;
             }
+        }
+
+        private bool HasDllInAny(string sub, string fileName, string gameDir)
+        {
+            if (File.Exists(Path.Combine(_rootDir, @"bin\" + sub + @"\" + fileName))) return true;
+            if (!string.IsNullOrEmpty(gameDir) && File.Exists(Path.Combine(gameDir, @"clancy\bin\" + sub + @"\" + fileName))) return true;
+            return false;
+        }
+
+        private static string ComputeSha256(string path)
+        {
+            using (var fs = File.OpenRead(path))
+            using (var sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(fs);
+                var sb = new StringBuilder(hash.Length * 2);
+                for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("X2"));
+                return sb.ToString();
+            }
+        }
+
+        private static void DownloadVerifiedFile(WebClient wc, string url, string destPath, string expectedSha)
+        {
+            string dir = Path.GetDirectoryName(destPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            string tmp = destPath + ".tmp";
+            if (File.Exists(tmp)) File.Delete(tmp);
+            try
+            {
+                wc.DownloadFile(url, tmp);
+                string actual = ComputeSha256(tmp);
+                if (!string.Equals(actual, expectedSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidDataException("SHA-256 inválido para " + Path.GetFileName(destPath));
+                }
+                if (File.Exists(destPath)) File.Delete(destPath);
+                File.Move(tmp, destPath);
+            }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                throw;
+            }
+        }
+
+        private void SetScanStatus(string msg, Color color)
+        {
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    if (_lblScanSummary != null)
+                    {
+                        _lblScanSummary.Text = msg;
+                        _lblScanSummary.ForeColor = color;
+                    }
+                    _lblFooter.Text = msg;
+                }));
+            }
+            catch { }
+        }
+
+        private void DownloadDepsAsync(ModernButton btn)
+        {
+            string gameDir = _txtGameDir.Text.Trim();
+            btn.Enabled = false;
+            btn.Text = "Baixando...";
+            SetScanStatus("Verificando DLLs oficiais (AMD FSR / Intel XeSS / NVIDIA DLSS)...", CyanAccent);
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                int downloaded = 0;
+                int skipped = 0;
+                var errors = new List<string>();
+                try
+                {
+                    ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
+                    using (var wc = new WebClient())
+                    {
+                        wc.Headers.Add("User-Agent", "BrejalVI-Launcher");
+
+                        // 1) AMD FidelityFX SDK v2.4.0 (official signedbin DLLs)
+                        string fsrBase = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin/";
+                        string[][] fsrFiles = new[]
+                        {
+                            new[] { "amd_fidelityfx_loader_dx12.dll", "E2191D3C0828BE45EB8AFFD4E3EC0378F2293ADC345B772A7170EDCF3B021ECB" },
+                            new[] { "amd_fidelityfx_upscaler_dx12.dll", "AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE" },
+                            new[] { "amd_fidelityfx_framegeneration_dx12.dll", "E6843252F58B0341A0D80F6A20BC0D840643EE95BC48C22CAC08745344577BB6" }
+                        };
+                        foreach (var f in fsrFiles)
+                        {
+                            if (HasDllInAny("fsr", f[0], gameDir)) { skipped++; continue; }
+                            try
+                            {
+                                SetScanStatus("Baixando AMD FSR: " + f[0] + "...", CyanAccent);
+                                DownloadVerifiedFile(wc, fsrBase + f[0], Path.Combine(_rootDir, @"bin\fsr\" + f[0]), f[1]);
+                                downloaded++;
+                            }
+                            catch (Exception ex) { errors.Add(f[0] + ": " + ex.Message); }
+                        }
+
+                        // 2) Intel XeSS SDK v3.0.2 (official release ZIP, extracts libxess_fg.dll & libxell.dll)
+                        string[][] xessFiles = new[]
+                        {
+                            new[] { "libxess_fg.dll", "EC5E0C65E075570C6EDE72618BB666D0BE0C2E10B2EA9762C0FE8CB8E375AB27" },
+                            new[] { "libxell.dll", "D2030DCD694FDA8F2EC7E044B13E6DB8F0B56D4BA9113A5EFAD334E3F3DED8C7" }
+                        };
+                        bool needXess = xessFiles.Any(f => !HasDllInAny("xess", f[0], gameDir));
+                        if (!needXess)
+                        {
+                            skipped += xessFiles.Length;
+                        }
+                        else
+                        {
+                            string tempZip = Path.Combine(Path.GetTempPath(), "BrejalVI-XeSS-3.0.2.zip");
+                            try
+                            {
+                                SetScanStatus("Baixando Intel XeSS SDK v3.0.2 (~73 MB)...", CyanAccent);
+                                string xessUrl = "https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip";
+                                string xessZipSha = "88B8A373F30E33F3558A77A93E634F11B8132FC3047EA1A8EDEEAD32B8471990";
+                                DownloadVerifiedFile(wc, xessUrl, tempZip, xessZipSha);
+
+                                string xessOut = Path.Combine(_rootDir, @"bin\xess");
+                                Directory.CreateDirectory(xessOut);
+                                using (var arc = ZipFile.OpenRead(tempZip))
+                                {
+                                    foreach (var f in xessFiles)
+                                    {
+                                        if (HasDllInAny("xess", f[0], gameDir)) { skipped++; continue; }
+                                        var entry = arc.Entries.FirstOrDefault(e => string.Equals(Path.GetFileName(e.FullName), f[0], StringComparison.OrdinalIgnoreCase));
+                                        if (entry == null) { errors.Add(f[0] + ": não encontrada no ZIP oficial"); continue; }
+                                        string dest = Path.Combine(xessOut, f[0]);
+                                        string tmp = dest + ".tmp";
+                                        if (File.Exists(tmp)) File.Delete(tmp);
+                                        entry.ExtractToFile(tmp, true);
+                                        string actual = ComputeSha256(tmp);
+                                        if (!string.Equals(actual, f[1], StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            File.Delete(tmp);
+                                            errors.Add(f[0] + ": SHA-256 inválido");
+                                            continue;
+                                        }
+                                        if (File.Exists(dest)) File.Delete(dest);
+                                        File.Move(tmp, dest);
+                                        downloaded++;
+                                    }
+                                }
+                            }
+                            catch (Exception ex) { errors.Add("Intel XeSS: " + ex.Message); }
+                            finally
+                            {
+                                try { if (File.Exists(tempZip)) File.Delete(tempZip); } catch { }
+                            }
+                        }
+
+                        // 3) NVIDIA DLSS v310.9.16 (official GitHub rel DLLs)
+                        string dlssBase = "https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Windows_x86_64/rel/";
+                        string[][] dlssFiles = new[]
+                        {
+                            new[] { "nvngx_dlss.dll", "D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E" },
+                            new[] { "nvngx_dlssg.dll", "8D59D49B36410DD6B62FEF2503A5871D347415BD85D943FA0848563A95DD50C7" },
+                            new[] { "nvngx_dlssd.dll", "B49435AE346F227FEAFE7BBE937D88277EA0EE7323975EC06488F377FDB46CEE" }
+                        };
+                        foreach (var f in dlssFiles)
+                        {
+                            if (HasDllInAny("dlss", f[0], gameDir)) { skipped++; continue; }
+                            try
+                            {
+                                SetScanStatus("Baixando NVIDIA DLSS: " + f[0] + "...", CyanAccent);
+                                DownloadVerifiedFile(wc, dlssBase + f[0], Path.Combine(_rootDir, @"bin\dlss\" + f[0]), f[1]);
+                                downloaded++;
+                            }
+                            catch (Exception ex) { errors.Add(f[0] + ": " + ex.Message); }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    errors.Add(ex.Message);
+                }
+
+                try
+                {
+                    BeginInvoke((Action)(() =>
+                    {
+                        btn.Enabled = true;
+                        btn.Text = "Baixar FSR / XeSS / DLSS";
+                        RunFileScan();
+                        if (errors.Count > 0)
+                        {
+                            MessageBox.Show(
+                                string.Format("Baixados: {0}  •  Já existentes: {1}\n\nErros:\n{2}", downloaded, skipped, string.Join("\n", errors.ToArray())),
+                                "BrejalVI — Download de DLLs",
+                                MessageBoxButtons.OK,
+                                MessageBoxIcon.Warning);
+                        }
+                        else if (downloaded == 0)
+                        {
+                            MessageBox.Show("Todas as DLLs de AMD FSR, Intel XeSS FG e NVIDIA DLSS já estão instaladas!", "BrejalVI — Download de DLLs", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        }
+                        else
+                        {
+                            MessageBox.Show(
+                                string.Format("Pronto! {0} arquivo(s) baixado(s) e verificado(s) por SHA-256 ({1} já existiam).", downloaded, skipped),
+                                "BrejalVI — Download de DLLs",
+                                MessageBoxButtons.OK,
+                                MessageBoxIcon.Information);
+                        }
+                    }));
+                }
+                catch { }
+            });
         }
 
         private void ScanDllGroup(string label, string sub, string[] expected, string gameDir, ref int ok, ref int missingOpt)
@@ -1942,6 +2175,11 @@ namespace BrejalVILauncher
 
         private void LaunchGame()
         {
+            LaunchGame(false);
+        }
+
+        private void LaunchGame(bool prepareOnly)
+        {
             var gameDir = _txtGameDir.Text.Trim();
             if (string.IsNullOrEmpty(gameDir) || !File.Exists(Path.Combine(gameDir, "game_scarlett_master.exe")))
             {
@@ -1974,6 +2212,7 @@ namespace BrejalVILauncher
             if (_chkNoMods != null && _chkNoMods.Checked) args.Append(" -NoMods");
             if (_chkNoKeepDrawn != null && _chkNoKeepDrawn.Checked) args.Append(" -NoKeepDrawn");
             if (_chkMeasure.Checked) args.Append(" -MeasureShaders");
+            if (prepareOnly) args.Append(" -PrepareOnly");
 
             try
             {
@@ -1982,20 +2221,39 @@ namespace BrejalVILauncher
                     WorkingDirectory = _rootDir,
                     UseShellExecute = true
                 });
-                _lblFooter.Text = "Jogo iniciado! F9: painel  •  F10: menu gráfico  •  As métricas atualizam ao fechar.";
+                _lblFooter.Text = prepareOnly
+                    ? "Preparando shaders e pipelines... a janela fechará sozinha ao concluir."
+                    : "Jogo iniciado! F9: painel  •  F10: menu gráfico  •  As métricas atualizam ao fechar.";
                 if (proc != null)
                 {
                     proc.EnableRaisingEvents = true;
                     proc.Exited += (s, e) =>
                     {
-                        try { BeginInvoke((Action)(() => { RefreshLatestMetrics(); _lblFooter.Text = "Sessão encerrada — métricas atualizadas!"; })); }
+                        try
+                        {
+                            int code = proc.ExitCode;
+                            BeginInvoke((Action)(() =>
+                            {
+                                if (prepareOnly)
+                                {
+                                    _lblFooter.Text = code == 0
+                                        ? "Shaders e pipelines preparados e salvos! Pronto para jogar."
+                                        : string.Format("Preparação encerrada (código {0}). Verifique a janela do console.", code);
+                                }
+                                else
+                                {
+                                    RefreshLatestMetrics();
+                                    _lblFooter.Text = "Sessão encerrada — métricas atualizadas!";
+                                }
+                            }));
+                        }
                         catch { }
                     };
                 }
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Erro ao iniciar o jogo:\n" + ex.Message, "BrejalVI Beta", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("Erro ao iniciar:\n" + ex.Message, "BrejalVI Beta", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 

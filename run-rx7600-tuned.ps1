@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
   Executa o BrejalVI Beta 0.2 (Windows / D3D12, thin-LTO estavel) com a
@@ -27,7 +27,8 @@ param(
     [switch]$NoLicm,
     [switch]$AmdShaderOpt,
     [switch]$NoMods,
-    [switch]$NoKeepDrawn
+    [switch]$NoKeepDrawn,
+    [switch]$PrepareOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -227,6 +228,7 @@ if ($Console -eq 'series-x') {
     Remove-Item Env:CLANCY_RESOLUTION -ErrorAction SilentlyContinue
 }
 
+if ($PrepareOnly) { Write-Host "Aviso: preparacao automatica (CLANCY_PREPARE_ONLY) chega na v0.3-beta. Iniciando normalmente para aquecer o cache..." -ForegroundColor Yellow }
 Write-Host "Iniciando (stream=${StreamBudgetMB}MB, card=${CardBudgetMB}MB) | SLAB_REUSE=$($env:CLANCY_SLAB_REUSE) | Cache: $CacheDir" -ForegroundColor Cyan
 Write-Host "Metricas em: $LogsDir" -ForegroundColor DarkGray
 
