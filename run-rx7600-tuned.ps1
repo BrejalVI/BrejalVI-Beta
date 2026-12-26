@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Executa o BrejalVI Beta 0.3 (base Clancy v2.1.0-test.2, Windows / D3D12,
+  Executa o BrejalVI Beta 0.3 (base Clancy v2.1.0 final, Windows / D3D12,
   thin-LTO estavel) com melhorias de nitidez, streaming e memoria para
   16 GB RAM / 8 GB VRAM sem alterar os arquivos originais do jogo.
 #>
@@ -10,7 +10,7 @@ param(
     [switch]$ReuseClancyCache,
     [switch]$ReuseClancySaves,
     [int]$StreamBudgetMB = 2200,
-    [int]$CardBudgetMB = 6800,
+    [int]$CardBudgetMB = 6450,
     [ValidateSet('fsr4-ultraq', 'fsr4-85', 'fsr4-quality', 'fsr4-native', 'xbox-native', 'fsr3-quality')]
     [string]$Preset = 'fsr4-85',
     [ValidateSet('default', 'amd-proxy', 'xess-fg', 'off')]
@@ -97,7 +97,7 @@ $env:CLANCY_PHYS_PRESSURE = '1'     # Reacao por RAM fisica livre
 $env:CLANCY_COMMIT_PRESSURE = '1'   # Evita thrashing de page file
 $env:CLANCY_SPILL_GUARD = '1'       # Solta heaps vazios cedo em 8 GB VRAM
 $env:CLANCY_SMALL_HEAPS = '1'       # Heaps menores (32 MB)
-$env:CLANCY_PIPELINE_BLOBS_MEMORY_MB = '128' # Equilibrio: evita reloads de 64 MB sem estourar 16 GB RAM como 256 MB
+$env:CLANCY_PIPELINE_BLOBS_MEMORY_MB = '128' # Equilibrio: evita tempestade de page faults de 64 MB sem estourar 16 GB RAM como 256 MB
 $env:CLANCY_PIPELINE_WAIT_MS = '16' # Limita espera de pipeline nao-critico a 16 ms (evita travadas longas)
 $env:CLANCY_KEEP_WORLD_LOAD = '0'   # Nao prende todos os pipelines da carga do mundo na RAM (16 GB)
 if ($NoKeepDrawn) {
@@ -124,7 +124,12 @@ $env:CLANCY_TEX_KEEP_HOT = '1'           # Descarta mips frios antes dos reutili
 $env:CLANCY_AMD_TRILINEAR_ANISO = '1'    # Sobe samplers trilineares wrap/mirror para 16x AF na AMD
 $env:CLANCY_STATIC_ANISO = 'wrap+clamp'  # Sobe samplers estaticos (root signature) para 16x AF
 $env:CLANCY_ASYNC_SAVES = '1'            # Grava saves em thread propria sem micro-trava
-$env:CLANCY_HEAP_KEEP = '1'              # v2.1: segura blocos de VRAM por 2 min em placas 8 GB
+# Nivel 1.5 (v2.1: otimizacoes de RAM/VRAM sem perda de qualidade)
+$env:CLANCY_HEAP_KEEP = '0'              # Solta heaps vazios (16-128 MB) na hora em vez de segurar 2 min
+$env:CLANCY_TEXHEAP_MB = '16'            # Heaps menores (16 MB vs 32 MB): metade do espaco vazio retido
+$env:CLANCY_TEXHEAP_KEEP_EMPTY = '0'     # Devolve heaps vazios de textura imediatamente
+$env:CLANCY_ALLOCATOR = 'segment'        # v2.1.0: Windows Segment Heap (evita +0.7-1.0 GB commit do mimalloc!)
+$env:CLANCY_HDR = '0'                    # Forca HDR off (libera VRAM do render target p/ texturas de personagem)
 $env:CLANCY_TEXHEAP_COMPACT_MS = '1'     # v2.0: compactacao de heaps <= 1 ms/frame
 $env:CLANCY_MIP_CHANGES_APART = '1'      # v2.0: separa mudancas de mip das de buffer
 $env:CLANCY_PIECES_READ_IN_PLACE = '1'   # v2.0: le geometria streamed direto da arena
