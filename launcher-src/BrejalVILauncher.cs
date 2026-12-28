@@ -2477,8 +2477,7 @@ namespace BrejalVILauncher
             string upName = preset == "xbox-native" ? "off" : "fsr";
             string upMode = "quality";
             if (preset == "fsr4-native") upMode = "native";
-            else if (preset == "fsr4-ultraq") upMode = "ultra quality";
-            else if (preset == "fsr4-85") upMode = "0.85";
+            else if (preset == "fsr4-ultraq" || preset == "fsr4-85") upMode = "ultra quality";
             string settingsPath = Path.Combine(dataDir, @"7952987A\settings.ini");
             if (File.Exists(settingsPath))
             {
@@ -2505,7 +2504,15 @@ namespace BrejalVILauncher
             env["CLANCY_LOG_FILE"] = Path.Combine(logsDir, "native.log");
             env["CLANCY_CONSOLE"] = GetSelected(_cmbConsole);
             env["CLANCY_STREAM_BUDGET_MB"] = ((int)_numStream.Value).ToString(CultureInfo.InvariantCulture);
-            env["CLANCY_CARD_BUDGET_MB"] = ((int)_numCard.Value).ToString(CultureInfo.InvariantCulture);
+            int[] validNativeBudgets = new[] { 4096, 6144, 8192, 10240, 12288, 16384, 20480 };
+            int rawCard = (int)_numCard.Value;
+            if (Array.IndexOf(validNativeBudgets, rawCard) >= 0)
+                env["CLANCY_CARD_BUDGET_MB"] = rawCard.ToString(CultureInfo.InvariantCulture);
+            else
+                env.Remove("CLANCY_CARD_BUDGET_MB");
+            // Do not force CLANCY_RRB=1: it evicts file textures early (room - 10%) over PCIe
+            // and caused severe drops on GPUs without Resizable BAR; v3.1.0's built-in relief handles overflow.
+            env.Remove("CLANCY_RRB");
             env["CLANCY_FRAME_RATE"] = GetSelected(_cmbFps);
             env["CLANCY_DISPLAY_MODE"] = "borderless";
             env["CLANCY_SKIP_INTRO"] = _chkSkipIntro.Checked ? "1" : "0";

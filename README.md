@@ -33,8 +33,9 @@ Acesse [**Releases → `v0.4-beta`**](https://github.com/BrejalVI/BrejalVI-Beta/
 - **`BrejalVI-Launcher.exe` Beta 0.4 (visual clássico + suporte completo ao Motor Nativo):**
   - **Sem `Clancy Launcher.exe`**, sem botões de **Apoio / Discord / Ko-Fi / Pix**, com **logo e ícone próprios** na janela, barra de tarefas e executável.
   - Seletor **`Motor: Nativo v3.1.0 (D3D12 direto) / Normal`**, **`HDR10`**, **`V-Sync`**, **`Menus 60 FPS`**, **`Frame Warp`**, **`Anti-Lag 2 (AMD)`**.
-  - Config padrão segura para 8 GB VRAM: **`Series S`**, **`FSR 4 Quality`**, **`XeSS FG 2x`**, **`AF 16x`**, **`VRAM = 6400 MB`**, **`Stream = 2200 MB`** e **`HDR off`**.
+  - Config padrão estável para 8 GB VRAM: **`Series S`**, **`FSR 4 Quality` (`0.667`)**, **`XeSS FG 2x`**, **`AF 16x`**, **`VRAM = Automático (6800 MB)`**, **`Stream = 2200 MB`**, **`HDR off`** e **sem `CLANCY_RRB=1` forçado** *(evita despejo precoce de texturas na RAM do PC em placas sem Resizable BAR; usa o alívio automático nativo do `v3.1.0`)*.
   - Lê métricas direto do `logs\native.log`, prepara o Motor Nativo via `clancy-native.exe setup`/`compile` e mantém **`Baixar FSR / XeSS / DLSS`** (oficial + SHA-256), **`Mods`** e **`Update`**.
+  - **Fix de estabilidade (`v0.4`):** removido `CLANCY_RRB=1` forçado e ajuste de `CLANCY_CARD_BUDGET_MB` (só envia valores exatos suportados pelo motor `4096/6144/8192...`; valores intermediários como `6800` deixam o limite real do Windows) — validado em missão completa de **1 hora contínua** sem travamentos.
 
 ---
 
@@ -54,7 +55,7 @@ Acesse [**Releases → `v0.4-beta`**](https://github.com/BrejalVI/BrejalVI-Beta/
 2. Abra **`BrejalVI-Launcher.exe`**.
 3. Clique em **Procurar** e aponte para a pasta que contém **`game_scarlett_master.exe`**.
 4. Na aba **Update**, clique em **`Baixar FSR / XeSS / DLSS`** *(1 clique — baixa oficial com SHA-256)*.
-5. Na aba **Gráficos**, confira **`Motor: Nativo v3.1.0`**, **`Series S`**, **`FSR 4 Quality`**, **`XeSS FG 2x`**, **`AF 16x`**, **`VRAM 6400`**, **`Stream 2200`** e **`HDR` desmarcado**.
+5. Na aba **Gráficos**, confira **`Motor: Nativo v3.1.0`**, **`Series S`**, **`FSR 4 Quality`**, **`XeSS FG 2x`**, **`AF 16x`**, **`VRAM 6800` (automático)**, **`Stream 2200`** e **`HDR` desmarcado**.
 6. Na aba **Início**, clique em **`▶ JOGAR`**!
    - *Na 1ª vez no Motor Nativo, o `clancy-native.exe` gera os arquivos nativos a partir do seu jogo (~10–15 min uma única vez). Depois abre em segundos!*
 
