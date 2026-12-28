@@ -1472,6 +1472,104 @@ CLANCY_UPLOAD_RETRY): after the uploadretry.rs of Leila
 (https://github.com/tshadofr/Leila), by tshado, GPL-3.0-or-later (v2.2,
 commit 8c58ecf9f), written anew for this tree without its waits.
 
+Lists that record on while another thread runs the once-a-frame pass over
+the heap's buffer views, and wait for it at their close
+(crates/clancy-gpu/src/draw.rs, HeapGate; CLANCY_HEAP_PASS_OWED): after
+VODKA (https://github.com/skuza-oss/vodka), by skuza, GPL-3.0-or-later,
+commits 976bcc1d and 7e9185a3 (the latter crediting Ibn-batutta), written
+anew for this tree.
+
+The look at the streamed textures' store at a submission, left to a later one
+while another thread has the store (crates/clancy-gpu/src/mips.rs,
+submission): after yotikz (https://github.com/Kosko4578/yotikz), by
+Kosko4578, GPL-3.0-or-later, commit 1f1711e, with a bound added.
+
+The ray-traced local shadows' tile flags written once and the mean of nine
+values in their filters (shaders/replace 07c93bfb77fecebb, b1eb5db361c10621,
+c07823591d4c66c0): Darner (https://git.gtahub.st/TrustNo1/Darner), commit
+cd1ef4ba by trustno1-coder, GPL-3.0-or-later, from VODKA (#1601, #4057, after
+hodenbaer #2460 and Zedjones).
+
+The transitions of one barrier call in one group (crates/clancy-gpu/src/
+barriers.rs, CLANCY_BARRIER_GROUPS): after yotikz
+(https://github.com/Kosko4578/yotikz), commit c665af6, and mandy, by MandyFR,
+commit b5340b006 by MoonEyes, both GPL-3.0-or-later; two transitions of one
+subresource kept in two calls is ours.
+
+Ray tracing's memory kept mapped on AMD cards (crates/clancy-gpu/src/sparse.rs,
+CLANCY_RT_STAYS_MAPPED): mandy, by MandyFR, commit 8e9ef03a2 by OreoFR,
+GPL-3.0-or-later.
+
+A packed shape whose header is not loaded built as a point
+(crates/clancy-gpu/src/rt.rs, CLANCY_RT_BROKEN_POINTS): coroq, by Coroq,
+commit 02b35678, GPL-3.0-or-later.
+
+DLSS frame generation's jitter in pixels, its depth separation, and the
+history started anew after a gap or a camera cut (crates/clancy-gpu/src/
+dlssfg.rs, CLANCY_FG_JITTER_CLIP, CLANCY_FG_HISTORY_BREAKS): coroq, by Coroq,
+commits 2783d7cc, fe8c3bd3 and a747439d, GPL-3.0-or-later.
+
+A compute batch's constants from every page its context holds
+(apps/clancy/src/heap_events.rs, CLANCY_COMPUTE_PAGES): VIctory Suspect
+(https://github.com/DKSus17/Suspect), by DKSuspect, 2.0.0, commit c223a94,
+GPL-3.0-or-later.
+
+The slots of the title's two small pools taken by their own bit
+(apps/clancy/src/slot_pools.rs, CLANCY_SLOT_POOLS), its read-only files through
+the file cache (crates/clancy-hle/src/modules/files.rs, CLANCY_FILE_CACHED) and
+the wake boost kept (placement.rs, CLANCY_PRIORITY_BOOST): mandy, by MandyFR,
+commits 253acfc4f, febf067fe and 8b52b9d55 by OreoFR, GPL-3.0-or-later.
+
+The storage workers below the title's threads only while they compute
+(crates/clancy-gpu/src/heavy.rs): yotikz, by Kosko4578, commit 2759c07.
+The mouse's motion taken on a thread of its own (crates/clancy-hle/src/
+modules/gameinput/mouse/listener.rs, CLANCY_MOUSE_THREAD): mandy, by MandyFR,
+commit 9b49f2b33 by OreoFR. GPL-3.0-or-later.
+
+Defects of the title's in the picture: the camera's fast turns, a drawable's
+first way (apps/clancy/src/picture_fixes.rs, CLANCY_FAST_TURNS,
+CLANCY_FIRST_MOVE) and the far corners of the view in double precision
+(near_detail.rs, CLANCY_STEADY_NEAR_DETAIL): mandy, by MandyFR, commits
+78d1e6609, 8f69786b5 and d41df1c7c by OreoFR; glass seen from under water and
+the exposure as the phone comes out (CLANCY_WATER_GLASS, CLANCY_PHONE_EXPOSURE):
+coroq, by Coroq, commits 761f18cf and c8f3d200. GPL-3.0-or-later.
+
+What the frame writes keeps the rank Windows gives it in a full card's memory
+(crates/clancy-gpu/src/residency.rs, CLANCY_RESIDENCY_BY_SIZE); 4,096 stripes for the descriptor
+records (descriptor.rs stripe_of), as in VODKA by skuza: Darner
+(https://git.gtahub.st/TrustNo1/Darner), commits 5cc16033, f53993eb and 76ce99da
+by trustno1-coder, GPL-3.0-or-later.
+
+The final picture's program with motion blur on, made from the one with it off
+(shaders/replace/6318f669e4f17d65.pixel.hlsl): mandy, by MandyFR, commit
+0ca738de2 by underlight3d, GPL-3.0-or-later.
+
+Frame generation's pictures shown from a queue of their own
+(crates/clancy-gpu/src/show_queue.rs, dlssfg.rs ShowSide, host.rs
+let_presenter_go, CLANCY_FG_SHOW_QUEUE): mandy, by MandyFR, commits 129188e96,
+7e9790844, e6ab64e0c and 4e5d9feaa by OreoFR, GPL-3.0-or-later.
+
+Frame generation's list keeps the title's textures it reads and runs behind the
+compute work on them (crates/clancy-gpu/src/dlssfg.rs, host.rs own_behind,
+CLANCY_FG_BEHIND_COMPUTE): Darner (https://git.gtahub.st/TrustNo1/Darner),
+commits c82525b3 and 9f0b999b by trustno1-coder, GPL-3.0-or-later.
+
+The mark that the lanes of a wave read different views, in four programs
+(shaders/replace/08e50a381bf0a55d, 0fa0a1fcb90a8d21, c4183d3cbee28e8e and
+caf96a3229145fa6): tequila, commit d3dfe1d3 by recompdev, GPL-3.0-or-later.
+
+A bone looked for within a skeleton's counts, the search of what a frame draws
+that ends, and the stop at a session's end passed (apps/clancy/src/dead_ends.rs,
+CLANCY_BROKEN_HALVES, CLANCY_LIST_SEARCH, CLANCY_END_STOP): mandy, by MandyFR
+(broken_halves.rs, list_search.rs, title_faults.rs), GPL-3.0-or-later.
+
+The wait for a frame pool not set up yet (crates/clancy-loader/src/frame_pools.rs,
+CLANCY_FRAME_POOL_WAIT), a shader kept while it is drawn with, a list of queues
+that ends and an emptied request passed over (apps/clancy/src/dead_ends.rs,
+CLANCY_KEEP_DRAWN_SHADER, CLANCY_UPLOAD_LIST_END, CLANCY_EMPTY_REQUEST): VIctory
+Bogdy, by ByBogdy, engine 3.2, after Darner by TrustNo1 and its contributors,
+GPL-3.0-or-later.
+
 Installed by the player in mods\vise (or by the launcher from its fixed list),
 not in Clancy's zip nor in this repository, and started by clancy from there
 (apps/clancy/src/script_host.rs, CLANCY_VISE): VISE
@@ -1479,6 +1577,71 @@ not in Clancy's zip nor in this repository, and started by clancy from there
 2026 letilav0". clancy calls its published entry points
 (vise_core_set_game_image, vise_core_bootstrap, vise_core_get_status) as its
 own xinput1_4.dll adapter does; none of its code is in this tree.
+
+The native engine (native/: the game's own drawing functions replaced, the
+program made from the player's own copy of the game, and the tool that makes
+its shader pack): Darner (https://git.gtahub.st/TrustNo1/Darner) by TrustNo1
+and its contributors, v2026.12.27.01, commit 7eff0099, GPL-3.0-or-later, whose
+native part began as Hustler (https://git.gtahub.st/skodar/CoinTosser) by
+CoinTosser, GPL-3.0-or-later. Its own credits, unchanged, are in
+native/NOTICE.md and native/THIRD-PARTY-NOTICES.md; the names in them are of
+its tree. Left out here: TrueKeys (GPL-3.0-only), its online part and its
+question for a newer release. Changed since: the names, and what the commits
+of native/ say.
+
+In the native engine (native/), after 3.0.0: more than one made frame on a card
+whose memory is full, textures filled where they lie after a move, structures of
+instances that no instance may name, less memory held with nothing in it, places
+of the view heap emptied when what they show is given back, and the lights past
+the sixteenth of a tile (render/streamline.rs, files_card.rs, rays.rs, views.rs,
+pool.rs, the converter's by_hash.rs and lower.rs), and the weight of the indirect
+light's history where nothing is compared (34fb51b8a0312e82): mandy, by MandyFR,
+commits 8da46d50a, 0aef2d30b, 344bcfe4a, 605964494, a465e649e, f087d4606 and
+873a2e5d9 by OreoFR, 1ff47566e and e044191e8 by MoonEyes, GPL-3.0-or-later. So
+are an animated object in one thread's hands (engine/bones.rs), a script's row
+and an object's part that are not there (the loader's script_guard.rs), memory
+that stays in reach of AMD's cards (system/pieces.rs) and less work for the
+processor (render/files.rs, kept.rs, layouts.rs, space.rs, system/streamed.rs):
+commits 07b54005d, c88b932f8, e6c184443, 90ff77ced, 08594a97d and 21d76145b by
+OreoFR, and the points of a vehicle's detail (engine/detail_points.rs) and the
+jobs beside the title's pool (engine/spare_jobs.rs): a0be2d6d8 and 9de701f5b by
+OreoFR. The locks of motion tasks given back (engine/node_lock.rs): tequila,
+c31ba278 by recompdev, GPL-3.0-or-later. Less work around the engine's jobs, its
+lock and its counters (engine/futex.rs, joinwake.rs, spins.rs, hotspots.rs):
+tequila, commit 207a096c, GPL-3.0-or-later, after larp-more-better v0.6.3,
+GPL-3.0-or-later. The
+wait before the exposure's sums (render/recorder.rs) and views of released
+textures: tequila, commits f8be5fa3 and ad8ec87a by recompdev, GPL-3.0-or-later.
+Frame Warp by programs of our own (render/warp/own.rs, shaders/warp_own.hlsl): tequila,
+commit 207a096c, GPL-3.0-or-later. Reflections for every pixel
+(engine/full_reflections.rs) and the filters of the finished picture
+(render/filters/, shaders/filters.hlsl, finished.hlsl) and calmer reflections with
+DLSS (render/sparkles.rs, shaders/sparkles.hlsl), with their texts: mandy, by
+MandyFR, GPL-3.0-or-later.
+The shadows' bias in a depth of 16 bits (render/formats.rs), noughts behind
+constants that are read past their end (render/recorder.rs) and the texels that
+are no number taken out ahead of the upscaler (render/clean.rs, shaders/clean.hlsl):
+tequila, by recompdev, GPL-3.0-or-later. A sampler of many samples that covers one
+texel (render/samplers.rs): the idea is mandy's.
+In the converter of the native engine (native/pack), after 3.0.0: the sun shadow
+tiles' flags, the fences and meetings of group memory (by_hash/group_fences.rs,
+halves_meet.rs), the reflections' caches and panes of glass, the water's texels no
+ray wrote, the bound of the shadow tiles' balance (by_hash.rs, by_hash/code.rs,
+lower.rs) and the noise of the material masks (f0c91b4d2578f5bf): mandy, by MandyFR,
+GPL-3.0-or-later.
+The lighting recorded in up to four parts (engine/split.rs): tequila, by recompdev,
+commit 5969801c, after larp-more-better, cuddlyblanket's larp-frontier and VODKA
+0.8.0 and 0.9.0, all GPL-3.0-or-later. What a part is given of the whole job's
+state, the order of the two tables and the first part's wait for the second's
+writes: coroq, by the Coroq contributors, commit f0fef15e, GPL-3.0-or-later.
+A card with little memory: what other programs have of it is asked at the start
+(system/neighbours.rs), the budgets rise once the world stands and leave kept textures
+some room: yotikz, by Kosko4578, commits f6885cf, f1947b2, 206b4a4 and d879c11,
+GPL-3.0-or-later. Memory that is refused is asked for once more (render/card.rs):
+tequila, by recompdev, commit 0e5ba56b, GPL-3.0-or-later.
+That copies of a character's decorations have to be cut to the level they go into
+(render/transfer.rs; written here): found by edsuuu, VI-BR-PORT 7377418, by way
+of hanpa111's leonida-meshcompute.
 
 Changes in this tree were made with Claude Code (https://claude.com/claude-code).
 
