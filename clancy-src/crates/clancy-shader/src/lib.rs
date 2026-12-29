@@ -148,12 +148,15 @@ pub fn scoped_sources() -> &'static [&'static str] {
 
 /// Crate source files outside shader translation (`emit::translate` /
 /// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
-/// DXIL validator wrapper, and the synthetic geometry shader `rect_list_gs`.
+/// DXIL validator wrapper, the synthetic geometry shader `rect_list_gs`, and the loop-exit
+/// test module.
 pub fn aux_sources() -> &'static [&'static str] {
     &[
         include_str!("emit/buffer_tests.rs"),
+        include_str!("emit/f16_check.rs"),
         include_str!("emit/gi_reflect_tests.rs"),
         include_str!("emit/host.rs"),
+        include_str!("emit/loop_exit_tests.rs"),
         include_str!("emit/omm.rs"),
         include_str!("emit/omm_bake.rs"),
         include_str!("emit/rect.rs"),
@@ -187,8 +190,12 @@ pub const SWITCHES: &[&str] = &[
 /// every player's kept translations stay as they were.
 pub const LATER_SWITCHES: &[&str] = &[
     "CLANCY_AMD_HELPER_NARROW",
+    // One compare in the legacy multiply (`lower::legacy_mul_one_compare`): AMD hosts, off by default.
+    "CLANCY_AMD_LEGACY_MUL_MIN",
     "CLANCY_AMD_PLAIN_BRANCHES",
     "CLANCY_AMD_REPEAT_FIX",
+    // The loop limit's stopped-lane flag (`emit::loop_stuck`): off by default in 2.0.
+    "CLANCY_LOOP_STUCK",
     "CLANCY_MEMORY_40BIT",
     "CLANCY_PS_KEEP_WATERFALL",
     "CLANCY_RT_TMIN",
@@ -198,6 +205,8 @@ pub const LATER_SWITCHES: &[&str] = &[
     "CLANCY_SHADER_MEM_FENCE",
     "CLANCY_SHADER_RANGES",
     "CLANCY_SHADER_LICM",
+    // What the loop-invariant code motion moves from blocks a loop may skip (on unless said off).
+    "CLANCY_SHADER_LICM_CBUF",
     "CLANCY_SHADER_GUARDED",
     "CLANCY_SHADER_HOIST",
     "CLANCY_SHADER_WAVE_UNIFORM",

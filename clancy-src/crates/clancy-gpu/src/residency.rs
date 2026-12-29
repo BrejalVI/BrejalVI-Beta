@@ -1,15 +1,21 @@
 //! WDDM video-memory residency priorities (`ID3D12Device1::SetResidencyPriority`).
 //!
-//! By default every D3D12 heap and committed resource receives
-//! `D3D12_RESIDENCY_PRIORITY_NORMAL`. On 6–12 GiB GPUs under memory pressure,
-//! WDDM's video memory manager (`VidMm`) treats render targets, depth-stencil
-//! buffers, frame-generation surfaces, and GPU work heaps the same as cold
-//! streamed textures or system-memory staging buffers, causing eviction stalls
-//! when hot frame resources are paged out across PCIe.
+//! What Windows gives by itself (Microsoft's "Residency" page, its default
+//! algorithm): what is made with the flags of a render target, a depth buffer or
+//! unordered access gets `HIGH` plus its size in steps of 10 MB, all else
+//! `NORMAL`. A full card is cleared from the lowest up. A heap for buffers has
+//! none of those flags whatever is placed in it, so what the frame writes there
+//! ranks with cold textures unless it is said here.
 //!
-//! This module assigns a four-tier priority hierarchy strictly within D3D12's
-//! guaranteed non-privileged range (`LOW`..=`HIGH`; `MAXIMUM` is avoided per
-//! Microsoft's D3D12 guidance because it is not guaranteed on all systems):
+//! So ([`by_size`], `CLANCY_RESIDENCY_BY_SIZE`, on since 2.2): a committed resource
+//! with one of the flags keeps what Windows gave it. Heaps have the tiers below:
+//! a large one ranked by its size would stay before the frame's own targets,
+//! cold data in it included. Until 2.2 (`=0`) committed targets were put
+//! at a bare `HIGH`, and committed unordered-access textures and buffers at
+//! `0x9000_0000`: under what Windows gives them.
+//!
+//! The four tiers (of heaps; of those committed resources only with `=0`), within D3D12's guaranteed range (`LOW`..=`HIGH`;
+//! `MAXIMUM` is not guaranteed on all systems):
 //!
 //! - [`Priority::Critical`] (`D3D12_RESIDENCY_PRIORITY_HIGH`, `0xA001_0000`):
 //!   committed render targets, depth-stencil textures and depth twins, frame
@@ -74,6 +80,27 @@ impl Priority {
             Self::Low => 2,
         }
     }
+}
+
+/// `D3D12_RESOURCE_FLAGS` that Windows ranks high by itself: a render target, a depth
+/// buffer, unordered access.
+const RANKED_BY_WINDOWS: u32 = 0x1 | 0x2 | 0x4;
+
+/// Whether committed resources the frame writes keep the rank Windows gives them: high, plus
+/// the size (`CLANCY_RESIDENCY_BY_SIZE`, on; `0`: the fixed tiers of before 2.2).
+fn by_size() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = flag_on(std::env::var_os("CLANCY_RESIDENCY_BY_SIZE").as_deref());
+        tracing::info!(on, "residency: what the frame writes ranked high plus its size, as Windows does (CLANCY_RESIDENCY_BY_SIZE)");
+        on
+    })
+}
+
+/// What a committed resource of `flags` is set to: nothing where Windows ranked it already.
+fn for_resource(priority: Priority, flags: u32, by_size: bool) -> Option<D3D12_RESIDENCY_PRIORITY> {
+    let ranked = by_size && priority != Priority::Low && flags & RANKED_BY_WINDOWS != 0;
+    (!ranked).then(|| priority.raw())
 }
 
 /// Applied residency priority calls by tier (`[Critical, Elevated, Low]`) plus failures.
@@ -185,8 +212,11 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
     if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
         return;
     }
+    // SAFETY: a plain query of a live resource.
+    let flags = unsafe { resource.GetDesc() }.Flags.0 as u32;
+    let Some(raw) = for_resource(priority, flags, by_size()) else { return };
     if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
-        set_pageable(device, &pageable, priority);
+        set_pageable(device, &pageable, priority, raw);
     }
 }
 
@@ -197,11 +227,11 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
         return;
     }
     if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
-        set_pageable(device, &pageable, priority);
+        set_pageable(device, &pageable, priority, priority.raw());
     }
 }
 
-fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
+fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority, raw: D3D12_RESIDENCY_PRIORITY) {
     let Ok(device1) = device.cast::<ID3D12Device1>() else {
         if SUPPORTED.swap(false, Ordering::Relaxed) {
             tracing::info!("residency: ID3D12Device1 unavailable; leaving default residency priorities");
@@ -209,7 +239,8 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
         return;
     };
     let objects = [Some(pageable.clone())];
-    let priorities = [priority.raw()];
+    let priorities = [raw];
+    let _took = crate::hitch::DriverCall::of("a memory priority");
     // SAFETY: `objects` and `priorities` are valid 1-element arrays backed by a live pageable.
     let result = unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
     match result {
@@ -428,7 +459,7 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{Priority, counts, flag_on, for_texture_flags, set_heap, set_resource};
+    use super::{Priority, counts, flag_on, for_resource, for_texture_flags, set_heap, set_resource};
 
     #[test]
     fn env_flag_defaults_on_and_respects_disable_values() {
@@ -470,6 +501,19 @@ mod tests {
         assert!(normal < elevated);
         assert!(elevated < critical);
         assert!(critical < max);
+    }
+
+    #[test]
+    fn nothing_the_frame_writes_ranks_under_what_windows_gives_it() {
+        for flags in [0x1, 0x2, 0x4, 0x4 | 0x8] {
+            for priority in [Priority::Critical, Priority::Elevated] {
+                assert_eq!(for_resource(priority, flags, true), None, "Windows ranked it: {flags:#x}");
+                assert_eq!(for_resource(priority, flags, false), Some(priority.raw()));
+            }
+            // The PC's own memory goes first whatever it may be used for.
+            assert_eq!(for_resource(Priority::Low, flags, true), Some(D3D12_RESIDENCY_PRIORITY_LOW));
+        }
+        assert_eq!(for_resource(Priority::Elevated, 0, true), Some(Priority::Elevated.raw()));
     }
 
     #[test]
@@ -570,7 +614,7 @@ mod tests {
 
         let before = counts();
 
-        // 1. Committed DEFAULT UAV buffer -> Elevated.
+        // 1. Committed DEFAULT UAV buffer: Windows' own, not set.
         let default_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let uav_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -630,7 +674,7 @@ mod tests {
 
         let after = counts();
         assert_eq!(after[0] - before[0], 1, "Critical heap priority should succeed");
-        assert_eq!(after[1] - before[1], 1, "Elevated resource priority should succeed");
+        assert_eq!(after[1] - before[1], 0, "a resource Windows ranked is not set");
         assert_eq!(after[2] - before[2], 1, "Low resource priority should succeed");
         assert_eq!(after[3] - before[3], 0, "no SetResidencyPriority errors expected");
     }

@@ -32,7 +32,8 @@
 //! [`DRAWN_FILE`]: the keys of the graphics pipelines a draw asked for
 //! ([`note_drawn`], `CLANCY_KEEP_DRAWN_PIPELINES`). [`DISPATCHED_FILE`]: the
 //! keys of the compute pipelines a dispatch asked for ([`note_dispatched`]). A
-//! run appends what the files lack; creations are told apart by the key a
+//! run appends what the files lack, and to the drawn list every key it draws
+//! ([`DRAWN_FILE`]); creations are told apart by the key a
 //! title pipeline has across runs (`make::key_of`: the title's bytes can
 //! differ in their padding). The creating thread only puts its record
 //! aside ([`note`]); the files are read and written by whoever saves
@@ -62,7 +63,12 @@ const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 const CATALOG_BUFFER_CAPACITY: usize = 64 * 1024;
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
 const QUADS_FILE: &str = "quad-pipelines.txt";
-/// The keys of the graphics pipelines a draw actually used, a line each.
+/// The keys of the graphics pipelines a draw actually used, a line each, in
+/// the order of the last run that drew them, and of their first draw in that
+/// run: a run appends each key it draws once, listed before or not
+/// ([`Disk::append_drawn`]), so a key's last line is what counts
+/// ([`latest_drawn`]). The repeats are taken out once they are as many
+/// as the keys ([`compact_drawn`]).
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
 /// The keys of the compute pipelines a dispatch asked for, a line each
 /// ([`note_dispatched`]): a `drawn` hold makes those first
@@ -256,12 +262,16 @@ struct Disk {
     shaders: HashSet<String>,
     shaders_whole: u64,
     quads: HashSet<String>,
+    /// The drawn list's keys from [`Disk::drawn_from`] on: those this run
+    /// wrote (and another instance since, if any).
     drawn: HashSet<String>,
     /// The compute pipelines a dispatch of some run asked for.
     dispatched: HashSet<String>,
     /// The drawn list's bytes of whole keys as last indexed ([`Disk::append_drawn`]);
     /// 0 before its first save, which indexes the file again.
     drawn_whole: u64,
+    /// Where this run's keys begin in the drawn list; `None` before its first save.
+    drawn_from: Option<u64>,
     /// Seeded ([`Disk::seeded`]) and not yet checked against the files by
     /// a save ([`Disk::still_seeded`]): the content fingerprints as the seed read them.
     seed: Option<SeedFingerprints>,
@@ -373,6 +383,7 @@ impl Disk {
             drawn: HashSet::new(),
             dispatched: read_key_file(dir, DISPATCHED_FILE),
             drawn_whole: 0,
+            drawn_from: None,
             seed: None,
         })
     }
@@ -389,13 +400,21 @@ impl Disk {
             && seed.shaders.matches_at(&dir.join(SHADERS_FILE), self.shaders_whole)
     }
 
+    /// Appends the `pending` keys this run has not written yet, whether or not
+    /// an earlier run listed them ([`DRAWN_FILE`]'s order).
     fn append_drawn(&mut self, path: &Path, pending: &mut Vec<String>) -> io::Result<()> {
+        if self.drawn_from.is_none()
+            && let Err(error) = compact_drawn(path)
+        {
+            // The list only stays longer than it needs to be.
+            tracing::debug!(%error, "pipelines: the drawn list's repeats are not taken out");
+        }
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
         // A failed write can leave whole keys before a torn one. Re-index on the
         // first nonempty file or a changed length. Normal saves reuse the index.
         if file.metadata()?.len() != self.drawn_whole {
             let bytes = std::fs::read(path)?;
-            let (keys, whole) = drawn_index(&bytes);
+            let whole = drawn_index(&bytes).1;
             let mut end = whole as u64;
             if whole != bytes.len() {
                 // Windows append handles cannot truncate. Refuse to trim a file
@@ -409,9 +428,11 @@ impl Disk {
                 file.write_all(b"\n")?;
                 end += 1;
             }
-            self.drawn = keys;
+            let from = self.drawn_from.map_or(whole, |from| (from as usize).min(whole));
+            self.drawn = drawn_index(&bytes[from..whole]).0;
             self.drawn_whole = end;
         }
+        self.drawn_from.get_or_insert(self.drawn_whole);
         pending.retain(|key| !self.drawn.contains(key));
         let batch: String = pending.iter().map(|key| format!("{key}\n")).collect();
         file.write_all(batch.as_bytes())?;
@@ -448,6 +469,7 @@ impl Disk {
             // and repairs a torn drawn file then (#1313).
             drawn: HashSet::new(),
             drawn_whole: 0,
+            drawn_from: None,
             seed: Some(fingerprints),
         })
     }
@@ -921,23 +943,87 @@ fn card_memory() -> Option<u64> {
 }
 
 /// The keys of the graphics pipelines draws of earlier runs asked for: the
-/// last [`DRAWN_CAP`] of the list, the ones first drawn most recently (the
-/// file is appended to in the order pipelines were first drawn).
+/// last [`DRAWN_CAP`] of the list, those of the most recent runs
+/// ([`DRAWN_FILE`]).
 pub(crate) fn drawn() -> HashSet<String> {
     super::blobs::dir()
         .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())
         .map_or_else(HashSet::new, |bytes| {
-            let cap = drawn_cap(std::env::var("CLANCY_DRAWN_CAP").ok().as_deref(), super::total_ram_gib(), card_memory());
+            let value = std::env::var("CLANCY_DRAWN_CAP").ok();
+            let card = card_memory();
+            let cap = drawn_cap(value.as_deref(), super::total_ram_gib(), card);
+            let cap = small_card_drawn_cap(cap, value.as_deref(), small_card_pipelines_asked(), card);
             let latest = latest_drawn(&bytes, cap);
             if latest.len() < drawn_index(&bytes).0.len() {
                 tracing::info!(
                     kept = latest.len(),
                     cap,
-                    "pipelines: the drawn list is longer than its cap; the pipelines first drawn longest ago are not kept resident (CLANCY_DRAWN_CAP)"
+                    "pipelines: the drawn list is longer than its cap; the pipelines the most recent runs did not draw are not kept resident (CLANCY_DRAWN_CAP)"
                 );
             }
             latest
         })
+}
+
+/// Of [`KNOWN_DRAWN`], those not in the player's `own` list that are kept
+/// too, up to [`known_cap`] with it (`CLANCY_KNOWN_DRAWN`, on by default).
+pub(crate) fn known_drawn(own: &HashSet<String>) -> HashSet<String> {
+    if super::blobs::dir().is_none() || !clancy_core::switch::on_by_default("CLANCY_KNOWN_DRAWN") {
+        return HashSet::new();
+    }
+    let value = std::env::var("CLANCY_DRAWN_CAP").ok();
+    let (card, ram) = (card_memory(), super::total_ram_gib());
+    let cap = small_card_drawn_cap(drawn_cap(value.as_deref(), ram, card), value.as_deref(), small_card_pipelines_asked(), card);
+    known_besides(own, KNOWN_DRAWN, known_cap(cap, card, ram))
+}
+
+/// Graphics pipelines the title draws, by their keys, a line each: the drawn
+/// lists of play on seven installs merged, the ones most of them drew first. A
+/// key is of the title's own programs and state, so it is the same on every PC
+/// and card. Without them a new install learnt each one by its first draw,
+/// which waited for it: a frame of 50 to 300 ms each time.
+/// Only names: what is not in the title's build, or never created, does nothing.
+const KNOWN_DRAWN: &str = include_str!("known-drawn.txt");
+
+/// Pipelines the title creates only when play first needs them, in [`FILE`]'s
+/// format: another graphics state of materials it created at its load, with no
+/// shader of their own. A new install listed none of them, so each was compiled
+/// by the driver as the title created and drew it at once: a frame of 0.8 to
+/// 2.1 s each on AMD. Merged from the lists of the installs seen. Only hashes of
+/// shaders and state: the containers are the player's own ([`SHADERS_FILE`]),
+/// and a record naming one not stored there yet waits for a later start.
+const KNOWN_VARIANTS: &[u8] = include_bytes!("known-variants.bin");
+
+/// `CLANCY_KNOWN_VARIANTS` (on by default): [`KNOWN_VARIANTS`] are made with
+/// the listed creations.
+fn known_variants_on() -> bool {
+    clancy_core::switch::on_by_default("CLANCY_KNOWN_VARIANTS")
+}
+
+/// The most drawn pipelines with [`KNOWN_DRAWN`]'s added, for the run's `cap`:
+/// on a card under [`CARD_UNCAPPED_FROM`], or of unknown memory, no more than
+/// the fewer ones a small card keeps, so that a guess never fills a card short
+/// of memory; on a PC of under [`KNOWN_RAM_GIB`], or of unknown memory, as on
+/// the smallest cards. The player's own list is not cut by it.
+fn known_cap(cap: usize, card_bytes: Option<u64>, ram_gib: Option<u64>) -> usize {
+    if ram_gib.is_none_or(|gib| gib < KNOWN_RAM_GIB) {
+        return cap.min(TINY_CARD_DRAWN_CAP);
+    }
+    match card_bytes {
+        Some(bytes) if bytes >= CARD_UNCAPPED_FROM => cap,
+        Some(bytes) if bytes >= TINY_CARD_UNDER => cap.min(SMALL_CARD_DRAWN_CAP),
+        _ => cap.min(TINY_CARD_DRAWN_CAP),
+    }
+}
+
+/// The PC's memory, in whole GiB as reported (one sold with 16 GB reports 15),
+/// from which [`known_cap`] goes by the card alone.
+const KNOWN_RAM_GIB: u64 = 15;
+
+/// The keys of `known` not in `own`, in their order, while the two together
+/// are under `cap`.
+fn known_besides(own: &HashSet<String>, known: &str, cap: usize) -> HashSet<String> {
+    known.lines().filter(|key| !own.contains(*key)).take(cap.saturating_sub(own.len())).map(str::to_owned).collect()
 }
 
 /// `CLANCY_DRAWN_CAP`: 0 no cap, a number that cap; unset or not a number,
@@ -955,6 +1041,55 @@ fn drawn_cap(value: Option<&str>, ram_gib: Option<u64>, card_bytes: Option<u64>)
     }
 }
 
+/// The drawn pipelines kept on a card under [`SMALL_CARD_UNDER`] with
+/// `CLANCY_SMALL_CARD_PIPELINES` on ([`small_card_drawn_cap`]): some 4,096 of
+/// the card's 70 KB each (about 290 MB, against 420 MB at [`DRAWN_CAP`]).
+const SMALL_CARD_DRAWN_CAP: usize = 4096;
+
+/// The same under [`TINY_CARD_UNDER`] (6 GB cards and less).
+const TINY_CARD_DRAWN_CAP: usize = 2048;
+
+/// Cards under this take [`SMALL_CARD_DRAWN_CAP`] (as `crate::cardmem` tells
+/// a small card).
+const SMALL_CARD_UNDER: u64 = 10 << 30;
+
+/// Cards under this take [`TINY_CARD_DRAWN_CAP`]. An 8 GB card reports a
+/// little under 8 GiB, a 6 GB one a little under 6.
+const TINY_CARD_UNDER: u64 = 7 << 30;
+
+/// `CLANCY_SMALL_CARD_PIPELINES`: fewer drawn pipelines kept on a small
+/// card ([`small_card_drawn_cap`]). Off unless set to `1` (on by default in
+/// 2.0.0 only): a pipeline left out is loaded at its first draw, and AMD's
+/// driver seems to compile some again as they are loaded from their blobs. In
+/// 2.0.0, where the list was in the order of first use and the ones left out
+/// were many of those the world's entry asks for, a player's RX 7600 froze for
+/// 0.3 to 2.7 s at a time in play, and twice for some 80 s entering the world.
+fn small_card_pipelines_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::on("CLANCY_SMALL_CARD_PIPELINES");
+        tracing::info!(on, "pipelines: fewer drawn pipelines kept on a card under 10 GB (CLANCY_SMALL_CARD_PIPELINES)");
+        on
+    })
+}
+
+/// [`drawn_cap`]'s `cap`, lowered on a small card with `asked`
+/// (`CLANCY_SMALL_CARD_PIPELINES`) where `CLANCY_DRAWN_CAP` (`value`) names
+/// no number: to [`SMALL_CARD_DRAWN_CAP`] under [`SMALL_CARD_UNDER`] of
+/// `card_bytes` and [`TINY_CARD_DRAWN_CAP`] under [`TINY_CARD_UNDER`], never
+/// raised. A pipeline left out is made from its blob at its first draw (a
+/// hitch the first time), as one past the cap always was.
+fn small_card_drawn_cap(cap: usize, value: Option<&str>, asked: bool, card_bytes: Option<u64>) -> usize {
+    if !asked || value.map(str::trim).and_then(|v| v.parse::<usize>().ok()).is_some() {
+        return cap;
+    }
+    match card_bytes {
+        Some(bytes) if bytes < TINY_CARD_UNDER => cap.min(TINY_CARD_DRAWN_CAP),
+        Some(bytes) if bytes < SMALL_CARD_UNDER => cap.min(SMALL_CARD_DRAWN_CAP),
+        _ => cap,
+    }
+}
+
 /// The last `cap` distinct keys of the drawn list's `bytes` (its whole lines,
 /// as [`drawn_index`] reads them).
 fn latest_drawn(bytes: &[u8], cap: usize) -> HashSet<String> {
@@ -969,6 +1104,56 @@ fn latest_drawn(bytes: &[u8], cap: usize) -> HashSet<String> {
         }
     }
     latest
+}
+
+/// Takes the repeats out of the drawn list at `path` once they are as many as
+/// its keys, each key left where it was last. By a file beside it renamed over
+/// it, so a kill leaves one or the other. Left alone if it is seen to have
+/// grown meanwhile (another instance sharing the cache folder); what one
+/// appends between that look and the rename is lost from the order.
+fn compact_drawn(path: &Path) -> io::Result<()> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let Some(compacted) = without_repeats(&bytes) else { return Ok(()) };
+    let beside = path.with_extension(format!("{}.tmp", std::process::id()));
+    let replaced = File::create(&beside)
+        .and_then(|mut file| {
+            file.write_all(compacted.as_bytes())?;
+            file.sync_data()
+        })
+        .and_then(|()| {
+            if std::fs::metadata(path)?.len() != bytes.len() as u64 {
+                return Err(io::Error::other("the drawn list changed while it was read"));
+            }
+            std::fs::rename(&beside, path)
+        });
+    if replaced.is_err() {
+        let _ = std::fs::remove_file(&beside);
+    }
+    replaced
+}
+
+/// The drawn list's `bytes` with each key once, where it was last; `None`
+/// while the repeats are fewer than the keys. A line that is not text goes, as
+/// no reader takes it.
+fn without_repeats(bytes: &[u8]) -> Option<String> {
+    let whole = drawn_index(bytes).1;
+    let lines: Vec<&str> = bytes[..whole]
+        .split(|&b| b == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let mut seen = HashSet::new();
+    let mut last: Vec<&str> = lines.iter().rev().copied().filter(|key| seen.insert(*key)).collect();
+    if last.is_empty() || lines.len() < 2 * last.len() {
+        return None;
+    }
+    last.reverse();
+    Some(last.iter().map(|key| format!("{key}\n")).collect())
 }
 
 /// make::key_of emits 32 hex digits. Only a short hex suffix is a torn key.
@@ -1225,8 +1410,162 @@ pub(crate) fn read_listed(
         let p = hand(super::make::Pending::new_described(shaders, graphics, described));
         keys.insert(if same { p.key().to_owned() } else { listed.key_with(described.ok_or("")) });
     });
+    // Not among the keys read: they are not in the file, and the title's own creation of one is
+    // listed as any other.
+    let known = if known_variants_on() { KNOWN_VARIANTS } else { &[] };
+    let mut known_states = GraphicsStates::default();
+    let mut queued = 0u64;
+    visit_listed(known, |listed| {
+        let shaders: Option<Vec<Arc<Shader>>> =
+            listed.shaders().iter().map(|&(stage, hash)| stored.resolve(stage, hash)).collect();
+        let Some(shaders) = shaders else { return };
+        let (graphics, described) = listed.graphics_cached(&mut known_states);
+        if keys.contains(&listed.key_with(described.ok_or(""))) {
+            return;
+        }
+        hand(super::make::Pending::new_described(shaders, graphics, described));
+        queued += 1;
+    });
+    if !known.is_empty() {
+        tracing::info!(
+            queued,
+            "pipelines: ones the title is known to create only in play, not created here yet, are queued too (CLANCY_KNOWN_VARIANTS=0 to disable)"
+        );
+    }
     let fingerprints = SeedFingerprints { list: list_fingerprint, shaders: shaders_fingerprint };
     Ok(ListedRead { keys, whole, shaders: stored.hashes(), shaders_whole, fingerprints, without_shader })
+}
+
+/// The listed creations in `dir` that a preload run makes (each of their
+/// shaders stored), the keys each can have, and how many records name a
+/// shader the store lacks (never made: [`read_listed`] passes them over).
+/// Reads the files as [`read_listed`] does, makes no `Pending` and translates
+/// nothing: what `clancy preload-status` counts (`super::prepare`). Missing
+/// files: none.
+///
+/// A key follows the host in one thing, whether it refuses a target's format
+/// (`crate::resource::target_format`), which only its device says. No device is
+/// made here: a creation with such a target has a key for each answer, and the
+/// run's own is among them. Any other has one.
+pub(crate) fn listed_keys(dir: &Path) -> io::Result<(Vec<Vec<String>>, u64)> {
+    let stored: HashSet<u64> = {
+        let bytes = read_or_empty(&dir.join(SHADERS_FILE))?;
+        let mut stored = HashSet::new();
+        visit_shaders(&bytes, |full, _| {
+            stored.insert(short_hash(full));
+        });
+        stored
+    };
+    let list = list_bytes_in(dir)?;
+    let mut states: HashMap<&[u8], Vec<Described>> = HashMap::new();
+    let (mut seen, mut creations, mut without_shader) = (HashSet::new(), Vec::new(), 0);
+    // The file's, then the known ones as [`read_listed`] adds them.
+    let known: &[u8] = if known_variants_on() { KNOWN_VARIANTS } else { &[] };
+    for (bytes, known) in [(&list[..], false), (known, true)] {
+        visit_listed(bytes, |listed| {
+            if !listed.shaders().iter().all(|(_, hash)| stored.contains(hash)) {
+                without_shader += u64::from(!known);
+                return;
+            }
+            let keys: Vec<String> = match listed.state {
+                Some(raw) => states
+                    .entry(raw)
+                    .or_insert_with(|| every_description(raw))
+                    .iter()
+                    .map(|d| listed.key_with(Ok(d)))
+                    .collect(),
+                None => vec![listed.key_with(Err(""))],
+            };
+            if seen.insert(keys[0].clone()) {
+                creations.push(keys);
+            }
+        });
+    }
+    Ok((creations, without_shader))
+}
+
+/// The descriptions the state in `raw` can have, one for each answer a host
+/// can give on its targets' formats ([`listed_keys`]), without asking one.
+fn every_description(raw: &[u8]) -> Vec<Described> {
+    use crate::resource::{REFUSALS, assuming_refused};
+    let describe = |refused| assuming_refused(refused, || decode_graphics_state(raw).describe());
+    let (first, asked) = describe(0);
+    let mut texts = vec![first];
+    for refused in REFUSALS.skip(1).filter(|refused| refused & !asked == 0) {
+        let (text, _) = describe(refused);
+        if !texts.contains(&text) {
+            texts.push(text);
+        }
+    }
+    texts.into_iter().map(Described::new).collect()
+}
+
+#[cfg(test)]
+pub(super) fn write_test_list(dir: &Path, made: usize, missing: usize) -> Vec<String> {
+    let (mut list, mut shaders) = (TAG.to_vec(), SHADERS_TAG.to_vec());
+    let mut keys = Vec::new();
+    for i in 0..made + missing {
+        let container = format!("container {i}").into_bytes();
+        let short = short_hash(blake3::hash(&container));
+        if i < made {
+            shaders.extend_from_slice(&(container.len() as u32).to_le_bytes());
+            shaders.extend_from_slice(&container);
+            let hex = hex_u64(short);
+            keys.push(super::make::key_of_described([("compute", std::str::from_utf8(&hex).unwrap())].into_iter(), ""));
+        }
+        let compute = STAGES.iter().position(|&s| s == "compute").unwrap() as u8;
+        let mut body = vec![1, compute];
+        body.extend_from_slice(&short.to_le_bytes());
+        body.push(0);
+        list.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        list.extend_from_slice(&body);
+    }
+    std::fs::write(dir.join(FILE), list).unwrap();
+    std::fs::write(dir.join(SHADERS_FILE), shaders).unwrap();
+    keys
+}
+
+/// A list in `dir` of one pixel creation for each of `targets`, drawing to one
+/// target of that DXGI format, all with one stored shader and every other
+/// subobject type the graphics state reads.
+#[cfg(test)]
+pub(super) fn write_target_list(dir: &Path, targets: &[u32]) {
+    let container = b"a pixel container";
+    let mut shaders = SHADERS_TAG.to_vec();
+    shaders.extend_from_slice(&(container.len() as u32).to_le_bytes());
+    shaders.extend_from_slice(container);
+    let mut list = TAG.to_vec();
+    for &format in targets {
+        let pixel = STAGES.iter().position(|&s| s == "pixel").unwrap() as u8;
+        let mut body = vec![1, pixel];
+        body.extend_from_slice(&short_hash(blake3::hash(container)).to_le_bytes());
+        body.push(1);
+        // `D3D12_RT_FORMAT_ARRAY` (subobject type 15): eight formats, then their count.
+        body.extend_from_slice(&15u32.to_le_bytes());
+        body.extend_from_slice(&36u32.to_le_bytes());
+        for field in [format, 0, 0, 0, 0, 0, 0, 0, 1] {
+            body.extend_from_slice(&field.to_le_bytes());
+        }
+        let mut subobject = |kind: u32, data: &[u8]| {
+            body.extend_from_slice(&kind.to_le_bytes());
+            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            body.extend_from_slice(data);
+        };
+        for kind in [8, 9, 10, 11, 13, 14, 17, 21] {
+            subobject(kind, &[0; 336]);
+        }
+        // A depth buffer of `D24_UNORM_S8_UINT`.
+        subobject(16, &45u32.to_le_bytes());
+        // One element of the input layout: its name, then its six fields.
+        let mut layout = [1u32, 1].iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
+        layout.push(b'P');
+        layout.extend([0u32, 28, 0, 0, 0, 0].iter().flat_map(|f| f.to_le_bytes()));
+        subobject(INPUT_LAYOUT, &layout);
+        list.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        list.extend_from_slice(&body);
+    }
+    std::fs::write(dir.join(FILE), list).unwrap();
+    std::fs::write(dir.join(SHADERS_FILE), shaders).unwrap();
 }
 
 #[cfg(test)]
@@ -1247,6 +1586,99 @@ mod retry_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The listed creations whose keys draws asked for, as lists of their own (`CLANCY_TEST_LISTS`: folders with a list and its keys, `;` between them;
+    /// `CLANCY_TEST_OUT`: a folder): `drawn.bin` and `quads.bin`, for whoever cannot make the keys. The known variants and drawn keys count too.
+    #[test]
+    #[ignore = "reads an install's own lists"]
+    fn the_drawn_as_records() {
+        let (dirs, out) = (std::env::var("CLANCY_TEST_LISTS").unwrap(), std::env::var("CLANCY_TEST_OUT").unwrap());
+        let keys = |file: &str| -> HashSet<String> {
+            let texts = dirs.split(';').filter_map(|dir| std::fs::read_to_string(Path::new(dir).join(file)).ok());
+            texts.flat_map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>()).collect()
+        };
+        let mut drawn = keys(DRAWN_FILE);
+        drawn.extend(KNOWN_DRAWN.lines().map(str::to_owned));
+        drawn.extend(keys(DISPATCHED_FILE));
+        let quads = keys(QUADS_FILE);
+        let (mut done, mut all) = (HashSet::new(), [TAG.to_vec(), TAG.to_vec(), TAG.to_vec()]);
+        let mut lists: Vec<Vec<u8>> = dirs.split(';').map(|dir| list_bytes_in(Path::new(dir)).unwrap()).collect();
+        lists.push(KNOWN_VARIANTS.to_vec());
+        let count = lists.len();
+        for (at, bytes) in lists.iter().enumerate() {
+            let (mut states, mut from) = (GraphicsStates::default(), TAG.len());
+            visit_listed(bytes, |record| {
+                let len = 4 + u32::from_le_bytes(bytes[from..from + 4].try_into().unwrap()) as usize;
+                let (raw, key) = (&bytes[from..from + len], record.key_cached(&mut states));
+                from += len;
+                for (i, wanted) in [drawn.contains(&key), quads.contains(&key), at + 1 == count].into_iter().enumerate() {
+                    if wanted && done.insert((i, key.clone())) {
+                        all[i].extend_from_slice(raw);
+                    }
+                }
+            });
+        }
+        let made = |i: usize| done.iter().filter(|d| d.0 == i).count();
+        println!("drawn: {} of {} keys; quads: {} of {}; variants {}", made(0), drawn.len(), made(1), quads.len(), made(2));
+        for (file, bytes) in ["drawn.bin", "quads.bin", "variants.bin"].iter().zip(&all) {
+            std::fs::write(Path::new(&out).join(file), bytes).unwrap();
+        }
+    }
+
+    /// How the known variants stand to an install's files (`CLANCY_TEST_LISTS`: folders with a
+    /// list, `;` between them): run by hand when the file is made anew.
+    #[test]
+    #[ignore = "reads an install's own lists"]
+    fn the_known_variants_against_installs() {
+        let known = {
+            let mut states = GraphicsStates::default();
+            let mut keys = HashSet::new();
+            visit_listed(KNOWN_VARIANTS, |l| {
+                keys.insert(l.key_cached(&mut states));
+            });
+            keys
+        };
+        let drawn: HashSet<&str> = KNOWN_DRAWN.lines().collect();
+        println!("known variants {}, of them in the known drawn list {}", known.len(), known.iter().filter(|k| drawn.contains(k.as_str())).count());
+        for dir in std::env::var("CLANCY_TEST_LISTS").unwrap().split(';') {
+            let list = list_bytes_in(Path::new(dir)).unwrap();
+            let mut states = GraphicsStates::default();
+            let mut own = HashSet::new();
+            visit_listed(&list, |l| {
+                own.insert(l.key_cached(&mut states));
+            });
+            let own_drawn = read_key_file(Path::new(dir), DRAWN_FILE);
+            println!(
+                "{dir}: created {}, drawn {}; known variants not created {}; drawn and among the known variants {}; known drawn not created {}, with the variants {}",
+                own.len(),
+                own_drawn.len(),
+                known.difference(&own).count(),
+                own_drawn.intersection(&known).count(),
+                drawn.iter().filter(|k| !own.contains(**k)).count(),
+                drawn.iter().filter(|k| !own.contains(**k) && !known.contains(**k)).count(),
+            );
+        }
+        if let Ok(keys) = std::env::var("CLANCY_TEST_KEYS") {
+            for key in keys.split(',') {
+                println!("{key} known variant: {}", known.contains(key));
+            }
+        }
+    }
+
+    #[test]
+    fn the_known_variants_read_whole() {
+        let mut states = GraphicsStates::default();
+        let mut keys = HashSet::new();
+        let mut n = 0;
+        let whole = visit_listed(KNOWN_VARIANTS, |l| {
+            assert!(!l.shaders().is_empty() && l.state.is_some());
+            keys.insert(l.key_cached(&mut states));
+            n += 1;
+        });
+        assert_eq!(whole, KNOWN_VARIANTS.len() as u64);
+        assert_eq!(keys.len(), n, "each once");
+        assert!(n > 100, "{n}");
+    }
 
     #[test]
     fn visiting_recipes_stops_at_the_start_of_a_bad_record() {
@@ -1461,6 +1893,75 @@ mod tests {
         assert!(latest_drawn(b"", 10).is_empty());
         // A torn last key is not one of them.
         assert_eq!(latest_drawn(b"aaa\nbb", 10), HashSet::from(["aaa".to_owned()]));
+    }
+
+    #[test]
+    fn the_drawn_lists_repeats_are_taken_out_once_as_many_as_its_keys() {
+        assert_eq!(without_repeats(b""), None);
+        assert_eq!(without_repeats(b"aaa\nbbb\n"), None);
+        assert_eq!(without_repeats(b"aaa\nbbb\nccc\naaa\nbbb\n"), None);
+        // Each stays where it was last, so the order is that of the last use.
+        assert_eq!(without_repeats(b"aaa\nbbb\nccc\naaa\r\nccc\naaa\n").as_deref(), Some("bbb\nccc\naaa\n"));
+        // A line that is not text and a torn last key go.
+        assert_eq!(without_repeats(b"aaa\nbbb\n\xff\xff\naaa\nbbb\nab").as_deref(), Some("aaa\nbbb\n"));
+    }
+
+    #[test]
+    fn the_known_drawn_pipelines_fill_what_the_players_own_leave() {
+        // The file: whole keys, none twice, the case of the lists.
+        assert!(KNOWN_DRAWN.lines().all(|k| k.len() == 32 && k.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))));
+        let all = known_besides(&HashSet::new(), KNOWN_DRAWN, usize::MAX);
+        assert_eq!(all.len(), KNOWN_DRAWN.lines().count());
+        assert!((2000..DRAWN_CAP).contains(&all.len()));
+        // In the file's order up to the cap, one listed already counted once.
+        let key = |n: u32| format!("{n:032x}");
+        let known: String = (1..=4).map(|n| key(n) + "\n").collect();
+        let own = HashSet::from([key(9), key(2)]);
+        assert_eq!(known_besides(&own, &known, 4), HashSet::from([key(1), key(3)]));
+        // No room past the player's own.
+        assert!(known_besides(&own, &known, 1).is_empty());
+    }
+
+    #[test]
+    fn the_known_drawn_pipelines_never_fill_a_small_card() {
+        const GIB: u64 = 1 << 30;
+        let ram = Some(31);
+        assert_eq!(known_cap(usize::MAX, Some(16 * GIB), ram), usize::MAX);
+        assert_eq!(known_cap(DRAWN_CAP, Some(12 * GIB), ram), DRAWN_CAP);
+        assert_eq!(known_cap(DRAWN_CAP, Some(10 * GIB), ram), SMALL_CARD_DRAWN_CAP);
+        assert_eq!(known_cap(DRAWN_CAP, Some(8 * GIB - 1), Some(15)), SMALL_CARD_DRAWN_CAP);
+        assert_eq!(known_cap(DRAWN_CAP, Some(6 * GIB), ram), TINY_CARD_DRAWN_CAP);
+        assert_eq!(known_cap(DRAWN_CAP, None, ram), TINY_CARD_DRAWN_CAP);
+        assert_eq!(known_cap(300, Some(8 * GIB), ram), 300);
+        // A PC short of memory, whatever its card.
+        assert_eq!(known_cap(usize::MAX, Some(16 * GIB), Some(11)), TINY_CARD_DRAWN_CAP);
+        assert_eq!(known_cap(DRAWN_CAP, Some(16 * GIB), None), TINY_CARD_DRAWN_CAP);
+    }
+
+    #[test]
+    fn a_small_card_keeps_fewer_drawn_pipelines_only_when_asked() {
+        const GIB: u64 = 1 << 30;
+        let card8 = Some(8 * GIB - (200 << 20));
+        let card6 = Some(6 * GIB - (200 << 20));
+        let card12 = Some(12 * GIB - (200 << 20));
+        // Off: the cap as it was, on every card.
+        for card in [card6, card8, card12, None] {
+            assert_eq!(small_card_drawn_cap(DRAWN_CAP, None, false, card), DRAWN_CAP);
+        }
+        // Asked: 4,096 on an 8 GB card, 2,048 on a 6 GB one, none lower elsewhere.
+        assert_eq!(small_card_drawn_cap(DRAWN_CAP, None, true, card8), SMALL_CARD_DRAWN_CAP);
+        assert_eq!(small_card_drawn_cap(DRAWN_CAP, None, true, card6), TINY_CARD_DRAWN_CAP);
+        assert_eq!(small_card_drawn_cap(DRAWN_CAP, None, true, Some(10 * GIB)), DRAWN_CAP);
+        assert_eq!(small_card_drawn_cap(usize::MAX, None, true, card12), usize::MAX);
+        assert_eq!(small_card_drawn_cap(DRAWN_CAP, None, true, None), DRAWN_CAP);
+        // A word that is no number still lets it lower; never raised.
+        assert_eq!(small_card_drawn_cap(DRAWN_CAP, Some("lots"), true, card8), SMALL_CARD_DRAWN_CAP);
+        assert_eq!(small_card_drawn_cap(1000, None, true, card8), 1000);
+        // A number in CLANCY_DRAWN_CAP wins.
+        assert_eq!(small_card_drawn_cap(6000, Some("6000"), true, card8), 6000);
+        assert_eq!(small_card_drawn_cap(usize::MAX, Some("0"), true, card6), usize::MAX);
+        // The kept pipelines' card memory, at the 70 KB each the cap's doc gives.
+        assert!(SMALL_CARD_DRAWN_CAP as u64 * (70 << 10) < 300 << 20);
     }
 
     #[test]
@@ -1717,23 +2218,30 @@ mod tests {
     /// Writes the translation (DXIL container) of the programs named in `CLANCY_DUMP_PROGRAMS` (16-hex
     /// hashes, commas; `all-compute` for every compute program) from the cache in `CLANCY_LIST_BENCH_DIR`
     /// to `CLANCY_DUMP_OUT\<hash>.<stage>.dxil`, translated as on an AMD host with 64-lane waves (an RX 9000
-    /// or RX 7000). For compiling them offline with AMD's compiler (RGA) to find one that crashes it.
+    /// or RX 7000), or as on an NVIDIA one with `CLANCY_DUMP_NVIDIA=1`, under the translator switches set,
+    /// each checked by the DXIL validator where there is one. For compiling them offline with AMD's
+    /// compiler (RGA) to find one that crashes it, and to see what a switch makes of them.
     #[test]
     #[ignore = "offline: CLANCY_LIST_BENCH_DIR is a private, populated pipeline cache"]
     fn dump_translations_for_an_amd_host() {
-        use clancy_shader::emit::{set_host_amd, set_host_max_wave, set_host_rdna2, translate};
+        use clancy_shader::emit::validator::Validator;
+        use clancy_shader::emit::{SLOT_TABLES, set_host_amd, set_host_half_checked, set_host_max_wave, set_host_nvidia, set_host_rdna2, translate};
         let (Some(dir), Some(out)) = (std::env::var_os("CLANCY_LIST_BENCH_DIR"), std::env::var_os("CLANCY_DUMP_OUT")) else { return };
         let (dir, out) = (std::path::PathBuf::from(dir), std::path::PathBuf::from(out));
         std::fs::create_dir_all(&out).unwrap();
-        set_host_amd(true);
+        let nvidia = std::env::var_os("CLANCY_DUMP_NVIDIA").is_some_and(|v| v == "1");
+        set_host_nvidia(nvidia);
+        set_host_amd(!nvidia);
+        set_host_half_checked(!nvidia);
         set_host_rdna2(false);
+        let mut validator = Validator::load(Validator::default_path().as_deref()).ok();
         // CLANCY_DUMP_WAVE=32 translates as with `wave_lanes = 32` (the RX 9000 workaround).
-        let wave = std::env::var("CLANCY_DUMP_WAVE").ok().and_then(|w| w.trim().parse::<u32>().ok()).unwrap_or(64);
+        let wave = std::env::var("CLANCY_DUMP_WAVE").ok().and_then(|w| w.trim().parse::<u32>().ok()).unwrap_or(if nvidia { 32 } else { 64 });
         set_host_max_wave(wave);
         let wanted = std::env::var("CLANCY_DUMP_PROGRAMS").unwrap_or_default().to_ascii_lowercase();
         let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
         let (stored, _) = ListedShaders::new(&bytes);
-        let (mut written, mut failed) = (0usize, 0usize);
+        let (mut written, mut failed, mut invalid) = (0usize, 0usize, 0usize);
         for (short, (_, container, _)) in &stored.0 {
             let short = format!("{short:016x}");
             // `all`: every program of the cache; `all-compute`: its compute programs.
@@ -1748,6 +2256,13 @@ mod tests {
                         continue;
                     }
                     std::fs::write(out.join(format!("{short}.{stage}.dxil")), &t.dxil).unwrap();
+                    if let Some(Err(why)) = validator.as_mut().map(|v| v.validate(&mut t.dxil.clone())) {
+                        invalid += 1;
+                        println!("{short} {stage}: not valid: {}", why.lines().next().unwrap_or_default());
+                    }
+                    if t.root_cbvs.contains(&SLOT_TABLES) {
+                        println!("{short} {stage}: its table lists as constants (raw too: {})", t.root_srvs.contains(&SLOT_TABLES));
+                    }
                     written += 1;
                 }
                 Err(e) => {
@@ -1756,7 +2271,7 @@ mod tests {
                 }
             }
         }
-        println!("written {written}, not translated {failed}, programs in the cache {}", stored.0.len());
+        println!("written {written}, not translated {failed}, not valid {invalid} (checked: {}), programs in the cache {}", validator.is_some(), stored.0.len());
     }
 
     /// Which of the pixel programs named in device-removed reports are in the live-quads form,

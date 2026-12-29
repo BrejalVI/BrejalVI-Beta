@@ -212,12 +212,19 @@ pub fn size(url: &str) -> Result<u64> {
 
 /// `url` into `out` (made as `<out>.part`, renamed when complete); `progress` is told the bytes
 /// so far and the length the answer gave.
-pub fn download(url: &str, out: &Path, mut progress: impl FnMut(u64, Option<u64>)) -> Result<()> {
-    match download_from(url, out, "", &mut progress) {
+pub fn download(url: &str, out: &Path, progress: impl FnMut(u64, Option<u64>)) -> Result<()> {
+    download_at_most(url, out, u64::MAX, progress)
+}
+
+/// [`download`] of a file known to be `max` bytes or fewer (a pinned release's): an answer that
+/// says it is longer, or that goes on past `max`, is given up at once and nothing is left at `out`
+/// (a server that sends on and on fills no disk before the checksum could refuse it).
+pub fn download_at_most(url: &str, out: &Path, max: u64, mut progress: impl FnMut(u64, Option<u64>)) -> Result<()> {
+    match download_from(url, out, "", max, &mut progress) {
         Ok(()) => Ok(()),
         // A raw GitHub address that failed: once more through GitHub's API, another host.
         Err(first) => match github_api_url(url) {
-            Some(api) => download_from(&api, out, GITHUB_RAW, &mut progress).map_err(|second| {
+            Some(api) => download_from(&api, out, GITHUB_RAW, max, &mut progress).map_err(|second| {
                 // GitHub's API serves 60 requests an hour to a connection without an account
                 // (shared by everyone behind the same address): 403 or 429 when they are used up.
                 let text = format!("{second:#}");
@@ -233,12 +240,22 @@ pub fn download(url: &str, out: &Path, mut progress: impl FnMut(u64, Option<u64>
     }
 }
 
-fn download_from(url: &str, out: &Path, headers: &str, progress: &mut impl FnMut(u64, Option<u64>)) -> Result<()> {
+/// Whether `bytes` (said or read) go past `max`.
+fn too_long(bytes: u64, max: u64) -> bool {
+    bytes > max
+}
+
+fn download_from(url: &str, out: &Path, headers: &str, max: u64, progress: &mut impl FnMut(u64, Option<u64>)) -> Result<()> {
     let answer = ask_with(url, "GET", true, headers)?;
     if answer.status != 200 {
         bail!("{url} answered {}", answer.status);
     }
     let total = text_header(&answer.request, WINHTTP_QUERY_CONTENT_LENGTH).and_then(|t| t.trim().parse::<u64>().ok());
+    if let Some(t) = total
+        && too_long(t, max)
+    {
+        bail!("{url} is {t} bytes, more than the {max} expected");
+    }
     let part = part_of(out);
     let mut file = std::io::BufWriter::new(std::fs::File::create(&part).with_context(|| format!("creating {}", part.display()))?);
     let mut buf = vec![0u8; 1 << 16];
@@ -254,8 +271,13 @@ fn download_from(url: &str, out: &Path, headers: &str, progress: &mut impl FnMut
         if read == 0 {
             break;
         }
-        file.write_all(&buf[..read as usize])?;
         done += u64::from(read);
+        if too_long(done, max) {
+            drop(file);
+            let _ = std::fs::remove_file(&part);
+            bail!("{url} went past the {max} bytes expected");
+        }
+        file.write_all(&buf[..read as usize])?;
         progress(done, total);
     }
     file.flush()?;
@@ -390,6 +412,11 @@ pub fn signer(path: &Path) -> Result<String> {
 pub fn unzip(archive: &Path, dir: &Path, members: &[String]) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // A name from a package (a mod's, made by anyone) is never read as one of tar's options (`-…`,
+    // `@file`) nor as a pattern (`*`, `?`, `[`): refused, and the names follow `--` all the same.
+    if let Some(bad) = members.iter().find(|m| !plain_member(m)) {
+        bail!("{} has a file whose name the launcher does not take: {bad:?}", archive.display());
+    }
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
     let tar = system.join("System32").join("tar.exe");
@@ -398,6 +425,7 @@ pub fn unzip(archive: &Path, dir: &Path, members: &[String]) -> Result<()> {
         .arg(archive)
         .arg("-C")
         .arg(dir)
+        .arg("--")
         .args(members)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -408,9 +436,48 @@ pub fn unzip(archive: &Path, dir: &Path, members: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// A member's name tar takes only as a name: not empty, not an option (`-`) nor a list of names
+/// (`@`), with no pattern's character.
+fn plain_member(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with(['-', '@']) && !name.contains(['*', '?', '[', ']'])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name made to look like one of tar's options never runs what it names: it is refused before
+    /// tar is started. A plain one is still unpacked (after `--`).
+    #[test]
+    fn a_members_name_is_never_one_of_tars_options() {
+        let dir = std::env::temp_dir().join(format!("clancy-net-unzip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src").join("a.txt"), b"plain").unwrap();
+        let zip = dir.join("p.zip");
+        let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
+        let made = std::process::Command::new(system.join("System32").join("tar.exe")).arg("-a").arg("-cf").arg(&zip).arg("-C").arg(dir.join("src")).arg("a.txt").output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let out = dir.join("x");
+        for bad in ["--use-compress-program=cmd /c echo injected> pwned.txt & rem x.dll", "-T x", "@list", "*.dll", "a?.txt", "[a].txt", ""] {
+            assert!(unzip(&zip, &out, &[bad.to_owned()]).is_err(), "{bad:?}");
+        }
+        assert!(!dir.join("pwned.txt").exists() && !out.join("pwned.txt").exists() && !Path::new("pwned.txt").exists());
+        unzip(&zip, &out, &["a.txt".to_owned()]).unwrap();
+        assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"plain");
+        assert!(plain_member("Kerosene/settings.ini") && plain_member("a-b.dll") && !plain_member("-x"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pinned file's length is the most a download of it may be: one byte over is given up, the
+    /// file's own length and the unbounded download are not.
+    #[test]
+    fn a_download_past_its_length_is_given_up() {
+        assert!(!too_long(145_644_848, 145_644_848));
+        assert!(too_long(145_644_849, 145_644_848));
+        assert!(!too_long(u64::MAX, u64::MAX));
+        assert!(!too_long(0, 0) && too_long(1, 0));
+    }
 
     #[test]
     fn only_https_addresses_with_a_host_are_taken() {
@@ -450,7 +517,7 @@ mod tests {
             ),
         ] {
             let out = dir.join(url.rsplit('/').next().unwrap());
-            download_from(&github_api_url(url).unwrap(), &out, GITHUB_RAW, &mut |_, _| {}).unwrap();
+            download_from(&github_api_url(url).unwrap(), &out, GITHUB_RAW, u64::MAX, &mut |_, _| {}).unwrap();
             assert_eq!(sha256_file(&out).unwrap(), sha, "{url}");
         }
         let _ = std::fs::remove_dir_all(&dir);

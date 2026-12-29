@@ -64,27 +64,34 @@ pub mod joinwake;
 mod registry;
 pub mod playtime;
 pub mod population;
+pub mod rain;
 pub mod rainrange;
 pub mod namehash;
 pub mod runtime;
 pub mod mapmouse;
 pub mod settings;
 pub mod weather;
+pub mod gi_after_ultra;
+pub mod water_order;
 pub mod spatial_fallback;
 pub mod vehicle;
 pub mod actionnames;
 
 pub use host::HostPolicy;
+/// The keys of `controls.ini` for the launcher (`clancy controls-*`).
+pub use modules::gameinput::mouse::commands as controls;
 pub use registry::{HleExport, HleModule, registry};
 pub use clancy_gpu::bvh;
 pub use clancy_gpu::cardmem;
 pub use clancy_gpu::cardzones;
 pub use clancy_gpu::dlss;
 pub use clancy_gpu::dlssfg;
+pub use clancy_gpu::dlssint8;
 pub use clancy_gpu::latewarp;
 pub use clancy_gpu::mfg;
 pub use clancy_gpu::ffx;
 pub use clancy_gpu::fsr;
+pub use clancy_gpu::xess;
 pub use clancy_gpu::sharpen;
 pub use clancy_gpu::slfg;
 pub use clancy_gpu::console;
@@ -93,7 +100,7 @@ pub use clancy_gpu::descriptor::translate_as_host;
 pub use clancy_gpu::on_wine;
 pub use clancy_gpu::reflex;
 pub use clancy_gpu::antilag;
-pub use clancy_gpu::{fence::wait_on_address, opt_fence_wait};
+pub use clancy_gpu::{cpucounts, fence::wait_on_address, global_table_locks, global_table_locks_ever, opt_fence_wait};
 pub use modules::xmem::alias_pool_pages;
 pub use clancy_gpu::title_wc_heap;
 pub use clancy_gpu::wcdemand;
@@ -163,7 +170,7 @@ impl ImportResolver for HleResolver {
 pub(crate) fn hook_return_lost(hook: &str) -> ! {
     let text = hook_return_lost_text(hook, std::thread::current().name());
     tracing::error!("{text}");
-    clancy_loader::log_crash(&text);
+    clancy_loader::log_fatal(&text, clancy_loader::ABORT_EXIT_CODE);
     std::process::abort();
 }
 

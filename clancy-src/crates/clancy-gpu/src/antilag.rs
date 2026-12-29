@@ -1,10 +1,7 @@
-//! AMD Radeon Anti-Lag 2 (the F10 menu's option, or `CLANCY_ANTILAG2=1`; off
-//! by default): asks the AMD driver (`amdxc64.dll`,
+//! AMD Radeon Anti-Lag 2 (the F10 menu's option, or `CLANCY_ANTILAG2`; on by
+//! default since 2.0, where the AMD driver has it): asks the AMD driver (`amdxc64.dll`,
 //! `AmdExtD3DCreateInterface`) to pace each frame's game tick right before
 //! the title reads input.
-//!
-//! Ported from `eikkapine/jaxe` snapshot `amd` `09023980`, via RedHex
-//! `9ef8e0d3`.
 //!
 //! The SDK asks for its `Update` immediately before the application reads
 //! the frame's input, which for this title is the start of a game tick on
@@ -16,9 +13,8 @@
 //! no tick runs and the driver is not called: the last mode it was given
 //! stands until the next tick.
 //!
-//! - Off by default: nothing is looked for, loaded or called until the
-//!   option is asked for ([`set`], from the settings at start or from the
-//!   menu while the title runs). The ask reaches the driver at the next
+//! - Nothing is looked for, loaded or called until the settings give the
+//!   option ([`set`], at start or from the menu while the title runs). The ask reaches the driver at the next
 //!   game tick; turning it off gives the driver `MODE_OFF` at that tick,
 //!   once, and then nothing more (the interface stays, unused).
 //! - Automatically off while frame generation runs (Anti-Lag 2 and
@@ -123,17 +119,49 @@ static PACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 /// How Anti-Lag 2 stands, for the F9 panel: `None` while it is not asked for; else whether
 /// the driver runs it now (off while frame generation paces the queue) and the frames it paced.
 pub fn panel_status() -> Option<(bool, u64)> {
-    WANTED.load(Relaxed).then(|| (GIVEN.load(Relaxed) == MODE_ON, PACED.load(Relaxed)))
+    (wanted() && !dimmed()).then(|| (GIVEN.load(Relaxed) == MODE_ON, PACED.load(Relaxed)))
+}
+
+/// Whether the settings row is dimmed: left at its default on a driver without Anti-Lag 2
+/// (another make's card), so its "on" does nothing. The panel leaves it out for the same reason.
+/// A driver that has not been asked yet is not known to lack it.
+pub fn dimmed() -> bool {
+    absent(matches!(API.get(), Some(Err(_))), CHOSEN.load(Relaxed))
+}
+
+/// [`dimmed`] from its parts: the driver does not have it, and the player did not choose it on.
+fn absent(driver_lacks_it: bool, chosen: bool) -> bool {
+    driver_lacks_it && !chosen
+}
+
+#[cfg(test)]
+mod dimmed_tests {
+    use super::absent;
+
+    #[test]
+    fn the_row_is_dimmed_only_where_the_default_does_nothing() {
+        // No driver and the default: dimmed. The player's own "on" is not (it says why it cannot).
+        assert!(absent(true, false));
+        assert!(!absent(true, true));
+        // A driver that has it, or is not known to lack it: never.
+        assert!(!absent(false, false));
+        assert!(!absent(false, true));
+    }
 }
 const NONE: u32 = u32::MAX;
 /// Serializes the driver's calls (the SDK's are not to overlap).
 static GIVING: Mutex<()> = Mutex::new(());
 
-/// Asks for Anti-Lag 2 (`on`) or for it off, from any thread at any time:
-/// the settings do this at start and the menu while the title runs. The
-/// driver hears it at the next game tick; while off, nothing is loaded.
-pub fn set(on: bool) {
-    WANTED.store(on, Relaxed);
+/// Whether the player chose it on, not the default: only then is a driver without it told of.
+static CHOSEN: AtomicBool = AtomicBool::new(false);
+
+/// Asks for Anti-Lag 2 or for it off, from any thread at any time: the
+/// settings do this at start and the menu while the title runs. `None` is
+/// the default: on. The driver hears it at the next game tick; while off,
+/// nothing is loaded.
+pub fn set(value: Option<bool>) {
+    CHOSEN.store(value == Some(true), Relaxed);
+    WANTED.store(value.unwrap_or(true), Relaxed);
 }
 
 /// For the settings menu: how Anti-Lag 2 stands now. Empty while it runs;
@@ -144,6 +172,9 @@ pub fn status() -> String {
     }
     // The driver's absence first: frame generation stopping would not help.
     if let Some(Err(why)) = API.get() {
+        if !CHOSEN.load(Relaxed) {
+            return String::new();
+        }
         return clancy_core::i18n::format("status.not_there", &[why]);
     }
     if fg_enabled() {
@@ -287,13 +318,16 @@ mod tests {
     use super::{set, should_run, wanted};
 
     #[test]
-    fn antilag2_starts_off_is_asked_and_yields_to_framegen() {
-        // Off until the settings ask; asking loads nothing.
+    fn antilag2_is_on_by_default_once_the_settings_are_read_and_yields_to_framegen() {
+        // Nothing before the settings are read; asking loads nothing.
         assert!(!wanted());
-        set(true);
+        set(None);
         assert!(wanted());
-        set(false);
+        set(Some(false));
         assert!(!wanted());
+        set(Some(true));
+        assert!(wanted());
+        set(Some(false));
 
         assert!(!should_run(false, false));
         assert!(!should_run(false, true));

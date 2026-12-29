@@ -1,6 +1,8 @@
 //! Shared plumbing for every clancy crate and tool.
 //!
+//! * [`blocks`]: blocks of memory used again rather than given back.
 //! * [`config`]: where the user's files live (never inside the repository).
+//! * [`drivershaders`]: whether the driver still has the shaders it compiled for us.
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
@@ -9,8 +11,13 @@
 //! * [`processors`]: the processors the process may run on, and whether
 //!   they make a small processor.
 
+pub mod blocks;
 pub mod config;
+pub mod cpusets;
+pub mod drivershaders;
+pub mod exitcode;
 pub mod i18n;
+pub mod lockboost;
 pub mod logging;
 pub mod out;
 pub mod pad;

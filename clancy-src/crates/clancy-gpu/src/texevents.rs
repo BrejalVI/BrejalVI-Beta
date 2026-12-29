@@ -94,7 +94,7 @@
 //! decided again there ([`upload_then`]).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -443,6 +443,9 @@ pub(crate) struct Hosted {
     /// which [`Hosted::texture`] takes from here; `None` inside: the host
     /// had no memory for it then, or the texture was needed first.
     ahead: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// Who made what [`Hosted::ahead`] holds ([`Maker`], as a number): the
+    /// mip handles' threads ahead, or the burst helpers.
+    ahead_by: AtomicU8,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -501,7 +504,7 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// ([`Maker`]), and those the host had no memory for; those made with
 /// another description than the one their footprints were worked out from
 /// (must be 0).
-static MADE_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static MADE_BY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 /// Makes ahead ([`Hosted::make_ahead`]) the host had no memory for (left
@@ -522,6 +525,26 @@ pub(crate) enum Maker {
     /// The mip handles' thread that makes the textures of queued copies
     /// before the drain that sends them (`crate::mips`).
     Ahead = 3,
+    /// A helper that makes, from the back, the textures of a large burst
+    /// while its drain makes them from the front (`crate::mips::burst`).
+    Burst = 4,
+}
+
+/// Registry textures made by `by` since the start.
+pub(crate) fn made_by(by: Maker) -> u64 {
+    MADE_BY[by as usize].load(Relaxed)
+}
+
+impl Maker {
+    fn from_number(n: u8) -> Maker {
+        match n {
+            0 => Maker::Thread,
+            1 => Maker::Drain,
+            2 => Maker::Slot,
+            4 => Maker::Burst,
+            _ => Maker::Ahead,
+        }
+    }
 }
 
 /// One try at making a value ahead of the first that needs it: `make` runs
@@ -561,6 +584,7 @@ impl Hosted {
             made: OnceLock::new(),
             making: Mutex::new(()),
             ahead: OnceLock::new(),
+            ahead_by: AtomicU8::new(Maker::Ahead as u8),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -595,6 +619,7 @@ impl Hosted {
             made,
             making: Mutex::new(()),
             ahead: OnceLock::new(),
+            ahead_by: AtomicU8::new(Maker::Ahead as u8),
             kind: self.kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -695,7 +720,7 @@ impl Hosted {
         };
         // Counted before the cell has it, so a reader that finds it
         // finds it counted.
-        self.count_made(bytes, if ahead { Maker::Ahead } else { by });
+        self.count_made(bytes, if ahead { Maker::from_number(self.ahead_by.load(Relaxed)) } else { by });
         self.heap.store(crate::texheap::heap_of(&texture).unwrap_or(0), Relaxed);
         self.made.get_or_init(|| Some((texture, bytes))).as_ref().map(|(texture, _)| texture)
     }
@@ -707,19 +732,29 @@ impl Hosted {
     /// for is left to that one, which asks again after the frame's trim
     /// has freed card memory.
     pub(crate) fn make_ahead(&self) {
+        self.make_ahead_by(Maker::Ahead);
+    }
+
+    /// [`Hosted::make_ahead`] by `by` (the mip handles' threads, or a burst
+    /// helper), counted as its. Whether this call made the texture.
+    pub(crate) fn make_ahead_by(&self, by: Maker) -> bool {
         if self.made_or_refused() {
-            return;
+            return false;
         }
         let (made, ran) = try_ahead(&self.ahead, || {
             let _zone = clancy_tracy::zone!("texture events: a host texture made ahead");
+            // Set before the cell holds the texture, so the one that
+            // publishes it reads who made it.
+            self.ahead_by.store(by as u8, Relaxed);
             self.make_texture()
         });
         if made.is_some() {
             // Published at once, so it is counted and retired as any other.
-            self.texture(Maker::Ahead);
+            self.texture(by);
         } else if ran {
             AHEAD_FAILED.fetch_add(1, Relaxed);
         }
+        ran && made.is_some()
     }
 
     /// Places its host texture and gives its bytes on the card, counting
@@ -1737,9 +1772,19 @@ pub(crate) fn left(view: &View) {
 }
 
 /// The entry at `address` is another's, or none, from now on: a staged view
-/// of it (`crate::descriptor::stage`) is made again at its next use.
+/// of it (`crate::descriptor::stage`) is made again at its next use. A mip
+/// handle's, with `CLANCY_MIP_CHANGES_APART` on, apart from the changes of
+/// buffer memory (`stage::mips_changed`).
 fn told(address: u64) {
-    crate::descriptor::stage::changed(address, address + 1);
+    told_as(address, crate::descriptor::stage::mips_apart());
+}
+
+fn told_as(address: u64, mips_apart: bool) {
+    if mips_apart && crate::mips::is_handle(address) {
+        crate::descriptor::stage::mips_changed(&[address]);
+    } else {
+        crate::descriptor::stage::changed(address, address + 1);
+    }
 }
 
 /// Why [`lookup`] found no host texture for a record.
@@ -2847,31 +2892,72 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
 /// before it, exchanged earlier and never shown, are passed over. One
 /// that waits behind it stays, for the drain that sends it.
 pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
-    let made = with_registry(|r| {
-        let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
-        let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
-        let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
-        if waiting.is_empty() {
-            r.waiting.remove(&handle);
-        }
-        let Some(entry) = ahead.pop() else { return false };
-        add(HANDLE_PASSED, ahead.len() as u64);
-        for e in ahead {
-            e.hosted.leave();
-        }
-        // (The handle's entry leaves only at its release, which takes
-        // those waiting with it.)
-        let Some(shown) = r.entries.get_mut(&handle) else {
-            entry.hosted.leave();
-            return false;
-        };
-        std::mem::replace(shown, entry).hosted.leave();
-        add(HANDLE_SENT, 1);
-        true
-    });
-    if made {
+    if with_registry(|r| handle_sent_in(r, handle, hosted)) {
         told(handle);
     }
+}
+
+/// [`handle_sent`] of each of a drain's `sent`, in the order they were
+/// exchanged, all under one lock of the registry, and the handles whose
+/// entry changed told together after it, each once
+/// (`stage::mips_changed`): with `CLANCY_MIP_CHANGES_APART` on
+/// (`Host::mips_send`).
+pub(crate) fn handles_sent(sent: &[(u64, Arc<Hosted>)]) {
+    if sent.is_empty() {
+        return;
+    }
+    let mut changed = with_registry(|r| {
+        let mut changed = Vec::new();
+        for (handle, hosted) in sent {
+            // (Nothing waits: none of them is any handle's next entry.)
+            if r.waiting.is_empty() {
+                break;
+            }
+            if handle_sent_in(r, *handle, hosted) {
+                changed.push(*handle);
+            }
+        }
+        changed
+    });
+    // A handle that moved more than once in the drain: only its last entry
+    // can be found from here on.
+    distinct(&mut changed);
+    crate::descriptor::stage::mips_changed(&changed);
+}
+
+/// Under the registry's lock: if `hosted` waits behind `handle`'s entry, it
+/// is the entry from now on, and those that waited before it are passed
+/// over ([`handle_sent`]). Whether the entry changed.
+fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
+    let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
+    let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
+    let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
+    if waiting.is_empty() {
+        r.waiting.remove(&handle);
+    }
+    let Some(entry) = ahead.pop() else { return false };
+    add(HANDLE_PASSED, ahead.len() as u64);
+    for e in ahead {
+        e.hosted.leave();
+    }
+    // (The handle's entry leaves only at its release, which takes
+    // those waiting with it.)
+    let Some(shown) = r.entries.get_mut(&handle) else {
+        entry.hosted.leave();
+        return false;
+    };
+    std::mem::replace(shown, entry).hosted.leave();
+    add(HANDLE_SENT, 1);
+    true
+}
+
+/// Keeps the first of each value of `values`, in order.
+fn distinct(values: &mut Vec<u64>) {
+    if values.len() < 2 {
+        return;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(values.len());
+    values.retain(|v| seen.insert(*v));
 }
 
 /// The title slots whose host slot shows a texture of the entry at
@@ -3188,6 +3274,7 @@ pub(crate) fn object_created(resource: crate::object::This, kind: crate::resourc
     if kind != crate::resource::Creation::PlacedView
         && let Some((memory, _)) = crate::resource::texture_memory(resource)
     {
+        crate::resource::make_awaited_at(memory as u64);
         with_objects(|o| {
             o.filled.remove(&(memory as u64));
         });
@@ -3313,6 +3400,7 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
             placed: false,
             desc,
             host: crate::resource::host_copy_made(resource),
+            _pin: None,
         }]
     };
     if feed(address, found, Fill::Unmap, &UNMAP_COUNTS, 0) == 0 {
@@ -3420,7 +3508,7 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
         add(LOCK_NO_HOST, 1);
         return;
     };
-    let t = crate::resource::AtAddress { resource, placed: false, desc, host: Some(host) };
+    let t = crate::resource::AtAddress { resource, placed: false, desc, host: Some(host), _pin: None };
     feed(address, vec![t], Fill::Unmap, &LOCK_COUNTS, 0);
 }
 
@@ -3449,6 +3537,8 @@ pub(crate) fn object_made(resource: crate::object::This, host: &Arc<crate::resou
         placed: kind == crate::resource::Creation::PlacedView,
         desc,
         host: Some(host.clone()),
+        // (Held by its host copy, which the caller holds.)
+        _pin: None,
     };
     feed(memory as u64, vec![t], Fill::Made, &MADE_COUNTS, from);
 }
@@ -3487,18 +3577,20 @@ const LOCK_COUNTS: Counts = Counts { textures: LOCK_TEXTURES, bytes: LOCK_BYTES,
 /// are not the title's goes whole). The textures uploaded.
 ///
 /// A texture of `found` with no host copy and slots waiting for one
-/// (`crate::descriptor` `WAITING`) gets its copy here, once the statement is
-/// recorded and with no lock of the objects' held: its making fills it from
-/// the statement ([`object_made`]) and notes it made, so the next submission
-/// makes those slots and then sends the fill, both ahead of its lists.
+/// (`crate::descriptor` `WAITING`) gets its copy once the statement is
+/// recorded and with no lock of the objects' held, on a thread of ours or at
+/// the next submission at the latest (`host_copy_at_statement`): its making
+/// fills it from the statement ([`object_made`]) and notes it made, so that
+/// submission makes those slots and then sends the fill, both ahead of its lists.
 fn feed(address: u64, found: Vec<crate::resource::AtAddress>, fill: Fill, counts: &Counts, from: u32) -> usize {
     let mut unmade = Vec::new();
     let uploaded = feed_made(address, found, fill, counts, from, &mut unmade);
     for resource in unmade {
-        if crate::resource::host_copy_stated(resource) {
-            #[cfg(feature = "diagnostics")]
+        #[cfg(feature = "diagnostics")]
+        if crate::descriptor::waits(resource as usize) {
             crate::descriptor::MAKINGS[crate::descriptor::COPY_AT_STATEMENT].fetch_add(1, Relaxed);
         }
+        crate::resource::host_copy_at_statement(resource);
     }
     uploaded
 }
@@ -4588,7 +4680,7 @@ pub(crate) fn report(frames: f64) {
          KiB/1/4 MiB/more: {by_size}), {waiting} uploads waiting ({mb_waiting:.1} MB); since \
          the start host textures made by new address/other levels/another texture/a mip handle {}, retired {}; made \
          by who needed them \
-         first, the texture thread/a drain/a bind or copy making a slot/the mip handles' thread ahead {}, the host had \
+         first, the texture thread/a drain/a bind or copy making a slot/the mip handles' thread ahead/a burst helper {}, the host had \
          no memory for {}, makes ahead the host had no memory for (left to the one that needs the texture) {}, \
          textures left to the drains with no place in the mip handles' thread's queue {}, made with another \
          description than their footprints' {} (expected 0)",
@@ -5194,6 +5286,112 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod mip_change_tests {
+    use super::*;
+
+    fn hosted() -> Arc<Hosted> {
+        Arc::new(Hosted {
+            desc: Default::default(),
+            title: [0; 14],
+            made: OnceLock::new(),
+            making: Mutex::new(()),
+            ahead: OnceLock::new(),
+            ahead_by: AtomicU8::new(Maker::Ahead as u8),
+            kind: MIP_HANDLE,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: SHADER_READ,
+            heap: AtomicU64::new(0),
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+        })
+    }
+
+    #[test]
+    fn a_handle_is_told_apart_only_with_the_switch_and_an_address_never() {
+        use crate::descriptor::stage;
+        let handle = crate::mips::HANDLE | 8 << 24 | 0x81;
+        // (Other tests tell changes of buffers side by side: the count may
+        // move between two reads, but not every time.)
+        let quiet = (0..64).any(|_| {
+            let before = stage::seq();
+            told_as(handle, true);
+            stage::seq() == before
+        });
+        assert!(quiet, "a handle told apart moved the count every time");
+        let before = stage::seq();
+        told_as(handle, false);
+        assert!(stage::seq() > before);
+        let before = stage::seq();
+        told_as(0x7700_0000, true);
+        assert!(stage::seq() > before);
+    }
+
+    #[test]
+    fn a_sent_texture_becomes_the_entry_only_where_it_waits_and_passes_those_before_it() {
+        let mut registry = Registry::default();
+        let handle = crate::mips::HANDLE | 9 << 24 | 0x91;
+        // One linear RGBA8 level of 64 by 64.
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&key, 0, true).expect("a shape of the test's description"));
+        let entry = |hosted: &Arc<Hosted>, serial| {
+            hosted.enter();
+            Entry {
+                key,
+                first: 0,
+                serial,
+                kind: LEVELS,
+                shape: shape.clone(),
+                hosted: hosted.clone(),
+                hash: None,
+                frame: 0,
+                #[cfg(feature = "diagnostics")]
+                chain: Default::default(),
+            }
+        };
+        let (old, passed, shown, later) = (hosted(), hosted(), hosted(), hosted());
+        registry.entries.insert(handle, entry(&old, 1));
+        registry.waiting.insert(handle, vec![entry(&passed, 2), entry(&shown, 3), entry(&later, 4)]);
+        // Not one that waits: nothing changes.
+        assert!(!handle_sent_in(&mut registry, handle, &hosted()));
+        assert_eq!(registry.entries[&handle].serial, 1);
+        assert_eq!(registry.waiting[&handle].len(), 3);
+        assert!(handle_sent_in(&mut registry, handle, &shown));
+        assert_eq!(registry.entries[&handle].serial, 3);
+        assert_eq!(registry.waiting[&handle].len(), 1);
+        assert!(old.left.load(Relaxed) && passed.left.load(Relaxed));
+        assert!(!shown.left.load(Relaxed) && !later.left.load(Relaxed));
+        // Passed over already.
+        assert!(!handle_sent_in(&mut registry, handle, &passed));
+        assert!(handle_sent_in(&mut registry, handle, &later));
+        assert_eq!(registry.entries[&handle].serial, 4);
+        assert!(registry.waiting.is_empty());
+        assert!(shown.left.load(Relaxed) && !later.left.load(Relaxed));
+        // A handle with no entry: the one sent leaves.
+        let orphan = hosted();
+        registry.waiting.insert(handle + 1, vec![entry(&orphan, 5)]);
+        assert!(!handle_sent_in(&mut registry, handle + 1, &orphan));
+        assert!(orphan.left.load(Relaxed));
+    }
+
+    #[test]
+    fn a_drains_handles_are_told_once_each_in_their_first_order() {
+        let mut few = vec![5, 2, 5, 3, 2];
+        distinct(&mut few);
+        assert_eq!(few, [5, 2, 3]);
+        let mut one = vec![7];
+        distinct(&mut one);
+        assert_eq!(one, [7]);
+        let mut burst: Vec<u64> = (0..6904).map(|i| i % 2048).collect();
+        distinct(&mut burst);
+        assert!(burst.into_iter().eq(0..2048));
     }
 }
 

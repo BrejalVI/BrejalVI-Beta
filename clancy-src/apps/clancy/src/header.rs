@@ -44,13 +44,13 @@ fn flavor(build: &str) -> &'static str {
     } else if has("nv") || has("nvidia") {
         "NVIDIA build"
     } else {
-        "BrejalVI"
+        "Clancy"
     }
 }
 
-/// `brejalvi ...`: the build's name, its release line and its commit.
+/// `clancy ...`: the build's name, its release line and its commit.
 fn clancy_line(build: &str, commit: &str) -> String {
-    format!("brejalvi       build {build} ({}), commit {commit}", flavor(build))
+    format!("clancy         build {build} ({}), commit {commit}", flavor(build))
 }
 
 /// `exe ...`: the program's size and SHA-256, to compare with a release's
@@ -156,6 +156,13 @@ fn lines(build: &str, commit: &str, exe: Option<(u64, [u8; 32])>, system: &Syste
     ]
 }
 
+/// The header's lines of the system as it is now (`os`, `cpu`, `memory`),
+/// for a crash report whose run left no log to read them from.
+pub fn system_lines_now() -> Vec<String> {
+    let system = system();
+    vec![os_line(&system), cpu_line(&system), memory_line(&system)]
+}
+
 /// Says the header, and keeps the build's line for the summary of a run
 /// that crashes. `options` are `clancy run`'s own, in words.
 pub fn print(options: &str) {
@@ -176,9 +183,10 @@ fn hash_file(path: &Path) -> Option<(u64, [u8; 32])> {
     Some((bytes.len() as u64, sha256(&bytes)))
 }
 
-/// SHA-256 (FIPS 180-4), for the program's own file only: the published
-/// releases are listed by this hash, and the workspace has no crate for it.
-fn sha256(data: &[u8]) -> [u8; 32] {
+/// SHA-256 (FIPS 180-4), for the program's own file (the published releases
+/// are listed by this hash) and the benchmark's scene (the launcher checks
+/// its download by it); the workspace has no crate for it.
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
         0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
@@ -261,7 +269,7 @@ fn cpu_name() -> Option<String> {
 }
 
 #[cfg(windows)]
-fn system() -> System {
+pub(crate) fn system() -> System {
     use std::ffi::{CStr, c_char};
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -322,7 +330,7 @@ fn system() -> System {
 }
 
 #[cfg(not(windows))]
-fn system() -> System {
+pub(crate) fn system() -> System {
     System {
         cpu: cpu_name(),
         logical_processors: std::thread::available_parallelism().ok().map(std::num::NonZeroUsize::get),
@@ -366,9 +374,9 @@ mod tests {
         assert_eq!(flavor("v1.1.8-NVIDIA"), "NVIDIA build");
         assert_eq!(flavor("dev"), "a development build, not a release");
         // A name that names no line is Clancy's own release: `v1.2.6-rc.2` is not "an NVIDIA build".
-        assert_eq!(flavor("v1.2.6-rc.2"), "BrejalVI");
+        assert_eq!(flavor("v1.2.6-rc.2"), "Clancy");
         // A word inside another is not the word.
-        assert_eq!(flavor("v2-envy"), "BrejalVI");
+        assert_eq!(flavor("v2-envy"), "Clancy");
     }
 
     #[test]
@@ -390,7 +398,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "brejalvi       build v1.3.0-amd (AMD build), commit 0123456789ab",
+                "clancy         build v1.3.0-amd (AMD build), commit 0123456789ab",
                 "exe            clancy.exe 3 bytes, SHA-256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
                 "os             Windows 10.0 build 26100",
                 "cpu            AMD Ryzen 7 7800X3D 8-Core Processor, 16 logical processors",
@@ -431,7 +439,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "brejalvi       build dev (a development build, not a release), commit unknown",
+                "clancy         build dev (a development build, not a release), commit unknown",
                 "exe            clancy.exe could not be read for its SHA-256",
                 "os             version unknown",
                 "cpu            model unknown",

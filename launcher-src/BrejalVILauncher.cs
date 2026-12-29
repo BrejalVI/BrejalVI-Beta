@@ -224,7 +224,7 @@ namespace BrejalVILauncher
         private readonly string _launcherSrcDir;
         private readonly string _settingsFile;
 
-        private const string CurrentVersionTag = "v0.4-beta";
+        private const string CurrentVersionTag = "v0.5-beta";
         private const string RepoReleasesUrl = "https://github.com/BrejalVI/BrejalVI-Beta/releases/latest";
         private const string RepoLatestApiUrl = "https://api.github.com/repos/BrejalVI/BrejalVI-Beta/releases/latest";
 
@@ -277,6 +277,9 @@ namespace BrejalVILauncher
         private CheckBox _chkMenus60;
         private CheckBox _chkFrameWarp;
         private CheckBox _chkAntiLag;
+        private CheckBox _chkBoost;
+        private ComboBox _cmbHostCache;
+        private readonly List<string> _boostClosedPaths = new List<string>();
 
         // Stats
         private Label _lblStatFps;
@@ -316,7 +319,7 @@ namespace BrejalVILauncher
             _launcherSrcDir = Path.Combine(_rootDir, "launcher-src");
             _settingsFile = Path.Combine(_rootDir, "launcher-settings.ini");
 
-            Text = "BrejalVI Beta 0.4";
+            Text = "BrejalVI Beta 0.5";
             ClientSize = new Size(860, 560);
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
@@ -517,7 +520,7 @@ namespace BrejalVILauncher
 
             var lblHeroTitle = new Label
             {
-                Text = "BETA 0.4  •  MOTOR NATIVO",
+                Text = "BETA 0.5  •  MOTOR NATIVO v3.1.3",
                 Font = new Font("Segoe UI", 10.5f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(255, 118, 178),
                 AutoSize = true,
@@ -727,11 +730,11 @@ namespace BrejalVILauncher
                 BackColor = Color.Transparent
             });
 
-            var btnPresetFps = CreatePresetButton("Max FPS", 124, 10, 138, CyanAccent);
+            var btnPresetFps = CreatePresetButton("8 GB Campeão", 124, 10, 142, CyanAccent);
             btnPresetFps.Click += (s, e) => ApplyQualityPreset("max-fps");
-            var btnPresetBal = CreatePresetButton("Equilibrado", 272, 10, 148, PlayGreen1);
+            var btnPresetBal = CreatePresetButton("Equilibrado", 274, 10, 144, PlayGreen1);
             btnPresetBal.Click += (s, e) => ApplyQualityPreset("balanced");
-            var btnPresetHigh = CreatePresetButton("Visual Alto", 430, 10, 148, Accent);
+            var btnPresetHigh = CreatePresetButton("Visual Alto", 426, 10, 144, Accent);
             btnPresetHigh.Click += (s, e) => ApplyQualityPreset("high-visual");
             presetBar.Controls.AddRange(new Control[] { btnPresetFps, btnPresetBal, btnPresetHigh });
 
@@ -740,8 +743,8 @@ namespace BrejalVILauncher
                 Text = "Aplica settings.ini + opções abaixo",
                 Font = new Font("Segoe UI", 8f),
                 ForeColor = TextMuted,
-                Location = new Point(590, 18),
-                Size = new Size(206, 20),
+                Location = new Point(580, 18),
+                Size = new Size(216, 20),
                 TextAlign = ContentAlignment.MiddleRight,
                 BackColor = Color.Transparent
             });
@@ -753,9 +756,9 @@ namespace BrejalVILauncher
             int y = 44;
             AddComboRow(cardLeft, "Upscaler:", y, out _cmbUpscaler, new[]
             {
+                new OptionItem("fsr4-quality", "FSR 4 — Quality (ideal 8 GB / +FPS)"),
                 new OptionItem("fsr4-ultraq", "FSR 4 — Ultra Quality (0.77x)"),
                 new OptionItem("fsr4-85", "FSR 4 — 0.85x (1632×918 → 1080p)"),
-                new OptionItem("fsr4-quality", "FSR 4 — Quality (+FPS)"),
                 new OptionItem("fsr4-native", "FSR 4 — Native AA (1080p real)"),
                 new OptionItem("xbox-native", "Xbox Nativo (TAA original)"),
                 new OptionItem("fsr3-quality", "FSR 3.1 — Quality")
@@ -763,8 +766,8 @@ namespace BrejalVILauncher
 
             AddComboRow(cardLeft, "Frame Gen:", y, out _cmbFg, new[]
             {
-                new OptionItem("xess-fg", "Intel XeSS FG 2x + XeLL (campeão)"),
-                new OptionItem("amd-proxy", "AMD FSR FG Swapchain"),
+                new OptionItem("amd-proxy", "AMD FSR 3.1 FG 2x (104 MB VRAM — ideal 8 GB)"),
+                new OptionItem("xess-fg", "Intel XeSS FG 2x + XeLL (213 MB VRAM)"),
                 new OptionItem("off", "Desligado (sem FG)")
             }); y += 46;
 
@@ -795,11 +798,11 @@ namespace BrejalVILauncher
             cardRight.Controls.Add(CreateSectionTitle("MOTOR NATIVO & MEMÓRIA", 20, 14));
 
             cardRight.Controls.Add(CreateFieldLabel("Stream Budget (MB):", 20, 42));
-            _numStream = CreateNumeric(192, 38, 118, 1000, 6236, 2200, 100);
+            _numStream = CreateNumeric(192, 38, 118, 0, 6236, 2200, 100);
             cardRight.Controls.Add(_numStream);
 
             cardRight.Controls.Add(CreateFieldLabel("Card Budget (MB):", 20, 74));
-            _numCard = CreateNumeric(192, 70, 118, 3000, 16384, 6400, 100);
+            _numCard = CreateNumeric(192, 70, 118, 3000, 16384, 6800, 100);
             cardRight.Controls.Add(_numCard);
 
             cardRight.Controls.Add(CreateFieldLabel("Motor:", 20, 106));
@@ -813,9 +816,9 @@ namespace BrejalVILauncher
                 ForeColor = TextPrimary,
                 Font = new Font("Segoe UI", 8.8f)
             };
-            _cmbEngine.Items.Add(new OptionItem("native", "Nativo v3.1.0 (D3D12 direto)"));
+            _cmbEngine.Items.Add(new OptionItem("native", "Nativo v3.1.3 (D3D12 direto)"));
             _cmbEngine.Items.Add(new OptionItem("normal", "Normal (clancy.exe)"));
-            _cmbEngine.SelectedIndex = File.Exists(Path.Combine(_rootDir, @"bin\native\clancy-game.exe")) ? 0 : 1;
+            _cmbEngine.SelectedIndex = (File.Exists(Path.Combine(_rootDir, @"bin\native\clancy-game.exe")) || File.Exists(Path.Combine(_rootDir, @"bin\native\clancy-native.exe"))) ? 0 : 1;
             cardRight.Controls.Add(_cmbEngine);
 
             _chkShaderExtra = CreateCheck("Shader-Extra (AMD)", 20, 140, true);
@@ -845,7 +848,7 @@ namespace BrejalVILauncher
 
             cardRight.Controls.Add(new Label
             {
-                Text = "Nativo usa D3D12 direto (Card 6400 MB evita queda p/ 4 FPS).",
+                Text = "Nativo v3.1.3: 6800 MB = Automático Windows (ideal 8 GB).",
                 Font = new Font("Segoe UI", 7.8f),
                 ForeColor = TextMuted,
                 Location = new Point(20, 269),
@@ -855,7 +858,7 @@ namespace BrejalVILauncher
 
             _pageGraphics.Controls.Add(cardRight);
 
-            // Save + Play bar
+            // Save + Boost + HostCache + Play bar
             var bar = new RoundedPanel { Location = new Point(0, 372), Size = new Size(812, 68), Radius = 16, FillColor = CardBg, BorderColor = CardBorder };
             var btnSave = new ModernButton
             {
@@ -869,6 +872,37 @@ namespace BrejalVILauncher
             };
             btnSave.Click += (s, e) => { SaveSettings(); UpdateProfileSummary(); _lblFooter.Text = "Configurações salvas em launcher-settings.ini!"; };
             bar.Controls.Add(btnSave);
+
+            _chkBoost = CreateCheck("Modo Boost (fecha apps/Steam/Adrenalin)", 224, 9, true);
+            _chkBoost.Size = new Size(326, 22);
+            bar.Controls.Add(_chkBoost);
+
+            bar.Controls.Add(new Label
+            {
+                Text = "Cache RAM→VRAM:",
+                Font = new Font("Segoe UI", 8.4f, FontStyle.Bold),
+                ForeColor = TextMuted,
+                Location = new Point(224, 38),
+                Size = new Size(120, 20),
+                BackColor = Color.Transparent
+            });
+            _cmbHostCache = new ComboBox
+            {
+                Location = new Point(346, 35),
+                Size = new Size(202, 24),
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(28, 32, 46),
+                ForeColor = TextPrimary,
+                Font = new Font("Segoe UI", 8.4f)
+            };
+            _cmbHostCache.Items.Add(new OptionItem("512", "512 MB (ideal 16 GB RAM)"));
+            _cmbHostCache.Items.Add(new OptionItem("auto", "Automático (até 1024 MB)"));
+            _cmbHostCache.Items.Add(new OptionItem("256", "256 MB (mínimo RAM)"));
+            _cmbHostCache.Items.Add(new OptionItem("1024", "1024 MB"));
+            _cmbHostCache.Items.Add(new OptionItem("0", "Desligado"));
+            _cmbHostCache.SelectedIndex = 0;
+            bar.Controls.Add(_cmbHostCache);
 
             var btnPlay2 = new ModernButton
             {
@@ -905,135 +939,205 @@ namespace BrejalVILauncher
             };
         }
 
-        private void ApplyQualityPreset(string id)
+        private static Dictionary<string, string> BuildWinning8GbPatch()
         {
             var patch = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            patch["vrs_enabled"] = "off";
-            patch["tree_tessellation_enabled"] = "off";
+            patch["frame_rate"] = "30";
+            patch["upscaler"] = "fsr";
+            patch["upscaler_mode"] = "quality";
+            patch["upscaler_sharpening"] = "0.6";
+            patch["hdr"] = "off";
+            patch["frame_generation"] = "2x";
+            patch["frame_generator"] = "fsr";
+            patch["antilag2"] = "off";
+            patch["texture_detail"] = "1 level down";
+            patch["sharper_textures"] = "on";
+            patch["supersampling"] = "off";
+            patch["ray_tracing"] = "hardware";
+            patch["crowd_density"] = "50%";
+            patch["traffic_density"] = "50%";
+            patch["vsync"] = "off";
             patch["vignette"] = "off";
             patch["film_grain"] = "off";
             patch["lens_flares"] = "off";
             patch["depth_of_field"] = "off";
             patch["heat_haze"] = "off";
             patch["motion_blur"] = "off";
-            patch["rt_dynamic_shadows"] = "off";
-            patch["shadow_particle_shadows"] = "off";
-            patch["shadow_soft_shadows"] = "low";
-            patch["shadow_alpha_shadow_quality"] = "low";
+            // Proven 1h35m 8 GB VRAM profile (0 crashes, 0 flickering, sharp shadows)
+            patch["global_illumination_quality"] = "low";
+            patch["bvh_quality"] = "low";
+            patch["mirror_quality"] = "low";
+            patch["reflection_quality"] = "low";
             patch["volumetrics_quality"] = "low";
-            patch["volumetrics_lighting_quality"] = "low";
-            patch["water_lighting_quality"] = "low";
-            patch["water_simulation_quality"] = "low";
-            patch["water_surface_wave_sim_quality"] = "low";
+            patch["deepsurface_quality"] = "low";
+            patch["hair_gpu_memory_budget"] = "low";
+            patch["grass_lod"] = "0.5";
+            patch["object_detail_distance"] = "0.5";
+            patch["texture_distance_all"] = "0.5";
+            patch["texture_distance_hd_models"] = "1";
+            patch["rt_lod_light_shadows"] = "off";
+            patch["rt_dynamic_shadows"] = "off";
+            patch["shadow_grass_shadows"] = "low";
+            patch["shadow_long_shadows"] = "off";
+            patch["shadow_particle_shadows"] = "off";
+            patch["small_cull_threshold"] = "default";
+            patch["shadow_soft_shadows"] = "default";
+            patch["shadow_alpha_shadow_quality"] = "default";
+            patch["directional_shadow_quality"] = "default";
+            patch["tree_quality"] = "default";
+            patch["imposter_quality"] = "default";
+            patch["vehicle_texture_limit"] = "default";
+            patch["weapon_texture_limit"] = "default";
+            patch["people_texture_limit"] = "default";
+            patch["people_props_texture_limit"] = "default";
+            patch["alpha_transmission"] = "default";
+            patch["decal_quality"] = "default";
+            patch["ssro_sample_count"] = "default";
+            patch["texture_upgrades_a_frame"] = "default";
+            patch["texture_level_bias"] = "default";
+            patch["volumetrics_lighting_quality"] = "default";
+            patch["water_lighting_quality"] = "default";
+            patch["water_simulation_quality"] = "default";
+            patch["water_surface_wave_sim_quality"] = "default";
+            patch["vrs_enabled"] = "default";
+            patch["tree_tessellation_enabled"] = "default";
+            return patch;
+        }
 
+        private static void WriteDefault8GbSettingsIfMissing(string settingsPath)
+        {
+            if (File.Exists(settingsPath)) return;
+            try
+            {
+                string dir = Path.GetDirectoryName(settingsPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                var sb = new StringBuilder();
+                sb.AppendLine("; BrejalVI Beta 0.5 — Perfil 8 GB Campeao (gerado automaticamente na 1a execucao)");
+                sb.AppendLine("[picture]");
+                sb.AppendLine("frame_rate = 30");
+                sb.AppendLine("upscaler = fsr");
+                sb.AppendLine("upscaler_mode = quality");
+                sb.AppendLine("upscaler_sharpening = 0.6");
+                sb.AppendLine("hdr = off");
+                sb.AppendLine("frame_generation = 2x");
+                sb.AppendLine("frame_generator = fsr");
+                sb.AppendLine("antilag2 = off");
+                sb.AppendLine("texture_detail = 1 level down");
+                sb.AppendLine("sharper_textures = on");
+                sb.AppendLine("supersampling = off");
+                sb.AppendLine("ray_tracing = hardware");
+                sb.AppendLine("crowd_density = 50%");
+                sb.AppendLine("traffic_density = 50%");
+                sb.AppendLine("vsync = off");
+                sb.AppendLine("vignette = off");
+                sb.AppendLine("film_grain = off");
+                sb.AppendLine("lens_flares = off");
+                sb.AppendLine("depth_of_field = off");
+                sb.AppendLine("heat_haze = off");
+                sb.AppendLine("motion_blur = off");
+                sb.AppendLine();
+                sb.AppendLine("[untested]");
+                sb.AppendLine("global_illumination_quality = low");
+                sb.AppendLine("bvh_quality = low");
+                sb.AppendLine("mirror_quality = low");
+                sb.AppendLine("reflection_quality = low");
+                sb.AppendLine("volumetrics_quality = low");
+                sb.AppendLine("deepsurface_quality = low");
+                sb.AppendLine("hair_gpu_memory_budget = low");
+                sb.AppendLine("grass_lod = 0.5");
+                sb.AppendLine("object_detail_distance = 0.5");
+                sb.AppendLine("texture_distance_all = 0.5");
+                sb.AppendLine("texture_distance_hd_models = 1");
+                sb.AppendLine("rt_lod_light_shadows = off");
+                sb.AppendLine("rt_dynamic_shadows = off");
+                sb.AppendLine("shadow_grass_shadows = low");
+                sb.AppendLine("shadow_long_shadows = off");
+                sb.AppendLine("shadow_particle_shadows = off");
+                sb.AppendLine("small_cull_threshold = default");
+                sb.AppendLine("shadow_soft_shadows = default");
+                sb.AppendLine("shadow_alpha_shadow_quality = default");
+                File.WriteAllText(settingsPath, sb.ToString(), new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        private void ApplyQualityPreset(string id)
+        {
+            var patch = BuildWinning8GbPatch();
             string label;
             switch (id)
             {
                 case "max-fps":
+                    if (_cmbEngine != null) SetSelected(_cmbEngine, "native");
                     SetSelected(_cmbUpscaler, "fsr4-quality");
-                    SetSelected(_cmbFg, "xess-fg");
+                    SetSelected(_cmbFg, "amd-proxy");
                     SetSelected(_cmbConsole, "series-s");
                     SetSelected(_cmbFps, "30");
                     SetSelected(_cmbAniso, "16");
+                    _numStream.Value = 2200;
+                    _numCard.Value = 6800;
+                    if (_cmbHostCache != null) SetSelected(_cmbHostCache, "512");
+                    if (_chkHdr != null) _chkHdr.Checked = false;
+                    if (_chkAntiLag != null) _chkAntiLag.Checked = false;
+                    if (_chkBoost != null) _chkBoost.Checked = true;
                     _chkShaderExtra.Checked = true;
                     _chkAmdShaderOpt.Checked = false;
                     if (_chkNoKeepDrawn != null) _chkNoKeepDrawn.Checked = true;
-                    patch["texture_distance_all"] = "default";
-                    patch["tree_quality"] = "low";
-                    patch["imposter_quality"] = "low";
-                    patch["vehicle_texture_limit"] = "medium";
-                    patch["weapon_texture_limit"] = "medium";
-                    patch["alpha_transmission"] = "medium";
-                    patch["decal_quality"] = "medium";
-                    patch["people_texture_limit"] = "high";
-                    patch["people_props_texture_limit"] = "medium";
-                    patch["texture_distance_hd_models"] = "1";
-                    patch["hair_gpu_memory_budget"] = "medium";
-                    patch["hair_simulation_quality"] = "default";
-                    patch["subsurface_scatter_quality"] = "default";
-                    patch["object_detail_distance"] = "0.5";
-                    patch["grass_lod"] = "0.25";
-                    patch["directional_shadow_quality"] = "low";
-                    patch["mirror_quality"] = "low";
-                    patch["reflection_quality"] = "low";
-                    patch["ssro_sample_count"] = "1";
-                    patch["small_cull_threshold"] = "4";
-                    patch["crowd_density"] = "50%";
-                    patch["traffic_density"] = "50%";
-                    patch["texture_upgrades_a_frame"] = "2";
-                    patch["texture_level_bias"] = "default";
-                    label = "Max FPS (FSR 4 Quality + XeSS FG)";
+                    label = "8 GB Campeão (FSR 4 Quality + FSR 3.1 FG 2x + GI Low)";
                     break;
 
                 case "high-visual":
                     SetSelected(_cmbUpscaler, "fsr4-native");
-                    SetSelected(_cmbFg, "xess-fg");
+                    SetSelected(_cmbFg, "amd-proxy");
                     SetSelected(_cmbConsole, "series-s");
                     SetSelected(_cmbFps, "30");
                     SetSelected(_cmbAniso, "16");
+                    if (_chkHdr != null) _chkHdr.Checked = false;
+                    if (_chkAntiLag != null) _chkAntiLag.Checked = false;
                     _chkShaderExtra.Checked = true;
                     _chkAmdShaderOpt.Checked = false;
-                    patch["texture_distance_all"] = "1.5";
-                    patch["tree_quality"] = "high";
-                    patch["imposter_quality"] = "high";
-                    patch["vehicle_texture_limit"] = "high";
-                    patch["weapon_texture_limit"] = "high";
-                    patch["alpha_transmission"] = "high";
-                    patch["decal_quality"] = "high";
-                    patch["people_texture_limit"] = "ultra";
-                    patch["people_props_texture_limit"] = "high";
-                    patch["texture_distance_hd_models"] = "1.5";
-                    patch["hair_gpu_memory_budget"] = "high";
-                    patch["hair_simulation_quality"] = "high";
-                    patch["subsurface_scatter_quality"] = "high";
-                    patch["object_detail_distance"] = "1";
-                    patch["grass_lod"] = "0.75";
-                    patch["directional_shadow_quality"] = "high";
+                    patch["upscaler_mode"] = "native";
+                    patch["texture_detail"] = "full";
+                    patch["global_illumination_quality"] = "default";
+                    patch["bvh_quality"] = "default";
                     patch["mirror_quality"] = "high";
                     patch["reflection_quality"] = "medium";
-                    patch["ssro_sample_count"] = "2";
-                    patch["small_cull_threshold"] = "1";
+                    patch["volumetrics_quality"] = "medium";
+                    patch["deepsurface_quality"] = "default";
+                    patch["hair_gpu_memory_budget"] = "default";
+                    patch["object_detail_distance"] = "1";
+                    patch["grass_lod"] = "0.75";
+                    patch["texture_distance_all"] = "1";
+                    patch["texture_distance_hd_models"] = "1.5";
+                    patch["shadow_grass_shadows"] = "default";
                     patch["crowd_density"] = "75%";
                     patch["traffic_density"] = "75%";
-                    patch["texture_upgrades_a_frame"] = "5";
-                    patch["texture_level_bias"] = "-0.5";
-                    label = "Visual Alto (FSR 4 Native AA + XeSS FG)";
+                    label = "Visual Alto (12 GB+ • FSR 4 Native AA + FSR 3.1 FG)";
                     break;
 
                 default:
-                    SetSelected(_cmbUpscaler, "fsr4-85");
-                    SetSelected(_cmbFg, "xess-fg");
+                    SetSelected(_cmbUpscaler, "fsr4-ultraq");
+                    SetSelected(_cmbFg, "amd-proxy");
                     SetSelected(_cmbConsole, "series-s");
                     SetSelected(_cmbFps, "30");
                     SetSelected(_cmbAniso, "16");
+                    _numStream.Value = 2200;
+                    _numCard.Value = 6800;
+                    if (_cmbHostCache != null) SetSelected(_cmbHostCache, "512");
+                    if (_chkHdr != null) _chkHdr.Checked = false;
+                    if (_chkAntiLag != null) _chkAntiLag.Checked = false;
                     _chkShaderExtra.Checked = true;
                     _chkAmdShaderOpt.Checked = false;
                     if (_chkNoKeepDrawn != null) _chkNoKeepDrawn.Checked = true;
-                    patch["texture_distance_all"] = "default";
-                    patch["tree_quality"] = "medium";
-                    patch["imposter_quality"] = "medium";
-                    patch["vehicle_texture_limit"] = "high";
-                    patch["weapon_texture_limit"] = "high";
-                    patch["alpha_transmission"] = "high";
-                    patch["decal_quality"] = "high";
-                    patch["people_texture_limit"] = "high";
-                    patch["people_props_texture_limit"] = "high";
-                    patch["texture_distance_hd_models"] = "1.5";
+                    patch["upscaler_mode"] = "ultra quality";
+                    patch["texture_detail"] = "default";
+                    patch["mirror_quality"] = "medium";
                     patch["hair_gpu_memory_budget"] = "default";
-                    patch["hair_simulation_quality"] = "default";
-                    patch["subsurface_scatter_quality"] = "default";
                     patch["object_detail_distance"] = "0.75";
                     patch["grass_lod"] = "0.5";
-                    patch["directional_shadow_quality"] = "medium";
-                    patch["mirror_quality"] = "medium";
-                    patch["reflection_quality"] = "low";
-                    patch["ssro_sample_count"] = "1";
-                    patch["small_cull_threshold"] = "4";
-                    patch["crowd_density"] = "50%";
-                    patch["traffic_density"] = "50%";
-                    patch["texture_upgrades_a_frame"] = "5";
-                    patch["texture_level_bias"] = "default";
-                    label = "Equilibrado (FSR 4 0.85x + XeSS FG)";
+                    patch["texture_distance_all"] = "0.75";
+                    patch["texture_distance_hd_models"] = "1";
+                    label = "Equilibrado (10–12 GB • FSR 4 Ultra Quality + FSR 3.1 FG)";
                     break;
             }
 
@@ -1047,11 +1151,10 @@ namespace BrejalVILauncher
         {
             var dataIni = Path.Combine(_rootDir, @"data\7952987A\settings.ini");
             var runIni = Path.Combine(_rootDir, @"run-data\7952987A\settings.ini");
-            var ini = File.Exists(dataIni) ? dataIni : runIni;
+            string ini = File.Exists(dataIni) ? dataIni : (File.Exists(runIni) ? runIni : dataIni);
             if (!File.Exists(ini))
             {
-                MessageBox.Show("settings.ini não encontrado em:\n" + ini, "BrejalVI Beta 0.4", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return 0;
+                WriteDefault8GbSettingsIfMissing(ini);
             }
             return ApplyIniPatch(ini, patch);
         }
@@ -1402,7 +1505,7 @@ namespace BrejalVILauncher
                     }
                     catch (Exception ex)
                     {
-                        MessageBox.Show("Erro ao adicionar " + Path.GetFileName(src) + ":\n" + ex.Message, "BrejalVI Beta 0.3.1", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        MessageBox.Show("Erro ao adicionar " + Path.GetFileName(src) + ":\n" + ex.Message, "BrejalVI Beta 0.5", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     }
                 }
                 RefreshModsList();
@@ -1426,7 +1529,7 @@ namespace BrejalVILauncher
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Não foi possível alternar o mod:\n" + ex.Message, "BrejalVI Beta 0.3.1", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("Não foi possível alternar o mod:\n" + ex.Message, "BrejalVI Beta 0.5", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
@@ -1435,7 +1538,7 @@ namespace BrejalVILauncher
             if (_lvMods.SelectedItems.Count == 0) return;
             string path = _lvMods.SelectedItems[0].Tag as string;
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
-            if (MessageBox.Show("Remover o mod:\n" + Path.GetFileName(path) + "?", "BrejalVI Beta 0.3.1", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            if (MessageBox.Show("Remover o mod:\n" + Path.GetFileName(path) + "?", "BrejalVI Beta 0.5", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             try
             {
                 File.Delete(path);
@@ -1443,7 +1546,7 @@ namespace BrejalVILauncher
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Erro ao remover mod:\n" + ex.Message, "BrejalVI Beta 0.3.1", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("Erro ao remover mod:\n" + ex.Message, "BrejalVI Beta 0.5", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
@@ -1462,7 +1565,7 @@ namespace BrejalVILauncher
             if (hasNative)
             {
                 var fi = new FileInfo(nativeGame);
-                AddScanRow("Motor Nativo (v3.1.0)", "✔ OK", string.Format("Pronto ({0:0.0} MB, render.pack OK)", fi.Length / 1048576.0), PlayGreen1);
+                AddScanRow("Motor Nativo (v3.1.3)", "✔ OK", string.Format("Pronto ({0:0.0} MB, render.pack OK)", fi.Length / 1048576.0), PlayGreen1);
                 ok++;
             }
             string exe = GetActiveExePath();
@@ -1827,7 +1930,7 @@ namespace BrejalVILauncher
         private static void OpenUrl(string url)
         {
             try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
-            catch (Exception ex) { MessageBox.Show("Erro ao abrir link:\n" + ex.Message, "BrejalVI Beta 0.3.1", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+            catch (Exception ex) { MessageBox.Show("Erro ao abrir link:\n" + ex.Message, "BrejalVI Beta 0.5", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         }
 
         private void BuildToolsPage()
@@ -1838,9 +1941,21 @@ namespace BrejalVILauncher
             card.Controls.Add(CreateSectionTitle("FERRAMENTAS & MANUTENÇÃO", 24, 20));
 
             AddToolCard(card, 24, 62, "Recompilar brejalvi.exe", "Roda testes unitários e gera novo release otimizado", "Recompilar", () => StartCmd("COMPILAR.cmd"), Accent);
-            AddToolCard(card, 414, 62, "Logs & Métricas", "Abre a pasta run-logs com todos os CSVs", "Abrir Logs", () => OpenPath(Path.Combine(_rootDir, "run-logs")), CyanAccent);
-            AddToolCard(card, 24, 166, "Saves do Jogo", "Abre run-data\\7952987A\\saves", "Abrir Saves", () => OpenPath(Path.Combine(_rootDir, @"run-data\7952987A\saves")), CyanAccent);
-            AddToolCard(card, 414, 166, "Editar settings.ini", "Ajustes gráficos finos (Series X Híbrido)", "Abrir INI", () => OpenPath(Path.Combine(_rootDir, @"run-data\7952987A\settings.ini")), CyanAccent);
+            AddToolCard(card, 414, 62, "Logs & Métricas", "Abre a pasta de logs (native.log / CSVs)", "Abrir Logs", () =>
+            {
+                string natLogs = Path.Combine(_rootDir, "logs");
+                OpenPath(Directory.Exists(natLogs) ? natLogs : Path.Combine(_rootDir, "run-logs"));
+            }, CyanAccent);
+            AddToolCard(card, 24, 166, "Saves do Jogo", "Abre data\\7952987A\\saves", "Abrir Saves", () =>
+            {
+                string natSaves = Path.Combine(_rootDir, @"data\7952987A\saves");
+                OpenPath(Directory.Exists(natSaves) ? natSaves : Path.Combine(_rootDir, @"run-data\7952987A\saves"));
+            }, CyanAccent);
+            AddToolCard(card, 414, 166, "Editar settings.ini", "Ajustes gráficos finos (perfil 8 GB)", "Abrir INI", () =>
+            {
+                string natIni = Path.Combine(_rootDir, @"data\7952987A\settings.ini");
+                OpenPath(File.Exists(natIni) ? natIni : Path.Combine(_rootDir, @"run-data\7952987A\settings.ini"));
+            }, CyanAccent);
             AddToolCard(card, 24, 270, "Restaurar Backup", "Volta o settings.ini para antes do perfil Híbrido", "Restaurar", RestoreBackup, WarnAmber);
             AddToolCard(card, 414, 270, "Pasta do Launcher", "Abre a pasta onde o BrejalVI está salvo", "Abrir Pasta", () => OpenPath(_rootDir), Accent);
 
@@ -1913,12 +2028,12 @@ namespace BrejalVILauncher
             {
                 MessageBox.Show(
                     string.Format("Listas enxugadas com sucesso!\n{0} arquivo(s) limpo(s) ({1:N0} entradas removidas).\nBackup salvo como .bak.\n\nOs shaders e o cache dstorage permanecem intactos!", trimmed, linesCleared),
-                    "BrejalVI Beta 0.3.1", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    "BrejalVI Beta 0.5", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 _lblFooter.Text = string.Format("Pipelines enxugados ({0:N0} entradas liberadas)!", linesCleared);
             }
             else
             {
-                MessageBox.Show("As listas de pipelines já estão limpas!", "BrejalVI Beta 0.3.1", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("As listas de pipelines já estão limpas!", "BrejalVI Beta 0.5", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
         }
 
@@ -2081,7 +2196,7 @@ namespace BrejalVILauncher
         private void UpdateProfileSummary()
         {
             if (_lblProfileSummary == null || _cmbUpscaler == null) return;
-            string eng = _cmbEngine != null && GetSelected(_cmbEngine) == "native" ? "NATIVO v3.1" : "NORMAL";
+            string eng = _cmbEngine != null && GetSelected(_cmbEngine) == "native" ? "NATIVO v3.1.3" : "NORMAL";
             string up = GetSelected(_cmbUpscaler);
             string fg = GetSelected(_cmbFg);
             string con = GetSelected(_cmbConsole);
@@ -2145,6 +2260,8 @@ namespace BrejalVILauncher
                         case "no_mods": if (_chkNoMods != null) _chkNoMods.Checked = val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase); break;
                         case "no_keep_drawn": if (_chkNoKeepDrawn != null) _chkNoKeepDrawn.Checked = val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase); break;
                         case "measure_shaders": _chkMeasure.Checked = val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase); break;
+                        case "boost_mode": if (_chkBoost != null) _chkBoost.Checked = val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase); break;
+                        case "host_cache": if (_cmbHostCache != null) SetSelected(_cmbHostCache, val); break;
                     }
                 }
             }
@@ -2175,6 +2292,8 @@ namespace BrejalVILauncher
             sb.AppendLine("no_mods = " + (_chkNoMods != null && _chkNoMods.Checked ? "1" : "0"));
             sb.AppendLine("no_keep_drawn = " + (_chkNoKeepDrawn != null && _chkNoKeepDrawn.Checked ? "1" : "0"));
             sb.AppendLine("measure_shaders = " + (_chkMeasure.Checked ? "1" : "0"));
+            sb.AppendLine("boost_mode = " + (_chkBoost != null && _chkBoost.Checked ? "1" : "0"));
+            sb.AppendLine("host_cache = " + (_cmbHostCache != null ? GetSelected(_cmbHostCache) : "512"));
             File.WriteAllText(_settingsFile, sb.ToString(), Encoding.UTF8);
         }
 
@@ -2189,7 +2308,7 @@ namespace BrejalVILauncher
             if (File.Exists(exe))
             {
                 var info = new FileInfo(exe);
-                string tag = exe.IndexOf("clancy-game.exe", StringComparison.OrdinalIgnoreCase) >= 0 ? "Motor Nativo v3.1.0" : Path.GetFileName(exe);
+                string tag = exe.IndexOf("clancy-game.exe", StringComparison.OrdinalIgnoreCase) >= 0 ? "Motor Nativo v3.1.3" : Path.GetFileName(exe);
                 _lblExeStatus.Text = string.Format("● {0} pronto  ({1:dd/MM HH:mm})", tag, info.LastWriteTime);
                 _lblExeStatus.ForeColor = PlayGreen1;
             }
@@ -2304,7 +2423,7 @@ namespace BrejalVILauncher
             var gameDir = _txtGameDir.Text.Trim();
             if (string.IsNullOrEmpty(gameDir) || !File.Exists(Path.Combine(gameDir, "game_scarlett_master.exe")))
             {
-                MessageBox.Show("Selecione a pasta do jogo (onde está game_scarlett_master.exe) usando o botão 'Procurar'.", "BrejalVI Beta 0.4", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("Selecione a pasta do jogo (onde está game_scarlett_master.exe) usando o botão 'Procurar'.", "BrejalVI Beta 0.5", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             SaveSettings();
@@ -2418,31 +2537,63 @@ namespace BrejalVILauncher
             Directory.CreateDirectory(cacheDir);
             Directory.CreateDirectory(logsDir);
 
-            if (prepareOnly || !File.Exists(gameExe))
+            string engineVer = "3.1.3";
+            try
+            {
+                string vf = Path.Combine(_rootDir, "VERSION");
+                if (File.Exists(vf))
+                {
+                    string vt = File.ReadAllText(vf).Trim();
+                    if (!string.IsNullOrEmpty(vt)) engineVer = vt;
+                }
+            }
+            catch { }
+            string readyFile = Path.Combine(nativeDir, "ready.txt");
+            bool needsSetup = !File.Exists(gameExe);
+            if (!needsSetup)
+            {
+                try
+                {
+                    string readyHead = File.Exists(readyFile) ? File.ReadAllText(readyFile).Trim() : "";
+                    string readyVer = readyHead.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+                    if (readyVer != engineVer)
+                        needsSetup = true;
+                }
+                catch { needsSetup = true; }
+            }
+
+            if (prepareOnly || needsSetup)
             {
                 if (!File.Exists(makerExe))
                 {
-                    MessageBox.Show("bin\\native\\clancy-native.exe não encontrado.", "BrejalVI Beta 0.4", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show("bin\\native\\clancy-native.exe não encontrado.", "BrejalVI Beta 0.5", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return;
                 }
                 string gameExeSrc = Path.Combine(gameDir, "game_scarlett_master.exe");
-                string nativeCmd = !File.Exists(gameExe)
-                    ? string.Format("setup \"{0}\" \"{1}\" \"3.1.0\" \"3.1.0\"", gameExeSrc, nativeDir)
+                string nativeCmd = needsSetup
+                    ? string.Format("setup \"{0}\" \"{1}\" \"{2}\" \"{2}\"", gameExeSrc, nativeDir, engineVer)
                     : string.Format("compile \"{0}\"", nativeDir);
-                if (!File.Exists(gameExe))
+                if (needsSetup)
                 {
-                    MessageBox.Show("Primeira vez no Motor Nativo!\n\nO BrejalVI vai montar os arquivos do jogo em bin\\native\\ (10–15 min uma única vez). Aguarde a janela concluir.", "BrejalVI Beta 0.4", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    string msg = !File.Exists(gameExe)
+                        ? "Primeira vez no Motor Nativo!\n\nO BrejalVI vai montar os arquivos do jogo em bin\\native\\ (10–15 min uma única vez). Aguarde a janela concluir."
+                        : string.Format("Atualização do Motor Nativo para v{0}!\n\nO BrejalVI vai atualizar os arquivos do motor em bin\\native\\ (reaproveitando o que não mudou). Aguarde a janela concluir.", engineVer);
+                    MessageBox.Show(msg, "BrejalVI Beta 0.5", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 }
                 var prepPsi = new ProcessStartInfo(makerExe, nativeCmd)
                 {
                     WorkingDirectory = nativeDir,
-                    UseShellExecute = true
+                    UseShellExecute = false
                 };
+                prepPsi.EnvironmentVariables["CLANCY_HOME"] = _rootDir;
+                prepPsi.EnvironmentVariables["CLANCY_GAME_DIR"] = gameDir;
+                prepPsi.EnvironmentVariables["CLANCY_DATA_DIR"] = dataDir;
+                prepPsi.EnvironmentVariables["CLANCY_CACHE_DIR"] = cacheDir;
                 try
                 {
                     var prepProc = Process.Start(prepPsi);
-                    _lblFooter.Text = !File.Exists(gameExe)
-                        ? "Preparando Motor Nativo (1ª vez)..."
+                    _lblFooter.Text = needsSetup
+                        ? string.Format("Preparando Motor Nativo v{0}...", engineVer)
                         : "Preparando pipelines do Motor Nativo...";
                     if (prepProc != null)
                     {
@@ -2466,7 +2617,7 @@ namespace BrejalVILauncher
                 }
                 catch (Exception ex)
                 {
-                    MessageBox.Show("Erro ao preparar Motor Nativo:\n" + ex.Message, "BrejalVI Beta 0.4", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show("Erro ao preparar Motor Nativo:\n" + ex.Message, "BrejalVI Beta 0.5", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
                 return;
             }
@@ -2479,6 +2630,7 @@ namespace BrejalVILauncher
             if (preset == "fsr4-native") upMode = "native";
             else if (preset == "fsr4-ultraq" || preset == "fsr4-85") upMode = "ultra quality";
             string settingsPath = Path.Combine(dataDir, @"7952987A\settings.ini");
+            WriteDefault8GbSettingsIfMissing(settingsPath);
             if (File.Exists(settingsPath))
             {
                 var patch = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -2503,7 +2655,36 @@ namespace BrejalVILauncher
             env["CLANCY_CACHE_DIR"] = cacheDir;
             env["CLANCY_LOG_FILE"] = Path.Combine(logsDir, "native.log");
             env["CLANCY_CONSOLE"] = GetSelected(_cmbConsole);
-            env["CLANCY_STREAM_BUDGET_MB"] = ((int)_numStream.Value).ToString(CultureInfo.InvariantCulture);
+            // Keep Series S graphics pool at 1,277 MiB instead of v3.1.3's 2,199 MiB (+922 MiB)
+            // to preserve ~922 MiB of real VRAM headroom on 8 GB cards.
+            if (GetSelected(_cmbConsole) == "series-s") env["CLANCY_SERIES_S_POOL"] = "0";
+            else env.Remove("CLANCY_SERIES_S_POOL");
+            int rawStream = (int)_numStream.Value;
+            if (rawStream >= 1000)
+                env["CLANCY_STREAM_BUDGET_MB"] = rawStream.ToString(CultureInfo.InvariantCulture);
+            else
+                env.Remove("CLANCY_STREAM_BUDGET_MB");
+            // Prevent stale F10 menu_style.ini keys (stream_budget / rrb) from overriding Auto 8 GB mode
+            string menuStylePath = Path.Combine(dataDir, @"7952987A\menu_style.ini");
+            if (File.Exists(menuStylePath))
+            {
+                try
+                {
+                    var mLines = File.ReadAllLines(menuStylePath);
+                    var kept = new List<string>(mLines.Length);
+                    bool changed = false;
+                    foreach (var ml in mLines)
+                    {
+                        var trimmed = ml.Trim();
+                        bool isStream = rawStream < 1000 && (trimmed.StartsWith("stream_budget", StringComparison.OrdinalIgnoreCase) && trimmed.IndexOf('=') > 0);
+                        bool isRrb = trimmed.StartsWith("rrb", StringComparison.OrdinalIgnoreCase) && trimmed.IndexOf('=') > 0 && trimmed.Substring(0, trimmed.IndexOf('=')).Trim().Equals("rrb", StringComparison.OrdinalIgnoreCase);
+                        if (isStream || isRrb) { changed = true; continue; }
+                        kept.Add(ml);
+                    }
+                    if (changed) File.WriteAllLines(menuStylePath, kept, new UTF8Encoding(false));
+                }
+                catch { }
+            }
             int[] validNativeBudgets = new[] { 4096, 6144, 8192, 10240, 12288, 16384, 20480 };
             int rawCard = (int)_numCard.Value;
             if (Array.IndexOf(validNativeBudgets, rawCard) >= 0)
@@ -2513,6 +2694,13 @@ namespace BrejalVILauncher
             // Do not force CLANCY_RRB=1: it evicts file textures early (room - 10%) over PCIe
             // and caused severe drops on GPUs without Resizable BAR; v3.1.0's built-in relief handles overflow.
             env.Remove("CLANCY_RRB");
+            // On 8 GB cards, GPU_UPLOAD=1 (in_place) places ~1.3 GB of CPU-written buffers in VRAM
+            // and triggers Windows eviction (7.9 GB -> 7 FPS). In v3.1.2, GPU_UPLOAD=0 keeps those
+            // in system RAM with fast card-side frame copies, leaving ~1.3 GB VRAM headroom.
+            env["CLANCY_NATIVE_RENDER_GPU_UPLOAD"] = "0";
+            string hc = _cmbHostCache != null ? GetSelected(_cmbHostCache) : "512";
+            if (!string.IsNullOrEmpty(hc)) env["CLANCY_HOST_CACHE"] = hc;
+            else env.Remove("CLANCY_HOST_CACHE");
             env["CLANCY_FRAME_RATE"] = GetSelected(_cmbFps);
             env["CLANCY_DISPLAY_MODE"] = "borderless";
             env["CLANCY_SKIP_INTRO"] = _chkSkipIntro.Checked ? "1" : "0";
@@ -2554,10 +2742,19 @@ namespace BrejalVILauncher
             }
             else env.Remove("CLANCY_XESS_FG");
 
+            int boostClosed = 0;
+            long boostFreedMb = 0;
+            if (_chkBoost != null && _chkBoost.Checked)
+            {
+                RunBoostClose(out boostClosed, out boostFreedMb);
+            }
+
             try
             {
                 var proc = Process.Start(psi);
-                _lblFooter.Text = "Motor Nativo v3.1.0 iniciado! F9: painel  •  F10: menu gráfico  •  Métricas atualizam ao fechar.";
+                _lblFooter.Text = boostClosed > 0
+                    ? string.Format("Motor Nativo v3.1.3 iniciado! Modo Boost fechou {0} app(s) (~{1} MB livres) — reabre ao sair.", boostClosed, boostFreedMb)
+                    : "Motor Nativo v3.1.3 iniciado! F9: painel  •  F10: menu gráfico  •  Métricas atualizam ao fechar.";
                 if (proc != null)
                 {
                     proc.EnableRaisingEvents = true;
@@ -2567,8 +2764,11 @@ namespace BrejalVILauncher
                         {
                             BeginInvoke((Action)(() =>
                             {
+                                int reopened = RunBoostReopen();
                                 RefreshLatestMetrics();
-                                _lblFooter.Text = "Sessão encerrada — métricas do native.log atualizadas!";
+                                _lblFooter.Text = reopened > 0
+                                    ? string.Format("Sessão encerrada — métricas atualizadas e {0} app(s) do Modo Boost reabertos!", reopened)
+                                    : "Sessão encerrada — métricas do native.log atualizadas!";
                             }));
                         }
                         catch { }
@@ -2577,8 +2777,171 @@ namespace BrejalVILauncher
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Erro ao iniciar Motor Nativo:\n" + ex.Message, "BrejalVI Beta 0.4", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("Erro ao iniciar Motor Nativo:\n" + ex.Message, "BrejalVI Beta 0.5", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
+        }
+
+        private static readonly HashSet<string> BoostTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "brave", "chrome", "msedge", "firefox", "opera", "vivaldi",
+            "discord", "spotify", "epicgameslauncher", "wps", "wpscloudsvr", "obs64",
+            "RadeonSoftware"
+        };
+
+        private static readonly HashSet<string> BoostNoReopen = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "RadeonSoftware"
+        };
+
+        private void RunBoostClose(out int closedApps, out long freedMb)
+        {
+            closedApps = 0;
+            freedMb = 0;
+            _boostClosedPaths.Clear();
+            var byName = new Dictionary<string, List<Process>>(StringComparer.OrdinalIgnoreCase);
+            var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                // Gracefully shut down Steam + steamwebhelper via official `steam.exe -shutdown`
+                try
+                {
+                    var steamProcs = Process.GetProcessesByName("steam");
+                    if (steamProcs.Length > 0)
+                    {
+                        string steamExe = null;
+                        long steamBytes = 0;
+                        foreach (var sp in steamProcs)
+                        {
+                            try
+                            {
+                                steamBytes += sp.WorkingSet64;
+                                if (steamExe == null && sp.MainModule != null) steamExe = sp.MainModule.FileName;
+                            }
+                            catch { }
+                        }
+                        foreach (var wh in Process.GetProcessesByName("steamwebhelper"))
+                        {
+                            try { steamBytes += wh.WorkingSet64; } catch { }
+                            try { wh.Dispose(); } catch { }
+                        }
+                        if (!string.IsNullOrEmpty(steamExe) && File.Exists(steamExe))
+                        {
+                            try
+                            {
+                                Process.Start(new ProcessStartInfo(steamExe, "-shutdown")
+                                {
+                                    UseShellExecute = false,
+                                    CreateNoWindow = true
+                                });
+                                bool exited = true;
+                                foreach (var sp in steamProcs)
+                                {
+                                    try { if (!sp.WaitForExit(3000)) exited = false; } catch { }
+                                }
+                                if (exited)
+                                {
+                                    closedApps++;
+                                    freedMb += steamBytes / (1024L * 1024L);
+                                    if (seenPaths.Add(steamExe)) _boostClosedPaths.Add(steamExe);
+                                }
+                            }
+                            catch { }
+                        }
+                        foreach (var sp in steamProcs) { try { sp.Dispose(); } catch { } }
+                    }
+                }
+                catch { }
+
+                foreach (var p in Process.GetProcesses())
+                {
+                    try
+                    {
+                        if (BoostTargets.Contains(p.ProcessName))
+                        {
+                            List<Process> list;
+                            if (!byName.TryGetValue(p.ProcessName, out list))
+                            {
+                                list = new List<Process>();
+                                byName[p.ProcessName] = list;
+                            }
+                            list.Add(p);
+                        }
+                        else
+                        {
+                            p.Dispose();
+                        }
+                    }
+                    catch { try { p.Dispose(); } catch { } }
+                }
+
+                foreach (var kv in byName)
+                {
+                    long groupBytes = 0;
+                    string exePath = null;
+                    bool sentClose = false;
+                    foreach (var p in kv.Value)
+                    {
+                        try
+                        {
+                            groupBytes += p.WorkingSet64;
+                            if (exePath == null)
+                            {
+                                try { exePath = p.MainModule != null ? p.MainModule.FileName : null; } catch { }
+                            }
+                            if (p.MainWindowHandle != IntPtr.Zero)
+                            {
+                                if (p.CloseMainWindow()) sentClose = true;
+                            }
+                        }
+                        catch { }
+                    }
+
+                    if (!sentClose)
+                    {
+                        foreach (var p in kv.Value) { try { p.Dispose(); } catch { } }
+                        continue;
+                    }
+
+                    // Wait gently up to 1.5s for main window processes to exit
+                    bool exited = true;
+                    foreach (var p in kv.Value)
+                    {
+                        try
+                        {
+                            if (p.MainWindowHandle != IntPtr.Zero && !p.WaitForExit(1500))
+                                exited = false;
+                        }
+                        catch { }
+                    }
+                    if (exited)
+                    {
+                        closedApps++;
+                        freedMb += groupBytes / (1024L * 1024L);
+                        if (!BoostNoReopen.Contains(kv.Key) && !string.IsNullOrEmpty(exePath) && File.Exists(exePath) && seenPaths.Add(exePath))
+                            _boostClosedPaths.Add(exePath);
+                    }
+                    foreach (var p in kv.Value) { try { p.Dispose(); } catch { } }
+                }
+            }
+            catch { }
+        }
+
+        private int RunBoostReopen()
+        {
+            int count = 0;
+            var toOpen = new List<string>(_boostClosedPaths);
+            _boostClosedPaths.Clear();
+            foreach (var exePath in toOpen)
+            {
+                try
+                {
+                    if (!File.Exists(exePath)) continue;
+                    Process.Start(new ProcessStartInfo(exePath) { UseShellExecute = true });
+                    count++;
+                }
+                catch { }
+            }
+            return count;
         }
 
         private void RestoreBackup()

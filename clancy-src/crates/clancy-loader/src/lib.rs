@@ -53,12 +53,16 @@ macro_rules! eprint {
     };
 }
 
+mod code_flip;
 mod console_insn;
+pub mod console_patch;
 mod crash;
-mod crashdump;
+pub mod crashdump;
 mod detour;
 mod entity_test;
+mod frame_pools;
 mod hooks;
+mod job_contexts;
 pub mod prepare;
 pub mod ps5_rumble;
 mod after;
@@ -78,19 +82,24 @@ mod windows;
 pub mod zeroloops;
 
 pub use crash::{
-    locate, log_crash, log_crashes_to, log_out_of_memory, note_title_output, read_failed, report_crashes, report_unhandled,
+    ABORT_EXIT_CODE, locate, log_crash, log_crashes_to, log_fatal, log_out_of_memory, note_title_output, read_failed,
+    report_crashes, report_unhandled,
 };
 pub use after::call_after;
-pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
+pub use code_flip::MEMORY_FAULT;
+pub use detour::{DetourError, call_site, call_stub, detour, jmp_site, jump_stub, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare, prepare_owned};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
 pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
+pub use frame_pools::wait_for_frame_pools;
+pub use job_contexts::wait_for_job_contexts;
+pub use script_vm::{allow_detour_module, detour_recognised};
 pub use resolve::{ImportResolver, Provenance, Resolution};
-pub use stacks::{dump_stacks, dump_stacks_on_schedule};
+pub use stacks::{dump_stacks, dump_stacks_on_schedule, sample_stacks};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
-pub use tls::title_tls_index;
+pub use tls::{title_tls_block, title_tls_index};
 #[cfg(feature = "diagnostics")]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
 pub use windows::{

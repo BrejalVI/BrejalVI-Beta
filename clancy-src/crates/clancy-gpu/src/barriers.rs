@@ -412,12 +412,14 @@ pub(crate) fn discard_whole(texture: &ID3D12Resource, layout: u32) -> Texture {
 
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
-/// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
+/// [`ACCESS_COPY_DEST`], [`ACCESS_SHADER_RESOURCE`] or
+/// [`ACCESS_UNORDERED_ACCESS`]) and back.
 pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
     use windows::core::Interface;
     let (to, used) = match access {
         ACCESS_COPY_DEST => (LAYOUT_COPY_DEST, SYNC_COPY),
         ACCESS_SHADER_RESOURCE => (LAYOUT_SHADER_RESOURCE, SYNC_ALL_SHADING),
+        ACCESS_UNORDERED_ACCESS => (LAYOUT_UNORDERED_ACCESS, SYNC_ALL_SHADING),
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
     let resource = texture.as_raw();
@@ -1627,7 +1629,51 @@ fn give_zeros(list: &HostList, copy: &crate::resource::HostTexture, sub: [u32; 6
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
-    let record = TextureRecord {
+    title_transitions(list, &[Transition { resource, subresource, before, after }]);
+}
+
+/// A legacy transition of the title's ([`title_transition`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Transition {
+    pub(crate) resource: usize,
+    pub(crate) subresource: u32,
+    pub(crate) before: u32,
+    pub(crate) after: u32,
+}
+
+impl Transition {
+    /// Whether both are of one subresource of a texture: the later of the two starts where the
+    /// other ends, so they are not for one `Barrier` call, whose barriers have no order.
+    fn meets(&self, other: &Transition) -> bool {
+        self.resource == other.resource
+            && (self.subresource == other.subresource || self.subresource == u32::MAX || other.subresource == u32::MAX)
+    }
+}
+
+/// The length of the longest start of `each` in which no two transitions meet
+/// ([`Transition::meets`]), of 64 at most (a group is read up to [`MOST_RECORDS`]).
+fn apart(each: &[Transition]) -> usize {
+    let most = each.len().min(64);
+    (1..most).find(|&i| each[..i].iter().any(|t| t.meets(&each[i]))).unwrap_or(most)
+}
+
+/// The transitions of one barrier call of the title's, in its order: as few host `Barrier`
+/// calls as leave two of one subresource in two (one call as a rule), where a call for each
+/// had the card wait for all its work at every one.
+pub(crate) fn title_transitions(list: &HostList, mut each: &[Transition]) {
+    while !each.is_empty() {
+        let (now, rest) = each.split_at(apart(each));
+        let records: Vec<TextureRecord> = now.iter().map(transition_record).collect();
+        let group = Group { kind: GROUP_TEXTURE, count: records.len() as u32, records: records.as_ptr().cast() };
+        title_groups(list, 1, std::ptr::from_ref(&group).cast());
+        each = rest;
+    }
+}
+
+/// The texture barrier a legacy transition stands for ([`title_transition`]).
+fn transition_record(t: &Transition) -> TextureRecord {
+    let Transition { resource, subresource, before, after } = *t;
+    TextureRecord {
         sync: [SYNC_ALL, SYNC_ALL],
         access: [ACCESS_COMMON, ACCESS_COMMON],
         layout: [state_layout(before), state_layout(after)],
@@ -1635,9 +1681,38 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
         sub: [subresource, 0, 0, 0, 0, 0],
         flags: 0,
         _pad: 0,
-    };
-    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
-    title_groups(list, 1, std::ptr::from_ref(&group).cast());
+    }
+}
+
+/// `CLANCY_BARRIER_GROUPS` (read once), on unless turned off: the transitions of one barrier
+/// call of the title's in one host call ([`title_transitions`]).
+pub(crate) fn grouped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::on_by_default("CLANCY_BARRIER_GROUPS");
+        tracing::info!(on, "the transitions of one barrier call of the title's go in one host call (CLANCY_BARRIER_GROUPS)");
+        on
+    })
+}
+
+#[cfg(test)]
+mod transition_tests {
+    use super::{Transition, apart};
+
+    fn of(resource: usize, subresource: u32) -> Transition {
+        Transition { resource, subresource, before: 0x4, after: 0x8 }
+    }
+
+    #[test]
+    fn two_transitions_of_one_subresource_are_not_in_one_call() {
+        assert_eq!(apart(&[]), 0);
+        assert_eq!(apart(&[of(1, 0)]), 1);
+        assert_eq!(apart(&[of(1, 0), of(1, 1), of(2, 0), of(3, u32::MAX)]), 4);
+        assert_eq!(apart(&[of(1, 0), of(2, 0), of(1, 0), of(3, 0)]), 2);
+        assert_eq!(apart(&[of(1, 5), of(1, u32::MAX)]), 1);
+        assert_eq!(apart(&[of(1, u32::MAX), of(2, 0), of(1, 3)]), 2);
+        assert_eq!(apart(&(0..2000).map(|i| of(i, 0)).collect::<Vec<_>>()), 64);
+    }
 }
 
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a

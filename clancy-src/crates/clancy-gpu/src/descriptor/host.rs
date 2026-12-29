@@ -279,8 +279,7 @@ fn stride_word(stride: Option<u32>, kind: u32, constant: bool, amd: bool) -> u32
 
 /// What else the table of strides says of a typed buffer view of an integer
 /// format (`clancy_shader::emit::VIEW_INTEGER`, `VIEW_SIGNED`), OR'ed into
-/// the stride; 0 for any other view. (VIctory 4243a96a, by cool_fox
-/// 9a6c829d6.)
+/// the stride; 0 for any other view.
 fn view_kind(view: &View) -> u32 {
     use clancy_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
     match view_elements(view) {
@@ -2780,11 +2779,19 @@ pub(crate) fn buffer_copy_by(view: &View) -> Option<((crate::shadow::Found, u64,
 pub(crate) fn buffer_copy_watched(
     view: &View,
 ) -> Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))> {
-    let (address, len) = buffer_range(view)?;
+    buffer_copy_of(buffer_range(view)?, buffer_extent(view))
+}
+
+/// [`buffer_copy_watched`] of a view by the memory it reads and the buffer it is of
+/// (`super::view_memory`).
+#[allow(clippy::type_complexity)]
+pub(crate) fn buffer_copy_of(
+    (address, len): (u64, u64),
+    extent: Option<(u64, u64)>,
+) -> Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))> {
     if len == 0 {
         return None;
     }
-    let extent = buffer_extent(view);
     let end = address.saturating_add(len);
     let watch = extent.map_or((address, end), |(base, width)| {
         (base.min(address), base.saturating_add(width.max(1)).max(end))
@@ -4049,7 +4056,6 @@ fn constant_bytes(size: u32) -> u32 {
 /// Guards view heaps against stray sampler records left in reused frame-allocator memory: a
 /// `CreateSampler` into a CBV/SRV/UAV heap corrupts AMD's driver-side descriptor pointers
 /// (an access violation in amdxc64 or a device removal). A null view goes there instead.
-/// From MrEikka/jaxe v2026.12.06.14 (GPL-3.0).
 fn sampler_in_views(view: &View, place: &'static str) -> bool {
     if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
         return false;
@@ -4949,6 +4955,55 @@ fn placed_units(at: u64) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    /// `CLANCY_PLACED_UNMAP_RELEASE`, on a real slot: a texture made for a
+    /// placed view is retired, its copy made only after (an answer given
+    /// before the retirement), and a slot written of it; the sweep's walk
+    /// makes that slot null, and the slot made again from the same view
+    /// shows the new texture at the address.
+    #[test]
+    #[ignore = "requires D3D12 (the host device and a shader-visible heap); run alone: it turns the release on"]
+    fn a_retired_placed_texture_s_slot_is_made_null_and_made_again_of_the_new_one() {
+        use windows::core::Interface;
+        crate::resource::force_release_for_test();
+        let heap = crate::descriptor::test_view_heap();
+        let host = heap.host().expect("a host heap");
+        let device = &crate::host::host().expect("the host device").device;
+        let memory = Box::new([0u8; 4096]);
+        let at = memory.as_ptr() as u64;
+        // A 2D texture of 4x4, one level, RGBA8, placed at `at`.
+        let desc: [u32; 14] = [3, 0, 0, 0, 4, 0, 4, 0x10001, 28, 1, 0, 0, 0, 0];
+        let old = crate::resource::texture_at(at, &desc).expect("a texture for the view");
+        // Retired before its copy is made: the copy and the slot come after.
+        let held = crate::resource::retire_for_test(at, 4096);
+        assert!(!held.is_empty());
+        let copy = crate::resource::host_copy(old).expect("a host copy");
+        let old_raw = copy.texture.as_raw() as usize;
+        // SAFETY: a live texture and slot 0 of our heap.
+        unsafe { device.CreateShaderResourceView(&copy.texture, None, host.cpu(0)) };
+        host.keep(0, Some(copy.texture.clone()));
+        drop(copy);
+        assert_eq!(host.kept_in(0).map(|r| r.as_raw() as usize), Some(old_raw));
+        let n = crate::resource::unmake_for_test(held, |shown| {
+            assert!(shown.contains(&old_raw), "the copy made after the retirement is looked for");
+            host.unmake_released(shown)[0]
+        });
+        assert_eq!(n, 1, "one slot made null");
+        assert!(host.kept_in(0).is_none(), "the slot holds the old texture no more");
+        // Made again: the address resolves to the new texture there (as a
+        // placed view over a title object's memory does, `placed_texture`),
+        // and the slot is made of that.
+        let resolved = crate::resource::texture_at(at, &desc).expect("the address resolved again") as usize;
+        let (kept, _) = make(&View::Shader(resolved, None), host.cpu(0)).expect("the slot made again");
+        let kept = kept.expect("a host resource");
+        assert_ne!(kept.as_raw() as usize, old_raw, "not the retired texture");
+        let new = crate::resource::texture_at(at, &desc).expect("the address's texture now");
+        assert_eq!(new as usize, resolved, "the view resolved to the address's texture now");
+        assert_ne!(new, old);
+        let new_copy = crate::resource::host_copy(new).expect("its copy");
+        assert_eq!(kept.as_raw(), new_copy.texture.as_raw(), "the slot shows the new texture");
+        drop(memory);
+    }
+
     use super::*;
 
     #[test]
@@ -5081,7 +5136,7 @@ mod tests {
 
     /// Typed buffer views of integer formats are marked in the table of
     /// strides; float, normalized, raw and structured ones are not, and the
-    /// mark leaves the stride as it was. (After cool_fox 9a6c829d6.)
+    /// mark leaves the stride as it was.
     #[test]
     fn integer_typed_buffer_views_are_marked_in_the_table_of_strides() {
         use clancy_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
@@ -6052,7 +6107,7 @@ mod stride_tests {
 
     /// Typed buffer views of integer formats are marked in the table of
     /// strides; float, normalized, raw and structured ones are not, and the
-    /// mark leaves the stride as it was. (After cool_fox 9a6c829d6.)
+    /// mark leaves the stride as it was.
     #[test]
     fn integer_typed_buffer_views_are_marked_in_the_table_of_strides() {
         use clancy_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};

@@ -19,9 +19,11 @@
 //! (`clancy_game::settings::When::Reset`).
 
 mod catalogue;
+mod cost;
 mod display;
 mod extra;
 mod file;
+mod hdrcal;
 mod look;
 mod menu;
 mod script;
@@ -35,9 +37,10 @@ use clancy_game::hooks::SettingsManager;
 use clancy_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use catalogue::text as catalogue;
+pub use look::Mouse as MenuMouse;
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
-    input_with_state, is_open,
+    input_with_state, is_open, mouse as menu_mouse,
 };
 #[cfg(test)]
 pub(crate) use menu::{SWALLOW_MAX, Swallow};
@@ -94,11 +97,16 @@ impl Opt {
                     When::Now
                 } else if clancy_gpu::dlss::reset_live() {
                     When::Reset
+                } else if clancy_gpu::dlss::reset_held_on_amd() {
+                    When::Start(clancy_game::settings::UPSCALER_AMD_AT_START)
                 } else {
                     When::Start(clancy_game::settings::UPSCALER_OWN_AT_START)
                 }
             }
             _ if self.def.target == Target::UpscalerScale && clancy_gpu::dlss::reset_live() => When::Reset,
+            _ if self.def.target == Target::UpscalerScale && clancy_gpu::dlss::reset_held_on_amd() => {
+                When::Start(clancy_game::settings::UPSCALER_AMD_AT_START)
+            }
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
                 && clancy_gpu::hud_layout::virtual_hud() =>
             {
@@ -132,6 +140,14 @@ impl Opt {
     /// Display text for the F10 overlay menu (localised, unlike [`Self::text`]).
     fn display_text(&self, pick: Pick) -> String {
         match pick {
+            // Intel's swap chain presents (started by `CLANCY_XESS_FG`): it is the generator, whatever the file says.
+            // Intel's swap chain presents, started by `CLANCY_XESS_FG` with the file saying nothing: it is the default.
+            None if self.def.target == Target::FrameGenerator
+                && clancy_gpu::dlssfg::xess_presents()
+                && clancy_gpu::dlssfg::xess_by_variable() =>
+            {
+                clancy_core::i18n::text("menu.choice.xess").to_owned()
+            }
             Some(i) => display_choice(self.def.target, self.def.choices[i].text),
             None if let Some(ours) = self.def.target.layer_default() => {
                 let default_word = clancy_core::i18n::text("menu.value.default");
@@ -201,7 +217,7 @@ const TEXTURE_DISTANCE_KEY: &str = "texture_distance_all";
 /// the option is at the game's default or 1: 1.5, textures detailed further away, for more of the
 /// card's memory. Off by default: only `CLANCY_AMD_TEXTURE_DISTANCE=1` (or `on`, `true`) asks for
 /// it, the launcher's "Sharper distant textures" option. `None` on other cards, before the device
-/// is made, or not asked for. After VIctory Bogdy v2.4.0's default for AMD cards of 11 GB and more.
+/// is made, or not asked for. The default for AMD cards of 11 GB and more.
 fn raised_texture_distance() -> Option<f64> {
     texture_distance_for(clancy_gpu::host_card(), texture_distance_switched_off())
 }
@@ -531,7 +547,8 @@ fn env_with(
             "1" => Some(1.0),
             "2" => Some(2.0),
             "3" => Some(3.0),
-            "4" if s.target == Target::FrameGenerator => Some(4.0),
+            "4" => Some(4.0),
+            "5" if s.target == Target::FrameGenerator => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -577,9 +594,13 @@ fn env_with(
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::DlssRr | Target::NvapiCvv | Target::HdrOutput | Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze | Target::VSync => {
+        Target::DlssRr | Target::FsrRayRegen | Target::NeuralRendering | Target::NvapiCvv | Target::HdrOutput | Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze | Target::VSync => {
             switch_value(&text)
         }
+        // The words `clancy_gpu`'s FSR 4 model takes, `auto` its own pick (0).
+        Target::Fsr4Model => fsr4_model_value(&text),
+        // The pass's words (`off`, `notch`, `temporal`, `on`) or their numbers.
+        Target::DlssStabilise => clancy_gpu::stabilise::Mode::of_text(&text).map(|m| f64::from(m as u8)),
         Target::TitleDenoisers => match text.trim().to_ascii_lowercase().as_str() {
             "on" | "1" | "true" | "yes" => Some(0.0),
             "reflections" => Some(1.0),
@@ -590,7 +611,7 @@ fn env_with(
         // Nits, any number of the variable's range (`clancy_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
-        Target::WeatherFix => match text.trim().to_ascii_lowercase().as_str() {
+        Target::WeatherFix | Target::RainFix | Target::GiAfterUltra | Target::UltrawideMenus => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -615,6 +636,73 @@ fn env_with(
     }
 }
 
+/// The FSR 4 model as `CLANCY_FSR4_MODEL` gives it: `auto` (or `default`) 0, `int8` 1,
+/// `int8-rdna2` (or `rdna2`) 2, `lite` (or `int8-lite`) 3, any case, the spaces around it left out.
+fn fsr4_model_value(text: &str) -> Option<f64> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "auto" | "default" => Some(0.0),
+        "int8" => Some(1.0),
+        "int8-rdna2" | "int8_rdna2" | "rdna2" => Some(2.0),
+        "lite" | "int8-lite" | "int8_lite" => Some(3.0),
+        _ => None,
+    }
+}
+
+/// A choice the settings menu does not offer on this card: AMD's FSR on an NVIDIA card and NVIDIA's DLSS on an AMD
+/// card, as upscaler and as frame generator (the owner's rule; the launcher hides them too).
+pub(super) fn choice_hidden(target: Target, text: &str) -> bool {
+    let (nvidia, amd) = clancy_gpu::dlssfg::card_maker();
+    hidden_for(target, text, nvidia, amd)
+}
+
+fn hidden_for(target: Target, text: &str, nvidia: bool, amd: bool) -> bool {
+    match (target, text) {
+        (Target::Upscaler | Target::FrameGenerator, "fsr") => nvidia,
+        (Target::Upscaler | Target::FrameGenerator, "dlss") => amd,
+        _ => false,
+    }
+}
+
+/// The next index of `count` (0: the default, `i + 1`: choice `i`) after `now`, back or on, past those `hidden`.
+pub(super) fn step(count: usize, now: usize, back: bool, hidden: impl Fn(usize) -> bool) -> usize {
+    let mut at = now;
+    for _ in 0..count {
+        at = if back { (at + count - 1) % count } else { (at + 1) % count };
+        if !hidden(at) {
+            return at;
+        }
+    }
+    now
+}
+
+/// The index among all of an option's values (0: the default) of the `visible`-th one this card is offered: the lists of
+/// the menu leave the hidden ones out ([`choice_hidden`]).
+pub(super) fn raw_index(def: &Setting, visible: usize) -> usize {
+    raw_index_with(def, visible, |at| index_hidden(def, at))
+}
+
+fn raw_index_with(def: &Setting, visible: usize, hidden: impl Fn(usize) -> bool) -> usize {
+    (0..=def.choices.len()).filter(|&at| !hidden(at)).nth(visible).unwrap_or(visible.min(def.choices.len()))
+}
+
+/// Whether index `at` of an option's values (0: the default) is a hidden choice ([`choice_hidden`]).
+pub(super) fn index_hidden(def: &Setting, at: usize) -> bool {
+    at > 0 && choice_hidden(def.target, def.choices[at - 1].text)
+}
+
+/// Whether option `def` is left out of the menu on this PC: the FSR 4 model, FSR Ray
+/// Regeneration and the neural rendering network on any card that is not AMD's (never offered on
+/// NVIDIA's or Intel's).
+pub(super) fn hidden(def: &Setting) -> bool {
+    match def.target {
+        Target::Fsr4Model => !clancy_gpu::fsr::fsr4_model_offered(),
+        Target::FsrRayRegen => !clancy_gpu::rayregen::offered(),
+        Target::NeuralRendering => !clancy_gpu::nrnet::offered(),
+        Target::DlssStabilise => !clancy_gpu::stabilise::offered(),
+        _ => false,
+    }
+}
+
 /// A switch's value as a variable gives it: `0`, `off`, `false`, `no` or
 /// `1`, `on`, `true`, `yes`, any case, the spaces around it left out.
 fn switch_value(text: &str) -> Option<f64> {
@@ -631,6 +719,31 @@ fn nits_value(text: &str, least: f64, most: f64) -> Option<f64> {
     text.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(least, most))
 }
 
+/// The screen effect an option of the title's looks is the switch of.
+fn screen_effect(target: Target) -> Option<crate::screenfx::Effect> {
+    use crate::screenfx::Effect;
+    match target {
+        Target::Vignette => Some(Effect::Vignette),
+        Target::FilmGrain => Some(Effect::FilmGrain),
+        Target::LensFlares => Some(Effect::LensFlares),
+        Target::DepthOfField => Some(Effect::DepthOfField),
+        Target::HeatHaze => Some(Effect::HeatHaze),
+        _ => None,
+    }
+}
+
+/// Whether a screen effect's value leaves it out: only an explicit off. At
+/// default, as on, it is as the title draws it.
+fn screen_effect_left_out(value: Option<f64>) -> bool {
+    value == Some(0.0)
+}
+
+/// The strength the upscaler's sharpening is asked for: the value chosen,
+/// else the default.
+fn sharpening_asked(value: Option<f64>) -> f64 {
+    value.unwrap_or(clancy_gpu::sharpen::DEFAULT)
+}
+
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
@@ -642,36 +755,42 @@ fn ours(target: Target, value: Option<f64>) {
             _ => Mode::On,
         }),
         Target::ReflexWarp => clancy_gpu::latewarp::set(value == Some(1.0)),
-        Target::AntiLag2 => clancy_gpu::antilag::set(value == Some(1.0)),
+        Target::AntiLag2 => clancy_gpu::antilag::set(value.map(|v| v != 0.0)),
         Target::FrameGeneration => {
             clancy_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => clancy_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::DlssRr => clancy_gpu::dlssd::set(value == Some(1.0)),
+        Target::FsrRayRegen => clancy_gpu::rayregen::set(value == Some(1.0)),
+        Target::NeuralRendering => clancy_gpu::nrnet::set(value == Some(1.0)),
+        Target::Fsr4Model => clancy_gpu::fsr::ask_fsr4_model(value.map(|v| v as u32)),
+        Target::DlssStabilise => clancy_gpu::stabilise::ask(clancy_gpu::stabilise::Mode::of_value(value)),
         Target::TitleDenoisers => {
             TITLE_DENOISERS.store(value.map_or(0, |v| (v as u32).min(3)), Ordering::Relaxed);
         }
         // Native size as Series S too (1.9): it ran at 1080p and 1440p, on 8 and 16 GB; the
         // launcher goes back to quality after a stop at boot there (+0x2219650).
         Target::UpscalerScale => clancy_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
-        Target::Sharpening => clancy_gpu::sharpen::ask(value.unwrap_or(0.2)),
+        Target::Sharpening => clancy_gpu::sharpen::ask(sharpening_asked(value)),
         Target::Exposure => clancy_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HdrOutput => clancy_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
         Target::HdrPaperWhite => clancy_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::HdrPeakNits => clancy_gpu::hdr::ask_max_nits(value.map(|v| v as f32)),
         Target::HudPlacement => clancy_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => clancy_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
+        Target::UltrawideMenus => clancy_gpu::hud_layout::ask_wide_menus(value),
         Target::FrameGenerator => clancy_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => clancy_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => clancy_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
-        // Left out unless asked for: off by default.
-        Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value != Some(1.0)),
-        Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
-        Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
-        Target::DepthOfField => crate::screenfx::set(crate::screenfx::Effect::DepthOfField, value == Some(0.0)),
-        Target::HeatHaze => crate::screenfx::set(crate::screenfx::Effect::HeatHaze, value == Some(0.0)),
+        Target::RainFix => crate::rain::set(value.map(|v| v >= 0.5)),
+        Target::GiAfterUltra => crate::gi_after_ultra::set(value.map(|v| v >= 0.5)),
+        Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze => {
+            if let Some(effect) = screen_effect(target) {
+                crate::screenfx::set(effect, screen_effect_left_out(value));
+            }
+        }
         Target::VSync => clancy_gpu::set_vsync(value == Some(1.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::Crowd => crate::population::set_crowd(value.map_or(1.0, |v| v as f32)),
@@ -713,6 +832,12 @@ fn display_choice(target: Target, text: &str) -> String {
         "auto" => Some("menu.choice.auto"),
         "centered" => Some("menu.choice.centered"),
         "screen edges" => Some("menu.choice.screen_edges"),
+        "int8" => Some("menu.choice.fsr4_int8"),
+        "int8-rdna2" => Some("menu.choice.fsr4_int8_rdna2"),
+        "lite" => Some("menu.choice.fsr4_lite"),
+        "xess" if target == Target::FrameGenerator => Some("menu.choice.xess"),
+        "notch" => Some("menu.choice.stabilise_notch"),
+        "temporal" => Some("menu.choice.stabilise_temporal"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| clancy_core::i18n::text(k).to_owned())
@@ -728,9 +853,14 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => clancy_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => clancy_gpu::dlss::status(),
         Target::DlssRr => clancy_gpu::dlssd::status(),
+        Target::FsrRayRegen => clancy_gpu::rayregen::status(),
+        Target::NeuralRendering => clancy_gpu::nrnet::status(),
+        Target::Fsr4Model => clancy_gpu::fsr::fsr4_model_status(),
+        Target::DlssStabilise => clancy_gpu::stabilise::status(),
         Target::Sharpening => clancy_gpu::sharpen::status(),
         Target::Exposure => clancy_gpu::planes::exposure_status(),
-        Target::HudPlacement | Target::HudScale => String::new(),
+        Target::HudPlacement | Target::HudScale => clancy_gpu::hud_layout::hud_rows_status(),
+        Target::UltrawideMenus => clancy_gpu::hud_layout::wide_menus_status(),
         Target::FrameGenerator => {
             let said = clancy_gpu::dlssfg::status();
             let hint = clancy_gpu::dlssfg::xess_hint();
@@ -739,6 +869,8 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => clancy_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => clancy_gpu::nvapi::status(),
         Target::WeatherFix => crate::weather::status(),
+        Target::RainFix => crate::rain::status(),
+        Target::GiAfterUltra => crate::gi_after_ultra::status(),
         Target::Language
         | Target::TitleDenoisers
         | Target::FirstPerson
@@ -838,6 +970,186 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
         }
     }
     value
+}
+
+/// The frame generator and the frame generation count of the start, the variables' or else the settings file's at
+/// `settings`, given to the layer before anything else reads them: whether Intel's XeSS swap chain is wanted is known
+/// before a frame generation backend is picked (`clancy_gpu::slfg::prefer`). [`load`] gives them again.
+pub fn frame_generation_at_start(settings: &Path) -> (Option<f64>, Option<f64>) {
+    let text = read_text(settings).unwrap_or_default();
+    let (generator, count) = frame_generation_in(&text, &|name| std::env::var(name).ok());
+    clancy_gpu::dlssfg::ask_generator(generator.map(|v| v as u32));
+    clancy_gpu::dlssfg::ask(count.unwrap_or(0.0) as u32);
+    (generator, count)
+}
+
+fn frame_generation_in(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> (Option<f64>, Option<f64>) {
+    let file = file::File::parse(text);
+    let value = |key: &str| {
+        let def = SETTINGS.iter().find(|s| s.key == key).expect("a setting of that key");
+        if let Some((_, v)) = env_with(def, def.env.expect("a variable"), lookup) {
+            return Some(v);
+        }
+        let last = file.entries().filter(|e| e.key == key).last()?;
+        parse(def, last.value).flatten().map(|i| def.choices[i].value)
+    };
+    (value("frame_generator"), value("frame_generation"))
+}
+
+/// Every option of the settings file at `settings` with its value as kept: the choice its last
+/// line names, as the option lists it, or `default` for an option the file leaves out or gives
+/// a value the option does not take (as the menu reads it, an old key as its current one). For
+/// a run's record (`clancy benchmark`).
+pub fn kept_values(settings: &Path) -> Vec<(&'static str, String)> {
+    let text = read_text(settings).unwrap_or_default();
+    kept_values_in(&text)
+}
+
+fn kept_values_in(text: &str) -> Vec<(&'static str, String)> {
+    let file = file::File::parse(text);
+    let mut last: std::collections::HashMap<&str, &str> = Default::default();
+    for e in file.entries() {
+        last.insert(e.key, e.value);
+    }
+    SETTINGS
+        .iter()
+        .map(|s| {
+            let kept = last.get(s.key).and_then(|v| parse(s, v)).flatten();
+            (s.key, kept.map_or_else(|| "default".to_owned(), |i| s.choices[i].text.to_owned()))
+        })
+        .collect()
+}
+
+/// The options a variable fixes, of those `lookup` has: the option's key, the variable's name
+/// and the value as the option lists it (`CLANCY_FRAME_GENERATION=0` is `off`), or as a number
+/// or a size where it is none of the listed ones. A value the option does not take fixes
+/// nothing, as when the title runs. For a run's record (`clancy benchmark`).
+pub fn fixed_by_variables(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<(&'static str, &'static str, String)> {
+    SETTINGS
+        .iter()
+        .filter_map(|s| {
+            let var = s.env?;
+            let (_, value) = env_with(s, var, lookup)?;
+            let text = match s.choices.iter().find(|c| (c.value - value).abs() < 1e-4) {
+                Some(c) => c.text.to_owned(),
+                None if matches!(s.target, Target::OutputSize { .. }) => {
+                    let (w, h) = clancy_game::settings::size_of(value);
+                    format!("{w}x{h}")
+                }
+                None if s.target == Target::Language => "default".to_owned(),
+                None => value.to_string(),
+            };
+            Some((s.key, var, text))
+        })
+        .collect()
+}
+
+/// Whether [`write_values`] would take `values`: the keys and values it would refuse.
+pub fn check_values(values: &[(String, String)]) -> Result<(), String> {
+    with_values("", values).map(|_| ())
+}
+
+/// Writes `values` (an option's key and a value it takes, or `default`) into the settings file
+/// at `settings`, each on its key's line as the menu writes it, every comment kept; a file that
+/// is not there is made. Each is checked first: with a key or a value the options do not have,
+/// nothing is written and the error names them.
+pub fn write_values(settings: &Path, values: &[(String, String)]) -> Result<(), String> {
+    let text = match read_text(settings) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", settings.display())),
+    };
+    let text = with_values(&text, values)?;
+    std::fs::write(settings, text).map_err(|e| format!("{}: {e}", settings.display()))
+}
+
+fn with_values(text: &str, values: &[(String, String)]) -> Result<String, String> {
+    let mut file = file::File::parse(text);
+    let mut wrong = Vec::new();
+    let mut picked = Vec::new();
+    for (key, value) in values {
+        let key = key.trim();
+        let key = clancy_game::settings::renamed_key(key).unwrap_or(key);
+        match SETTINGS.iter().find(|s| s.key == key) {
+            None => wrong.push(format!("{key}: no such option")),
+            Some(s) => match parse(s, value.trim()) {
+                None => wrong.push(format!("{key}: no value {value}")),
+                Some(pick) => picked.push((s, pick.map_or("default", |i| s.choices[i].text))),
+            },
+        }
+    }
+    if !wrong.is_empty() {
+        return Err(wrong.join("; "));
+    }
+    for (s, value) in picked {
+        file.set(s.key, value, s.page);
+    }
+    Ok(file.text())
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::{SETTINGS, check_values, fixed_by_variables, kept_values_in, with_values};
+
+    fn value(kept: &[(&str, String)], key: &str) -> String {
+        kept.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()).unwrap()
+    }
+
+    #[test]
+    fn every_option_is_read_with_its_last_value_or_default() {
+        let text = "[picture]\nupscaler = FSR\nupscaler = dlss ; mine\nupscaler_mode = quality\nframe_rate = 7\n";
+        let kept = kept_values_in(text);
+        assert_eq!(kept.len(), SETTINGS.len());
+        assert_eq!(value(&kept, "upscaler"), "dlss");
+        assert_eq!(value(&kept, "upscaler_mode"), "quality");
+        // A value the option does not take, and a key left out.
+        assert_eq!(value(&kept, "frame_rate"), "default");
+        assert_eq!(value(&kept, "global_illumination_quality"), "default");
+    }
+
+    #[test]
+    fn what_a_variable_fixes_is_said_as_the_option_lists_it() {
+        let fixed = fixed_by_variables(&|name| {
+            Some(match name {
+                "CLANCY_FRAME_GENERATION" => "0".to_owned(),
+                "CLANCY_UPSCALER" => "FSR".to_owned(),
+                "CLANCY_UPSCALER_SCALE" => "0.5".to_owned(),
+                "CLANCY_FRAME_RATE" => " 75 ".to_owned(),
+                "CLANCY_RESOLUTION" => "2560x1600".to_owned(),
+                "CLANCY_TEXTURE_DETAIL" => "nine".to_owned(),
+                _ => return None,
+            })
+        });
+        let value = |key: &str| fixed.iter().find(|f| f.0 == key).map(|f| f.2.as_str());
+        assert_eq!(value("frame_generation"), Some("off"));
+        assert_eq!(value("upscaler"), Some("fsr"));
+        assert_eq!(value("upscaler_mode"), Some("performance"));
+        assert_eq!(value("frame_rate"), Some("75"));
+        assert_eq!(value("resolution"), Some("2560x1600"));
+        // Not a value of the option: the title does not take it either.
+        assert_eq!(value("texture_detail"), None);
+        assert_eq!(fixed.len(), 5);
+        let two = fixed_by_variables(&|name| (name == "CLANCY_FRAME_GENERATION").then(|| "2".to_owned()));
+        assert_eq!(two, [("frame_generation", "CLANCY_FRAME_GENERATION", "2x".to_owned())]);
+    }
+
+    #[test]
+    fn values_are_written_on_their_lines_or_refused_together() {
+        let text = "; mine\n[picture]\nupscaler_mode = native ; kept\n";
+        let out = with_values(
+            text,
+            &[("upscaler_mode".into(), "Balanced".into()), ("global_illumination_quality".into(), "default".into())],
+        )
+        .unwrap();
+        assert!(out.starts_with("; mine\n[picture]\nupscaler_mode = balanced ; kept\n"), "{out}");
+        let kept = kept_values_in(&out);
+        assert_eq!(value(&kept, "upscaler_mode"), "balanced");
+        assert_eq!(value(&kept, "global_illumination_quality"), "default");
+        let err = with_values(text, &[("upscaler_mode".into(), "huge".into()), ("nothing".into(), "1".into())]).unwrap_err();
+        assert!(check_values(&[("upscaler_mode".into(), "huge".into())]).is_err());
+        assert!(check_values(&[("upscaler_mode".into(), "quality".into())]).is_ok());
+        assert!(err.contains("upscaler_mode: no value huge") && err.contains("nothing: no such option"), "{err}");
+    }
 }
 
 #[cfg(test)]
@@ -947,7 +1259,11 @@ pub fn console_from_command_line(given: bool) {
 /// Writes the file's text, through a new file put in its place.
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
     let new = path.with_extension("ini.new");
-    std::fs::write(&new, text)?;
+    let mut file = std::fs::File::create(&new)?;
+    std::io::Write::write_all(&mut file, text.as_bytes())?;
+    // (On the disk before it takes the other one's place: a blue screen left a player's file with nothing but noughts.)
+    file.sync_all()?;
+    drop(file);
     std::fs::rename(&new, path)
 }
 
@@ -1359,15 +1675,22 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::DlssRr
+            | Target::FsrRayRegen
+            | Target::NeuralRendering
+            | Target::Fsr4Model
+            | Target::DlssStabilise
             | Target::TitleDenoisers
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
+            | Target::UltrawideMenus
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::RainFix
+            | Target::GiAfterUltra
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Vignette
@@ -1425,15 +1748,22 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::DlssRr
+            | Target::FsrRayRegen
+            | Target::NeuralRendering
+            | Target::Fsr4Model
+            | Target::DlssStabilise
             | Target::TitleDenoisers
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
+            | Target::UltrawideMenus
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::RainFix
+            | Target::GiAfterUltra
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Vignette
@@ -1487,7 +1817,7 @@ pub unsafe fn applying(block: *mut u8) {
         if o.def.key == "frame_rate" {
             // The cap the block takes: the frame clock follows it (120 and
             // 240 need a faster clock than the 60 Hz the title asks for).
-            clancy_gpu::frame::setting_rate(effective.unwrap_or(was) as u32);
+            clancy_gpu::frame::setting_rate(effective.unwrap_or(was) as u32, effective.is_some());
         }
         if o.def.key == "texture_upgrades_a_frame" {
             // What the block takes, for the minute's streaming figures.
@@ -1622,6 +1952,8 @@ unsafe fn hand_over(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
+    // The frame-rate cap handed over, for the frame clock ([`clancy_gpu::frame::setting_rate`]).
+    let mut cap = None;
     let raise = TEXTURE_DISTANCE_WAITING.swap(false, Ordering::AcqRel);
     let mut raised = None;
     for o in &mut s.opts {
@@ -1657,12 +1989,21 @@ unsafe fn hand_over(manager: usize) {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
+            if o.def.key == "frame_rate" {
+                cap = Some((v as u32, pick.is_some() || o.env.is_some()));
+            }
         }
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
     if given.is_empty() {
         return;
+    }
+    if let Some((rate, chosen)) = cap {
+        // The clock follows the cap at once, before the title's apply: the title's own requests
+        // for its interval after a change in the world came out as 33.3 ms (the cap of 30 it had)
+        // and the game stayed at 30.
+        clancy_gpu::frame::setting_rate_changed(rate, chosen);
     }
     // SAFETY: the manager's vtable and its set slot (the table); the set
     // reads the copy (frame_settings_copy into its pending block) and does
@@ -1709,7 +2050,7 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use clancy_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
@@ -1989,6 +2330,115 @@ mod tests {
         assert_eq!(held(), 0.25);
     }
 
+    /// The block the fake manager's set ([`fake_set_cap`]) was given, as its frame-rate cap
+    /// (`u32::MAX`: none yet).
+    static CAP_GIVEN: AtomicU32 = AtomicU32::new(u32::MAX);
+
+    /// The title's set as it takes a change: the cap of the block it is given is kept.
+    extern "system" fn fake_set_cap(_manager: usize, block: usize) -> u8 {
+        let cap = SETTINGS.iter().find(|s| s.key == "frame_rate").expect("setting exists");
+        // SAFETY: the block `hand_over` made, BLOCK_SIZE bytes.
+        let given = unsafe { get(block as *const u8, cap.target) };
+        CAP_GIVEN.store(given.map_or(u32::MAX, |v| v as u32), Ordering::Relaxed);
+        1
+    }
+
+    /// The frame-rate cap chosen in F10 while the game runs (the owner's smoke test of 22/12:
+    /// the default 30, 120 chosen, the game stayed at 30): at once it is handed to the title's set
+    /// with its number, the title's apply of that block keeps it (ours goes in, not the default's
+    /// 30), the file F10 wrote holds it, and the next start reads it back and puts it in over a
+    /// title that holds 30. Each value of the option, and the way back to default.
+    #[test]
+    fn the_cap_chosen_in_f10_is_handed_over_applied_and_kept_for_the_next_start() {
+        use clancy_game::hooks::{Function, SettingsManager};
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        const NONE: Function = Function { rva: 0, entry: &[], rip_relative: &[] };
+        let m: &'static SettingsManager = Box::leak(Box::new(SettingsManager {
+            apply: NONE,
+            update: NONE,
+            needs_update: NONE,
+            current_at: 16,
+            pending_flag_at: 8,
+            restart_flag_at: 9,
+            set_slot: 0,
+        }));
+        type Set = extern "system" fn(usize, usize) -> u8;
+        let vtable: &'static [usize; 1] = Box::leak(Box::new([fake_set_cap as Set as usize]));
+        let at = Box::leak(vec![0u128; 1 + BLOCK_SIZE.div_ceil(16)].into_boxed_slice()).as_mut_ptr() as usize;
+        // SAFETY: the first word of our manager, aligned (u128s).
+        unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+        let cap = SETTINGS.iter().find(|s| s.key == "frame_rate").expect("setting exists");
+        let choice = |text: &str| cap.choices.iter().position(|c| c.text == text).expect("a choice of it");
+        // The title applies a block as it did: the block of the title holding `title`, ours in.
+        let apply = |opt: Opt, title: f64| {
+            install(vec![opt], None);
+            let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            let block = copy.as_mut_ptr().cast::<u8>();
+            // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+            let after = unsafe {
+                put(block, cap.target, title);
+                applying(block);
+                get(block, cap.target)
+            };
+            state().take();
+            after
+        };
+
+        for (text, value) in [("60", 60.0), ("120", 120.0), ("240", 240.0), ("40", 40.0), ("30", 30.0)] {
+            // The game runs at the default: the cap 30 is in the manager's current block.
+            // SAFETY: our manager's current block, BLOCK_SIZE bytes from +16.
+            unsafe { put((at + 16) as *mut u8, cap.target, 30.0) };
+            let mut opt = Opt { def: cap, wanted: None, running: None, queued: None, title: Some(30.0), env: None };
+            opt.title = Some(30.0);
+            install(vec![opt], Some(m));
+            CAP_GIVEN.store(u32::MAX, Ordering::Relaxed);
+            QUEUED.store(false, Ordering::Release);
+            // F10: the row to `text`.
+            {
+                let mut guard = state();
+                menu::change(guard.as_mut().unwrap(), 0, Some(choice(text)));
+            }
+            assert!(QUEUED.load(Ordering::Acquire), "{text}: waits for the manager's condition");
+            // SAFETY: our manager, laid out as `m` says.
+            unsafe { asking(at) };
+            assert_eq!(CAP_GIVEN.load(Ordering::Relaxed), value as u32, "{text}: what the title's set was given");
+            assert!(!QUEUED.load(Ordering::Acquire), "{text}: handed over");
+            // What the title then applies: the cap chosen, over the 30 of the block.
+            let (running, written, file) = {
+                let guard = state();
+                let s = guard.as_ref().unwrap();
+                (s.opts[0].running, s.opts[0].written(), s.file.text())
+            };
+            assert_eq!((running, written), (Some(choice(text)), Some(value)), "{text}");
+            let kept = Opt { def: cap, wanted: running, running, queued: None, title: None, env: None };
+            assert_eq!(apply(kept, 30.0), Some(value), "{text}: the title's apply keeps the cap");
+            // Reopened: the file F10 wrote says it, and the start puts it in over the title's 30.
+            let reread = file::File::parse(&file);
+            let line = reread.entries().find(|e| e.key == "frame_rate").expect("F10 wrote the line");
+            assert_eq!(line.value, text, "{text}: the file");
+            let pick = parse(cap, line.value).expect("a value of the option");
+            assert_eq!(pick, Some(choice(text)));
+            let start = Opt { def: cap, wanted: pick, running: pick, queued: None, title: None, env: None };
+            assert_eq!(start.written(), Some(value), "{text}: the next start");
+            assert_eq!(apply(start, 30.0), Some(value), "{text}: the next start's apply");
+        }
+
+        // The way back: F10 to default is the title's own value (60 here), as it was.
+        // SAFETY: our manager's current block, BLOCK_SIZE bytes from +16.
+        unsafe { put((at + 16) as *mut u8, cap.target, 120.0) };
+        let opt = Opt { def: cap, wanted: Some(choice("120")), running: Some(choice("120")), queued: None, title: Some(60.0), env: None };
+        install(vec![opt], Some(m));
+        CAP_GIVEN.store(u32::MAX, Ordering::Relaxed);
+        {
+            let mut guard = state();
+            menu::change(guard.as_mut().unwrap(), 0, None);
+        }
+        // SAFETY: our manager, laid out as `m` says.
+        unsafe { asking(at) };
+        assert_eq!(CAP_GIVEN.load(Ordering::Relaxed), 60, "default is the title's own value");
+    }
+
     /// The title's first [`applying`] of a block holding its own `taa`:
     /// with `taa` at default the block keeps the title's value (nothing of
     /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
@@ -2081,6 +2531,29 @@ mod tests {
     }
 
     #[test]
+    fn fsr4_model_takes_the_variables_words_and_its_numbers_are_the_gpus() {
+        let s = SETTINGS.iter().find(|s| s.key == "fsr4_model").expect("the FSR 4 model option");
+        assert_eq!(s.env, Some("CLANCY_FSR4_MODEL"));
+        assert!(matches!(s.when, clancy_game::settings::When::Start(_)), "taken once, when FSR is made ready");
+        assert_eq!(parse(s, "default"), Some(None));
+        assert_eq!(parse(s, "int8"), Some(Some(0)));
+        assert_eq!(parse(s, "INT8-RDNA2"), Some(Some(1)));
+        assert_eq!(parse(s, "lite"), Some(Some(2)));
+        assert_eq!(parse(s, "fp8"), None);
+        const VAR: &str = "CLANCY_TEST_FSR4_MODEL";
+        for (text, v) in [("auto", 0.0), (" Default ", 0.0), ("int8", 1.0), ("rdna2", 2.0), ("int8-rdna2", 2.0), (" LITE ", 3.0), ("int8-lite", 3.0)] {
+            assert_eq!(from_env("fsr4_model", VAR, text), Some(v), "{text:?}");
+        }
+        for junk in ["", "fp8", "4", "on"] {
+            assert_eq!(from_env("fsr4_model", VAR, junk), None, "{junk:?}");
+        }
+        // Each choice's number is the one the variable's same word gives.
+        for c in s.choices {
+            assert_eq!(super::fsr4_model_value(c.text), Some(c.value), "{}", c.text);
+        }
+    }
+
+    #[test]
     fn title_denoisers_takes_its_four_values_and_env() {
         let s = SETTINGS.iter().find(|s| s.key == "title_denoisers").expect("the title_denoisers option");
         assert_eq!(parse(s, "on"), Some(Some(0)));
@@ -2104,6 +2577,21 @@ mod tests {
         }
         for junk in ["", "2", "3", "boost"] {
             assert_eq!(from_env("title_denoisers", VAR, junk), None, "{junk:?}");
+        }
+    }
+
+    /// Every option's variable keeps the warm manifest but those named here: one left in its
+    /// identity makes a run that has it describe every pipeline again. An option added later is
+    /// placed here or in the manifest's runtime list, by what reads it.
+    #[test]
+    fn every_option_s_variable_is_placed_for_the_warm_manifest() {
+        const IN_THE_IDENTITY: [&str; 1] = ["CLANCY_HDR"];
+        for var in SETTINGS.iter().filter_map(|s| s.env).filter(|v| v.starts_with("CLANCY_")) {
+            assert_eq!(
+                clancy_gpu::pipeline::keeps_warm_manifest(var),
+                !IN_THE_IDENTITY.contains(&var),
+                "{var}: placed otherwise for the warm manifest than listed here"
+            );
         }
     }
 
@@ -2141,6 +2629,37 @@ mod tests {
     }
 
     #[test]
+    fn the_sharpening_left_at_default_is_the_one_strength_the_menu_the_layer_and_the_file_name() {
+        let def = SETTINGS.iter().find(|s| s.key == "upscaler_sharpening").expect("the option is there");
+        let default = clancy_gpu::sharpen::DEFAULT;
+        // The text the menu and the catalogue show for the default, and a value the file takes.
+        assert_eq!(def.target.layer_default(), Some(default.to_string().as_str()));
+        assert!(def.choices.iter().any(|c| c.value == default && c.text == default.to_string()));
+        // What the layer asks when nothing was chosen, and when something was. No state of the
+        // layer is touched: the menu's tests drive the same rows.
+        assert_eq!(super::sharpening_asked(None), default);
+        assert_eq!(super::sharpening_asked(Some(0.0)), 0.0);
+        assert_eq!(super::sharpening_asked(Some(0.3)), 0.3);
+    }
+
+    #[test]
+    fn every_screen_effect_is_left_in_at_default_and_out_only_when_asked_off() {
+        use crate::screenfx::Effect;
+        // Each option is the switch of its own effect, and every effect has one.
+        let effects: Vec<_> = [Target::Vignette, Target::FilmGrain, Target::LensFlares, Target::DepthOfField, Target::HeatHaze]
+            .into_iter()
+            .map(|target| super::screen_effect(target).unwrap_or_else(|| panic!("{target:?} is no effect's switch")))
+            .collect();
+        assert_eq!(effects, Effect::ALL);
+        assert_eq!(super::screen_effect(Target::VSync), None);
+        // Left at default and on draw it as the title does; only off leaves it out. Pure: the
+        // effects' own state is not touched, as the menu's tests drive the same rows.
+        assert!(!super::screen_effect_left_out(None), "the default draws it as the title does");
+        assert!(!super::screen_effect_left_out(Some(1.0)), "on draws it");
+        assert!(super::screen_effect_left_out(Some(0.0)), "off leaves it out");
+    }
+
+    #[test]
     fn the_effect_rows_and_motion_blur_have_no_variable() {
         for key in ["vignette", "film_grain", "lens_flares", "depth_of_field", "heat_haze", "motion_blur"] {
             let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
@@ -2164,6 +2683,95 @@ mod tests {
                 assert_eq!(from_env(key, VAR, junk), None, "{key}={junk:?}");
             }
         }
+    }
+
+    #[test]
+    fn fsr_is_not_offered_on_nvidia_nor_dlss_on_amd() {
+        use super::{hidden_for, step};
+        for target in [Target::Upscaler, Target::FrameGenerator] {
+            assert!(hidden_for(target, "fsr", true, false));
+            assert!(!hidden_for(target, "dlss", true, false));
+            assert!(hidden_for(target, "dlss", false, true));
+            assert!(!hidden_for(target, "fsr", false, true));
+            for text in ["dlss", "fsr", "xess", "mvfg"] {
+                assert!(!hidden_for(target, text, false, false), "{text} on another card");
+            }
+            assert!(!hidden_for(target, "xess", true, false) && !hidden_for(target, "xess", false, true));
+            assert!(!hidden_for(target, "mvfg", true, false) && !hidden_for(target, "mvfg", false, true));
+        }
+        assert!(!hidden_for(Target::Fsr4Model, "fsr", true, false));
+        // The frame generator's values on an NVIDIA card: default, dlss, (fsr), mvfg, ditto, xess.
+        let def = SETTINGS.iter().find(|s| s.key == "frame_generator").unwrap();
+        let count = def.choices.len() + 1;
+        let fsr = 1 + def.choices.iter().position(|c| c.text == "fsr").unwrap();
+        let hidden = |at: usize| at > 0 && hidden_for(def.target, def.choices[at - 1].text, true, false);
+        assert_eq!(step(count, fsr - 1, false, hidden), fsr + 1);
+        assert_eq!(step(count, fsr + 1, true, hidden), fsr - 1);
+        let mut at = 0;
+        for _ in 0..2 * count {
+            at = step(count, at, false, hidden);
+            assert_ne!(at, fsr);
+        }
+    }
+
+    #[test]
+    fn xess_in_the_file_is_known_before_the_title_starts() {
+        let none = |_: &str| None;
+        let text = "frame_generator = xess\nframe_generation = 3x\n";
+        assert_eq!(super::frame_generation_in(text, &none), (Some(5.0), Some(2.0)));
+        assert_eq!(super::frame_generation_in("", &none), (None, None));
+        // The variable wins.
+        let var = |name: &str| (name == "CLANCY_FRAME_GENERATOR").then(|| "fsr".to_owned());
+        assert_eq!(super::frame_generation_in(text, &var).0, Some(2.0));
+    }
+
+    /// A choice from the menu's list (the hidden ones left out) is the choice of that text, on an NVIDIA card and on an
+    /// AMD card, for every option with choices hidden.
+    #[test]
+    fn a_choice_from_the_list_is_the_one_shown() {
+        use super::{hidden_for, raw_index_with};
+        let mut seen = 0;
+        for (nvidia, amd) in [(true, false), (false, true)] {
+            for def in SETTINGS.iter() {
+                let hidden = |at: usize| at > 0 && hidden_for(def.target, def.choices[at - 1].text, nvidia, amd);
+                if !(1..=def.choices.len()).any(hidden) {
+                    continue;
+                }
+                seen += 1;
+                let shown: Vec<Option<&str>> = std::iter::once(None)
+                    .chain(def.choices.iter().enumerate().filter(|(i, _)| !hidden(i + 1)).map(|(_, c)| Some(c.text)))
+                    .collect();
+                for (j, text) in shown.iter().enumerate() {
+                    let raw = raw_index_with(def, j, hidden);
+                    assert!(!hidden(raw), "{}: {j}", def.key);
+                    assert_eq!(raw.checked_sub(1).map(|i| def.choices[i].text), *text, "{} on nvidia={nvidia}: {j}", def.key);
+                }
+                let at = |text: &str| shown.iter().position(|t| *t == Some(text)).unwrap();
+                let pick = |text: &str| def.choices[raw_index_with(def, at(text), hidden) - 1].text;
+                if nvidia && def.key == "frame_generator" {
+                    assert_eq!(pick("mvfg"), "mvfg");
+                    assert_eq!(pick("xess"), "xess");
+                }
+                if amd && def.key == "upscaler" {
+                    assert_eq!(pick("fsr"), "fsr");
+                    assert_eq!(pick("dittosr"), "dittosr");
+                }
+            }
+        }
+        // The upscaler and the frame generator, each on both cards.
+        assert_eq!(seen, 4);
+    }
+
+    #[test]
+    fn the_frame_generator_takes_xess() {
+        const VAR: &str = "CLANCY_TEST_FRAME_GENERATOR_XESS";
+        for text in ["xess", "XeSS", " xess ", "5"] {
+            assert_eq!(from_env("frame_generator", VAR, text), Some(5.0), "{text:?}");
+        }
+        assert_eq!(from_env("frame_generator", VAR, "fsr"), Some(2.0));
+        assert_eq!(from_env("frame_generator", VAR, "6"), None);
+        let def = SETTINGS.iter().find(|s| s.key == "frame_generator").unwrap();
+        assert!(def.choices.iter().any(|c| c.text == "xess" && c.value == f64::from(clancy_gpu::dlssfg::XESS)));
     }
 
     #[test]

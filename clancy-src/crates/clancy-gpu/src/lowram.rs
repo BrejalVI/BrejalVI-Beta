@@ -53,15 +53,13 @@ const TIGHT_LEFT_NOW: u64 = 1 << 30;
 
 /// How often the commit headroom is asked for, in milliseconds, with the
 /// mode on: the call also counts the system's processes, threads and
-/// handles, so not every second. Tightened from 5 s to 1.5 s on small-RAM PCs
-/// (inspired by PengVIn's reactive residency pressure checks) so streaming
-/// spikes trigger cache release before page-fault thrashing stalls frames.
-const LOOK_EVERY_MS: u64 = 1_500;
+/// handles, so not every second.
+const LOOK_EVERY_MS: u64 = 5_000;
 
 /// How long a host copy with a side in the PC's memory is kept with nothing
 /// asking for it, with the mode on, and while the commit headroom is tight.
 const IDLE_MS: u64 = 5_000;
-const TIGHT_IDLE_MS: u64 = 1_000;
+const TIGHT_IDLE_MS: u64 = 2_000;
 
 /// Why the mode is on or off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,21 +158,13 @@ pub(crate) fn look() {
         return;
     }
     let commit = crate::pipeline::SystemCommit::sample();
-    let phys_avail = if phys_pressure_on() {
-        crate::host::available_physical_ram()
-    } else {
-        None
-    };
     if cut && let Some(c) = commit.as_ref() {
-        note_commit_with_phys(c.headroom(), c.left_now(), phys_avail);
-    } else if cut && phys_avail.is_some() {
-        note_commit_with_phys(u64::MAX, u64::MAX, phys_avail);
+        note_commit(c.headroom(), c.left_now());
     }
     if !mode {
         return;
     }
-    let tight = tight_for(true, commit.as_ref().map(|c| (c.headroom(), c.left_now())))
-        || phys_avail.is_some_and(|avail| avail < PHYS_TIGHT_BELOW);
+    let tight = tight_for(true, commit.as_ref().map(|c| (c.headroom(), c.left_now())));
     let was = TIGHT.swap(tight, Relaxed);
     if tight && !was {
         let headroom_mib = commit.as_ref().map_or(0, |c| c.headroom() >> 20);
@@ -212,6 +202,192 @@ pub(crate) fn tight() -> bool {
     on() && TIGHT.load(Relaxed)
 }
 
+/// The PC's memory as the layer's holders for speed see it at the last
+/// look, for holders outside this crate (`clancy_hle` DirectStorage's decoded
+/// zlib kept in memory): 0 room; 1 tight (the commit pressure [`Commit::Tight`],
+/// with the mode on a [`tight`] look, or the physical memory tight, see
+/// `note_ram`); 2 critical ([`Commit::Critical`], or the physical memory
+/// critical). Relaxed loads only.
+pub fn memory_pressure() -> u8 {
+    let commit = match commit() {
+        Commit::Critical => 2,
+        Commit::Tight => 1,
+        Commit::Normal => u8::from(tight()),
+    };
+    commit.max(RAM.load(Relaxed))
+}
+
+// ---------------------------------------------------------------------------
+// The physical memory and the paging, beside the commit.
+//
+// The commit pressure sees Windows' commit headroom, its memory and its page
+// files together. On a PC of 16 GB with a large page file the headroom can be
+// wide while the memory itself runs out and Windows pages the game's back
+// from the disk: the performance warning of the PC's memory
+// (`crate::overlay::warnings`, [`ram_warning_low`]) shows its card then. What
+// is kept only for speed outside this crate gives way before that card: the
+// warnings' thread hands each second's free memory and paging here
+// ([`note_ram`]), which sets the level [`ram_after`] reads from the same
+// marks as the warning, a step before them. The flow goes one way: the
+// warning never reads this level, and what gives way never reads the warning.
+// What a holder lets go raises the free memory a little; tight is left only
+// [`ram_warning_low`] (1 GiB or more) above where it is entered, critical
+// half that. A holder of at most [`ram_warning_low`] in all, half of it held
+// while tight and none while critical, never brings a level back down by
+// letting go only to bring it up again by filling (the defaults are under
+// it, and what a user asks for is held to it). The paging comes and goes by
+// the second: a level is left only after [`BETTER_FOR`] looks in a row that
+// ask for a lower one ([`RamState::step`]); it rises at once.
+
+/// The free physical memory under which the warning of the PC's memory
+/// counts it short (`crate::overlay::warnings`): a twentieth of it, at least
+/// 1 GiB.
+pub(crate) fn ram_warning_low(total: u64) -> u64 {
+    (total / 20).max(1 << 30)
+}
+
+/// The paging back from the disk (MB a second) with which, and free memory
+/// under [`RAM_WARNING_PAGED_PERCENT`] of it, the warning counts the PC's
+/// memory short.
+pub(crate) const RAM_WARNING_PAGED_MB_S: f32 = 8.0;
+pub(crate) const RAM_WARNING_PAGED_PERCENT: u64 = 12;
+
+/// The physical memory level, 0 to 2, as [`memory_pressure`] reads it.
+static RAM: AtomicU8 = AtomicU8::new(0);
+/// The level last told to the hooks, or [`UNTOLD`] since a hook was set
+/// ([`on_memory_pressure`]).
+static TOLD: AtomicU8 = AtomicU8::new(UNTOLD);
+const UNTOLD: u8 = u8::MAX;
+/// Whether a hook is set: only then does the warnings' thread look at the
+/// memory with the warnings off.
+static WANTED: AtomicBool = AtomicBool::new(false);
+static HOOKS: std::sync::Mutex<Vec<fn(u8)>> = std::sync::Mutex::new(Vec::new());
+
+/// The physical memory level after `was` for `free` bytes of `total` and
+/// `paging` MB a second read back from the disk, in steps ahead of the
+/// warning's marks (`low`, [`ram_warning_low`]):
+/// - critical (2) with free memory under 1.5 `low`, or the warning's own
+///   paging mark (its card waits its seconds still);
+/// - tight (1) entered under 2 `low`, or half the warning's paging with free
+///   memory under 16 %;
+/// - normal again from 3 `low` with paging under 2 MB/s (the warning's end);
+///   critical left for tight from 2 `low` with paging under 4 MB/s.
+fn ram_after(was: u8, free: u64, total: u64, paging: f32) -> u8 {
+    let low = ram_warning_low(total);
+    let critical = free < low + low / 2
+        || (paging >= RAM_WARNING_PAGED_MB_S && free < total / 100 * RAM_WARNING_PAGED_PERCENT);
+    if critical {
+        return 2;
+    }
+    if free >= 3 * low && paging < 2.0 {
+        return 0;
+    }
+    let tight = free < 2 * low || (paging >= RAM_WARNING_PAGED_MB_S / 2.0 && free < total / 100 * 16);
+    match was {
+        0 if tight => 1,
+        2 if free < 2 * low || paging >= RAM_WARNING_PAGED_MB_S / 2.0 => 2,
+        2 => 1,
+        other => other,
+    }
+}
+
+/// How many looks in a row (one a second) must ask for a lower level before
+/// it is left.
+const BETTER_FOR: u8 = 5;
+
+/// The physical memory level, and the looks in a row that asked for a lower
+/// one with the highest they asked for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RamState {
+    level: u8,
+    better: u8,
+    to: u8,
+}
+
+impl RamState {
+    /// After a look whose [`ram_after`] is taken from the level held: a
+    /// higher level at once; a lower one after [`BETTER_FOR`] looks in a row,
+    /// to the highest any of them asked for.
+    fn step(self, free: u64, total: u64, paging: f32) -> RamState {
+        let asked = ram_after(self.level, free, total, paging);
+        if asked >= self.level {
+            return RamState { level: asked, better: 0, to: 0 };
+        }
+        let (better, to) = (self.better + 1, self.to.max(asked));
+        if better >= BETTER_FOR {
+            return RamState { level: to, better: 0, to: 0 };
+        }
+        RamState { level: self.level, better, to }
+    }
+}
+
+/// The state [`note_ram`] steps; its level is [`RAM`]'s.
+static RAM_STATE: std::sync::Mutex<RamState> = std::sync::Mutex::new(RamState { level: 0, better: 0, to: 0 });
+
+/// From the warnings' thread, each second it looks (with the warnings off,
+/// only while a hook is set, [`ram_wanted`]): the free physical memory and
+/// its total, and the paging back from the disk (`None`: not to be had,
+/// taken as none). Steps the level and says a change; [`tell`] follows.
+pub(crate) fn note_ram(free: u64, total: u64, paging: Option<f32>) {
+    if total == 0 {
+        return;
+    }
+    let (was, now) = {
+        let mut state = RAM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let was = state.level;
+        *state = state.step(free, total, paging.unwrap_or(0.0));
+        (was, state.level)
+    };
+    if now != was {
+        RAM.store(now, Relaxed);
+        tracing::info!(
+            free_mib = free >> 20,
+            total_mib = total >> 20,
+            paging_mb_s = paging.unwrap_or(0.0),
+            warning_low_mib = ram_warning_low(total) >> 20,
+            "memory: physical memory pressure {was} to {now} (0 room, 1 tight, 2 critical; ahead of the warning of \
+             the PC's memory); what is kept for speed outside the layer gives way"
+        );
+    }
+}
+
+/// Whether the warnings' thread should look at the memory with the
+/// warnings off: a hook is set.
+pub(crate) fn ram_wanted() -> bool {
+    WANTED.load(Relaxed)
+}
+
+/// From the warnings' thread each second, after [`note_ram`]: calls the
+/// hooks with [`memory_pressure`] if it changed since they were last told,
+/// the commit pressure stepped by the host's sweep included. On this
+/// thread, not on the one that submits. The hooks are copied out first: one
+/// may take locks of its own, and a hook being set meanwhile must not wait
+/// for them.
+pub(crate) fn tell() {
+    let now = memory_pressure();
+    if TOLD.swap(now, Relaxed) == now {
+        return;
+    }
+    let hooks = HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for hook in hooks {
+        hook(now);
+    }
+}
+
+/// Sets `hook` to be called with [`memory_pressure`] once within about a
+/// second (a level the holder read while it was made may have passed by
+/// then) and then each time it changes,
+/// for holders outside this crate that must give way even while nothing asks
+/// them for anything (`clancy_hle` DirectStorage's decoded zlib kept in
+/// memory, let go at once when critical). Called on the warnings' thread
+/// (`crate::overlay::warnings`), about a second after a change; never on
+/// the thread that submits.
+pub fn on_memory_pressure(hook: fn(u8)) {
+    HOOKS.lock().unwrap_or_else(|e| e.into_inner()).push(hook);
+    TOLD.store(UNTOLD, Relaxed);
+    WANTED.store(true, Relaxed);
+}
+
 /// [`idle_ms_for`] with the mode and the last look.
 pub(crate) fn idle_ms(ms: u64) -> u64 {
     let mode = on();
@@ -247,14 +423,6 @@ const CRITICAL_BELOW: u64 = 3 << 29;
 const NORMAL_FROM: u64 = 5 << 30;
 const TIGHT_FROM: u64 = 5 << 29;
 
-/// Physical-RAM pressure thresholds (bytes of `ullAvailPhys`), so a 16 GB PC
-/// with a large page file still sheds caches before Windows thrashes disk
-/// (inspired by PengVIn's `pengvin-vk/src/residency.rs` dual budget model).
-const PHYS_TIGHT_BELOW: u64 = 3_072 << 20; // 3.0 GiB free physical RAM
-const PHYS_CRITICAL_BELOW: u64 = 1_792 << 20; // 1.75 GiB free physical RAM
-const PHYS_NORMAL_FROM: u64 = 4_096 << 20; // 4.0 GiB free physical RAM
-const PHYS_TIGHT_FROM: u64 = 2_560 << 20; // 2.5 GiB free physical RAM
-
 impl Commit {
     fn from_stored(v: u8) -> Self {
         match v {
@@ -266,38 +434,15 @@ impl Commit {
 
     /// The level after `was` for a look that finds `headroom` bytes.
     fn after(was: Commit, headroom: u64) -> Commit {
-        Self::after_with(was, headroom, TIGHT_BELOW, CRITICAL_BELOW, NORMAL_FROM, TIGHT_FROM)
-    }
-
-    /// The level after `was` for available physical RAM (`ullAvailPhys`).
-    fn after_phys(was: Commit, avail_phys: u64) -> Commit {
-        Self::after_with(
-            was,
-            avail_phys,
-            PHYS_TIGHT_BELOW,
-            PHYS_CRITICAL_BELOW,
-            PHYS_NORMAL_FROM,
-            PHYS_TIGHT_FROM,
-        )
-    }
-
-    fn after_with(
-        was: Commit,
-        free: u64,
-        tight_below: u64,
-        critical_below: u64,
-        normal_from: u64,
-        tight_from: u64,
-    ) -> Commit {
-        if free >= normal_from {
+        if headroom >= NORMAL_FROM {
             return Commit::Normal;
         }
-        if free < critical_below {
+        if headroom < CRITICAL_BELOW {
             return Commit::Critical;
         }
         match was {
-            Commit::Normal if free < tight_below => Commit::Tight,
-            Commit::Critical if free < tight_from => Commit::Critical,
+            Commit::Normal if headroom < TIGHT_BELOW => Commit::Tight,
+            Commit::Critical if headroom < TIGHT_FROM => Commit::Critical,
             Commit::Critical => Commit::Tight,
             other => other,
         }
@@ -347,43 +492,18 @@ fn commit_cut_for(asked: Option<bool>, wine: bool) -> bool {
     asked.unwrap_or(!wine)
 }
 
-/// Whether physical-RAM pressure (`CLANCY_PHYS_PRESSURE`) also feeds
-/// [`Commit`]: default on when low-RAM mode is active, unless `0`.
-fn phys_pressure_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let name = "CLANCY_PHYS_PRESSURE";
-        let mode = on();
-        let enabled = match std::env::var(name).as_deref().map(str::trim) {
-            Ok("1" | "on" | "true" | "yes") => true,
-            Ok("0" | "off" | "false" | "no") => false,
-            _ => mode,
-        };
-        tracing::info!(
-            on = enabled,
-            low_ram = mode,
-            "memory: physical-RAM pressure ({name}; on: free physical RAM under 2.5/1.25 GiB also sheds mip/heap caches before page-file thrashing)"
-        );
-        enabled
-    })
-}
-
-/// Steps the commit pressure by a look's `headroom` and optional available
-/// physical RAM (`avail_phys`), choosing the stricter level.
-fn note_commit_with_phys(headroom: u64, left_now: u64, avail_phys: Option<u64>) {
+/// Steps the commit pressure by a look's `headroom` and says a change.
+fn note_commit(headroom: u64, left_now: u64) {
     let was = commit();
-    let by_commit = Commit::after(was, headroom);
-    let by_phys = avail_phys.map_or(Commit::Normal, |p| Commit::after_phys(was, p));
-    let now = by_commit.max(by_phys);
+    let now = Commit::after(was, headroom);
     if now == was {
         return;
     }
     COMMIT.store(now as u8, Relaxed);
     tracing::info!(
-        headroom_mib = if headroom == u64::MAX { 0 } else { headroom >> 20 },
-        left_now_mib = if left_now == u64::MAX { 0 } else { left_now >> 20 },
-        phys_avail_mib = ?avail_phys.map(|p| p >> 20),
-        "memory: pressure {was:?} to {now:?} (CLANCY_COMMIT_PRESSURE/CLANCY_PHYS_PRESSURE); {}",
+        headroom_mib = headroom >> 20,
+        left_now_mib = left_now >> 20,
+        "memory: commit pressure {was:?} to {now:?} (CLANCY_COMMIT_PRESSURE); {}",
         now.action()
     );
 }
@@ -549,20 +669,116 @@ mod tests {
     #[test]
     fn with_the_mode_on_idle_copies_go_sooner_and_sooner_still_when_tight() {
         assert_eq!(idle_ms_for(10_000, true, false), 5_000);
-        assert_eq!(idle_ms_for(10_000, true, true), 1_000);
+        assert_eq!(idle_ms_for(10_000, true, true), 2_000);
         // What the PC's free memory already shortened stays as short.
         assert_eq!(idle_ms_for(2_000, true, false), 2_000);
-        assert_eq!(idle_ms_for(5_000, true, true), 1_000);
+        assert_eq!(idle_ms_for(5_000, true, true), 2_000);
     }
 
     #[test]
-    fn physical_ram_pressure_triggers_before_page_file_thrashing() {
-        use Commit::*;
-        assert_eq!(Commit::after_phys(Normal, 4 * GIB), Normal);
-        assert_eq!(Commit::after_phys(Normal, PHYS_TIGHT_BELOW), Normal);
-        assert_eq!(Commit::after_phys(Normal, PHYS_TIGHT_BELOW - 1), Tight);
-        assert_eq!(Commit::after_phys(Tight, PHYS_CRITICAL_BELOW - 1), Critical);
-        assert_eq!(Commit::after_phys(Critical, PHYS_TIGHT_FROM), Tight);
-        assert_eq!(Commit::after_phys(Tight, PHYS_NORMAL_FROM), Normal);
+    fn the_physical_memory_gives_way_a_step_before_the_warnings_marks() {
+        const MIB: u64 = 1 << 20;
+        // A PC sold with 16 GB: the warning counts the memory short under 1 GiB free.
+        let total = 15_900 * MIB;
+        assert_eq!(ram_warning_low(total), GIB);
+        // Tight under 2 GiB, critical under 1.5 GiB: both before the warning's 1 GiB.
+        assert_eq!(ram_after(0, 2100 * MIB, total, 0.0), 0);
+        assert_eq!(ram_after(0, 1900 * MIB, total, 0.0), 1);
+        assert_eq!(ram_after(0, 1400 * MIB, total, 0.0), 2);
+        // The warning's own paging mark is critical; half of it, with little free, tight.
+        assert_eq!(ram_after(0, 1800 * MIB, total, 8.0), 2);
+        assert_eq!(ram_after(0, 2400 * MIB, total, 4.0), 1);
+        // Paging with memory to spare is files read: no change.
+        assert_eq!(ram_after(0, 6000 * MIB, total, 20.0), 0);
+        // On 64 GB the marks follow the warning's twentieth.
+        let big = 64 * GIB;
+        assert_eq!(ram_after(0, 6 * GIB, big, 0.0), 1);
+        assert_eq!(ram_after(0, 4 * GIB, big, 0.0), 2);
+    }
+
+    #[test]
+    fn a_physical_memory_level_is_left_well_above_where_it_is_entered() {
+        const MIB: u64 = 1 << 20;
+        let total = 15_900 * MIB;
+        // Critical stays until 2 GiB free with little paging, then tight.
+        assert_eq!(ram_after(2, 1600 * MIB, total, 0.0), 2);
+        assert_eq!(ram_after(2, 2100 * MIB, total, 5.0), 2);
+        assert_eq!(ram_after(2, 2100 * MIB, total, 0.0), 1);
+        // Tight stays until 3 GiB free and the paging under 2 MB/s.
+        assert_eq!(ram_after(1, 2900 * MIB, total, 0.0), 1);
+        assert_eq!(ram_after(1, 3100 * MIB, total, 3.0), 1);
+        assert_eq!(ram_after(1, 3100 * MIB, total, 1.0), 0);
+        // What a holder lets go (its default, 192 MB on 16 GB) does not leave a level by itself.
+        let gap = 3 * ram_warning_low(total) - 2 * ram_warning_low(total);
+        assert!(gap > 192 * MIB && gap >= GIB);
+    }
+
+    #[test]
+    fn paging_that_comes_and_goes_does_not_move_the_level_each_second() {
+        const MIB: u64 = 1 << 20;
+        let total = 32 * GIB;
+        // 11 % free: critical in the seconds with paging, tight in those without; 15.5 %: tight
+        // and normal. Without the wait the level moved at every look.
+        for (free, level) in [(3_600 * MIB, 2), (5_080 * MIB, 1)] {
+            let mut plain = (0, 0);
+            let mut state = RamState::default();
+            for second in 0..120 {
+                let paging = if second % 2 == 0 { 9.0 } else { 0.0 };
+                let was = plain.0;
+                plain.0 = ram_after(was, free, total, paging);
+                plain.1 += u32::from(plain.0 != was);
+                state = state.step(free, total, paging);
+                assert_eq!(state.level, level, "{free} at {second} s");
+            }
+            assert!(plain.1 > 100, "{} moves without the wait", plain.1);
+        }
+    }
+
+    #[test]
+    fn a_level_rises_at_once_and_is_left_after_five_better_looks_in_a_row() {
+        let total = 32 * GIB;
+        let (little, some, plenty) = (2 * GIB, 4 * GIB, 16 * GIB);
+        let critical = RamState::default().step(little, total, 0.0);
+        assert_eq!(critical.level, 2);
+        let steps = |mut s: RamState, looks: &[u64]| {
+            for &free in looks {
+                s = s.step(free, total, 0.0);
+            }
+            s.level
+        };
+        assert_eq!(steps(critical, &[plenty; 4]), 2);
+        assert_eq!(steps(critical, &[plenty; 5]), 0);
+        // One bad look and the count begins anew.
+        assert_eq!(steps(critical, &[plenty, plenty, plenty, plenty, little, plenty, plenty, plenty, plenty]), 2);
+        // A look that asked for tight only: to tight, and from there five more.
+        assert_eq!(steps(critical, &[plenty, some, plenty, plenty, plenty]), 1);
+        assert_eq!(steps(critical, &[plenty, some, plenty, plenty, plenty, plenty, plenty, plenty, plenty, plenty]), 0);
+    }
+
+    /// The loop of a holder with its own level: what it lets go is free
+    /// memory, what it fills is not. The worst holder there may be: as large
+    /// as [`ram_warning_low`], filled to its limit within a second.
+    #[test]
+    fn a_holder_as_large_as_the_warnings_mark_never_swings_its_own_level() {
+        for gib in [16u64, 24, 32, 48, 64] {
+            let total = gib * GIB;
+            let low = ram_warning_low(total);
+            for paged in [false, true] {
+                for twentieths in 0..160 {
+                    // The free memory with nothing held.
+                    let free = low * twentieths / 20;
+                    let mut state = RamState::default();
+                    let mut moves = 0;
+                    for second in 0..300 {
+                        let held = [low, low / 2, 0][usize::from(state.level)];
+                        let paging = if paged && second % 2 == 0 { 9.0 } else { 0.0 };
+                        let was = state.level;
+                        state = state.step(free.saturating_sub(held), total, paging);
+                        moves += u32::from(second >= 60 && state.level != was);
+                    }
+                    assert_eq!(moves, 0, "{gib} GB, {twentieths}/20 of the mark free, paged {paged}");
+                }
+            }
+        }
     }
 }

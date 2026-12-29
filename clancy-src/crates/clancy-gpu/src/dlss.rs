@@ -99,11 +99,13 @@ mod wanted_tests {
     }
 }
 
-/// The upscalers: the title's own (TAA2), DLSS, FSR.
+/// The upscalers: the title's own (TAA2), DLSS, FSR, DittoSR, Intel XeSS
+/// ([`crate::xess`]).
 pub const OWN: u32 = 0;
 pub const DLSS: u32 = 1;
 pub const FSR: u32 = 2;
 pub const DITTO: u32 = 3;
+pub const XESS: u32 = 4;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
 
@@ -118,8 +120,9 @@ static TAKEN: AtomicU64 = AtomicU64::new(NOT_TAKEN);
 const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
 
-/// Why DLSS and FSR, by their number less one, cannot answer in this run.
-static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
+/// Why DLSS, FSR, DittoSR and XeSS, by their number less one, cannot answer
+/// in this run.
+static MISSING: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
 
 /// The title's request for its frame reset (`g_frame_reset_request`, a
 /// byte), as an address; 0 where the reset is not hooked, and what is asked
@@ -150,6 +153,7 @@ fn ready(upscaler: u32) -> bool {
         DLSS => NGX.get().is_some(),
         FSR => crate::fsr::ready(crate::ffx::Library::Amd),
         DITTO => crate::fsr::ready(crate::ffx::Library::Ditto),
+        XESS => crate::xess::ready(),
         _ => true,
     }
 }
@@ -159,6 +163,7 @@ fn name(upscaler: u32) -> &'static str {
         DLSS => "DLSS",
         FSR => "FSR",
         DITTO => "DittoSR",
+        XESS => "XeSS",
         _ => "the title's own",
     }
 }
@@ -179,8 +184,32 @@ fn asked_upscaler() -> u32 {
 fn resolve(which: u32) -> u32 {
     match which {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
+        // Asked as soon as the host's device is there, before the title first asks which upscaler answers: a
+        // refused card then starts on its maker's upscaler, with no frames held until a reset.
+        XESS if crate::xess::refused_by_now() => xess_refused_to(),
         u if ready(u) => u,
         _ => OWN,
+    }
+}
+
+/// Where XeSS asked for goes when Intel's library refused the card or the
+/// driver: the upscaler of the card's maker ([`maker_upscaler`]).
+fn xess_refused_to() -> u32 {
+    let host = crate::host::host_if_initialized();
+    maker_upscaler(host.is_some_and(|h| h.is_nvidia()), host.is_some_and(|h| h.is_amd()), ready(DLSS), ready(FSR))
+}
+
+/// The upscaler of the card's maker, where one is ready: DLSS on an NVIDIA
+/// card that has it (RTX; a GTX has none), FSR on an AMD card, else the
+/// title's own (GTX, Intel, any other). Never FSR on NVIDIA nor DLSS on AMD,
+/// whatever else is ready, and never DittoSR.
+fn maker_upscaler(nvidia: bool, amd: bool, dlss_ready: bool, fsr_ready: bool) -> u32 {
+    if nvidia && dlss_ready {
+        DLSS
+    } else if amd && fsr_ready {
+        FSR
+    } else {
+        OWN
     }
 }
 
@@ -244,7 +273,58 @@ pub fn live_change() -> bool {
 /// ([`pass_states_guarded`]). The request is then raised only while the
 /// title is steady ([`render_frame_begins`]).
 pub fn reset_live() -> bool {
+    reset_could_be_live() && !amd_reset_at_start()
+}
+
+/// [`reset_live`] but for [`amd_reset_at_start`].
+fn reset_could_be_live() -> bool {
     live_mode() == Live::All && WATCH.get().is_some() && PASS_GUARDED.load(Relaxed) && live()
+}
+
+/// Whether the changes that take the title's frame reset (the mode, to or from the title's own
+/// upscaler, to or from XeSS) wait for the next start because the card is AMD's
+/// (`CLANCY_AMD_UPSCALER_AT_START`), where they would otherwise be made while the title runs
+/// ([`reset_live`]). For the settings menu, which says why.
+pub fn reset_held_on_amd() -> bool {
+    reset_could_be_live() && amd_reset_at_start()
+}
+
+/// `CLANCY_AMD_UPSCALER_AT_START` (on unless `0`, `off`, `false` or `no`): on an AMD card a change
+/// of the upscaler that takes the title's frame reset waits for the next start. In players' logs,
+/// 5 of 9 removals of the device on AMD cards came 1 to 3 s after such a change was taken at the
+/// title's frame reset while it ran. A change between FSR and DittoSR at the same render size
+/// needs no reset ([`in_place`]) and is still made at once. Other makers' cards are not held.
+fn amd_reset_at_start() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    amd_host()
+        && *ON.get_or_init(|| {
+            let on = amd_hold_asked(std::env::var_os("CLANCY_AMD_UPSCALER_AT_START").as_deref());
+            if on {
+                tracing::info!(
+                    "upscaler: on this AMD card a change of the mode, or to or from the title's own upscaler or XeSS, \
+                     waits for the next start (CLANCY_AMD_UPSCALER_AT_START)"
+                );
+            }
+            on
+        })
+}
+
+/// Whether the host's card is AMD's, by its real vendor id; `false` until the host's device is made.
+fn amd_host() -> bool {
+    static AMD: OnceLock<bool> = OnceLock::new();
+    if let Some(&amd) = AMD.get() {
+        return amd;
+    }
+    match crate::host::host_if_initialized() {
+        Some(h) => *AMD.get_or_init(|| h.is_amd()),
+        None => false,
+    }
+}
+
+/// A `CLANCY_AMD_UPSCALER_AT_START` value: off for `0`, `off`, `false` or `no`, on otherwise.
+fn amd_hold_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    clancy_core::switch::word_in("CLANCY_AMD_UPSCALER_AT_START", value, &["0", "off", "false", "no", "1", "on", "true", "yes"])
+        .is_none_or(|w| !["0", "off", "false", "no"].iter().any(|off| off.eq_ignore_ascii_case(w)))
 }
 
 /// Addresses in the title's image of what is said at each frame reset
@@ -447,6 +527,15 @@ fn in_play(now: u64, last: u64, since: u64) -> bool {
     last != 0 && since != 0 && now.saturating_sub(last) <= PLAY_GAP_MS && now.saturating_sub(since) >= PLAY_SETTLE_MS
 }
 
+/// How long the title has been in play without a break ([`in_play`]: no loading screen, menu or
+/// cut scene), in milliseconds: 0 while it is not in play, `None` where its tick is not hooked.
+pub(crate) fn played_for_ms() -> Option<u64> {
+    TICK_HOOKED.load(Relaxed).then(|| {
+        let (now, last, since) = (now_ms(), LAST_TICK_MS.load(Relaxed), PLAY_SINCE_MS.load(Relaxed));
+        if in_play(now, last, since) { now - since } else { 0 }
+    })
+}
+
 /// The pass callback of the title's frame reset (`+0x577d3c0`) is guarded
 /// ([`pass_states_may_remake`] is called at its entry).
 static PASS_GUARDED: AtomicBool = AtomicBool::new(false);
@@ -498,6 +587,9 @@ pub fn pass_states_may_remake() -> bool {
 /// dispatch. A change to or from the title's own upscaler takes another
 /// path of the title's, and a change of size other targets: both take the
 /// reset.
+///
+/// A change to or from XeSS takes the reset too: under it a side under a
+/// third of the output's is taken to the next grid line ([`render_size`]).
 fn in_place(taken: u64, asked: u64) -> bool {
     let layer = |u: u32| matches!(u, DLSS | FSR | DITTO);
     taken != NOT_TAKEN
@@ -514,7 +606,7 @@ pub fn changes_live(which: Option<u32>) -> bool {
     if !live_change() || !wanted() || NOT_USED.get().is_some() || !RENDER_THREAD.load(Relaxed) {
         return false;
     }
-    let to = resolve(which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT));
+    let to = resolve(which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO | XESS)).unwrap_or(DEFAULT));
     let now = match TAKEN.load(Relaxed) {
         NOT_TAKEN => asked_for(),
         taken => taken,
@@ -534,7 +626,7 @@ fn asked_for() -> u64 {
 /// number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
-    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT);
+    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO | XESS)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
 }
 
@@ -589,7 +681,7 @@ pub fn status() -> String {
     }
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
-    if matches!(asked, DLSS | FSR | DITTO) && !ready(asked) {
+    if matches!(asked, DLSS | FSR | DITTO | XESS) && !ready(asked) {
         let why = MISSING[asked as usize - 1]
             .get()
             .map(String::as_str)
@@ -614,12 +706,19 @@ pub fn status() -> String {
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
             DLSS => said.push(clancy_core::i18n::text("status.dlss_answers").to_owned()),
+            XESS => said.push(match crate::xess::version() {
+                Some(v) => clancy_core::i18n::format("status.xess_version_answers", &[&v]),
+                None => clancy_core::i18n::text("status.xess_answers").to_owned(),
+            }),
             DITTO => said.push(match crate::fsr::version(crate::ffx::Library::Ditto) {
                 Some(v) => clancy_core::i18n::format("status.ditto_version_answers", &[&v]),
                 None => clancy_core::i18n::text("status.ditto_answers").to_owned(),
             }),
             FSR => said.push(match crate::fsr::version(crate::ffx::Library::Amd) {
-                Some(v) => clancy_core::i18n::format("status.fsr_version_answers", &[&v]),
+                Some(v) => clancy_core::i18n::format(
+                    "status.fsr_version_answers",
+                    &[&crate::fsr::shown_version(crate::ffx::Library::Amd, v)],
+                ),
                 None => clancy_core::i18n::text("status.fsr_answers").to_owned(),
             }),
             _ => {}
@@ -638,11 +737,63 @@ fn taken() -> u64 {
     }
 }
 
+/// How long what is asked must stay the same before the title's frame reset is
+/// asked for it, by default. Each reset has the title make its render-size
+/// targets again, and the card holds the old ones until the lists that use
+/// them have run: walking the F10 **Upscaler mode** row from one end to the
+/// other asked for a reset at each step, and a card near its budget then took
+/// the peak by sending copies to the PC's memory, where they stay. A step of
+/// the row comes well within this of the one before it.
+const SETTLE_DEFAULT_MS: u64 = 1200;
+
+/// What is asked and since when, for [`settled`]: the render thread's.
+static SETTLING: Mutex<Option<(u64, std::time::Instant)>> = Mutex::new(None);
+
+/// `CLANCY_UPSCALER_SETTLE_MS`, read once: how long what is asked must stay
+/// the same before the frame reset is asked for it ([`SETTLE_DEFAULT_MS`]
+/// unset or not a number; `0` asks at once, as before).
+fn settle_time() -> std::time::Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        let ms = settle_ms(std::env::var("CLANCY_UPSCALER_SETTLE_MS").ok().as_deref());
+        if ms != SETTLE_DEFAULT_MS {
+            tracing::info!(ms, "upscaler: the frame reset is asked for once the choice has stayed this long (CLANCY_UPSCALER_SETTLE_MS)");
+        }
+        ms
+    });
+    std::time::Duration::from_millis(ms)
+}
+
+/// A `CLANCY_UPSCALER_SETTLE_MS` value: whole milliseconds (spaces around
+/// them left out, at most 10 s), [`SETTLE_DEFAULT_MS`] for none or anything else.
+fn settle_ms(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).map_or(SETTLE_DEFAULT_MS, |ms| ms.min(10_000))
+}
+
+/// Whether `asked` has stayed what is asked for `settle` at `now`; `since`
+/// holds what was asked and since when, and starts again with a new `asked`.
+fn settled(
+    since: &mut Option<(u64, std::time::Instant)>,
+    asked: u64,
+    now: std::time::Instant,
+    settle: std::time::Duration,
+) -> bool {
+    match *since {
+        Some((was, at)) if was == asked => now.saturating_duration_since(at) >= settle,
+        _ => {
+            *since = Some((asked, now));
+            settle.is_zero()
+        }
+    }
+}
+
 /// The title's render thread begins a frame: while what is asked is not
 /// what the title was answered with, its request for the frame reset is
 /// raised, here and on this thread so that the frame's end finds it at its
 /// first test (module comment), and at every frame until the reset has
-/// taken it.
+/// taken it; once what is asked has stayed the same for
+/// `CLANCY_UPSCALER_SETTLE_MS` ([`settled`]), so that a walk through the
+/// menu's modes asks for one reset and not one a step.
 ///
 /// A change the layer makes by itself ([`in_place`]) is taken here instead,
 /// and no reset is asked for it.
@@ -656,6 +807,8 @@ pub fn render_frame_begins() {
     }
     let asked = asked_for();
     if taken == asked {
+        // (a choice left before it settled does not count its time again)
+        *SETTLING.lock().unwrap_or_else(|e| e.into_inner()) = None;
         return;
     }
     if live_change() && in_place(taken, asked) {
@@ -673,6 +826,13 @@ pub fn render_frame_begins() {
     }
     let request = RESET_REQUEST.load(Relaxed);
     if request != 0 {
+        let held = {
+            let mut since = SETTLING.lock().unwrap_or_else(|e| e.into_inner());
+            !settled(&mut since, asked, std::time::Instant::now(), settle_time())
+        };
+        if held {
+            return;
+        }
         if let Some(why) = read_state().and_then(|s| unsteady(&s)) {
             waits(asked, why);
             return;
@@ -747,13 +907,14 @@ pub(crate) fn upscaler() -> u32 {
 /// FSR and DittoSR, the version running; `None` for the title's own.
 pub(crate) fn panel_name() -> Option<String> {
     let with = |name: &str, library| match crate::fsr::running_version(library) {
-        Some(v) => format!("{name} {v}"),
+        Some(v) => format!("{name} {}", crate::fsr::shown_version(library, v)),
         None => name.to_owned(),
     };
     match upscaler() {
         DLSS => Some("DLSS".to_owned()),
         FSR => Some(with("FSR", crate::ffx::Library::Amd)),
         DITTO => Some(with("DittoSR", crate::ffx::Library::Ditto)),
+        XESS => Some(crate::xess::version().map_or_else(|| "XeSS".to_owned(), |v| format!("XeSS {v}"))),
         _ => None,
     }
 }
@@ -808,9 +969,10 @@ pub fn answers() -> bool {
 /// `height`: the scale taken, held to what the title's lighting reaches
 /// ([`held_scale`]), applied to the output ([`size_at`]).
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let asked = f64::from(f32::from_bits(taken() as u32));
+    let taken = taken();
+    let asked = f64::from(f32::from_bits(taken as u32));
     let scale = held_scale(width, height, asked);
-    let size = size_at(width, height, scale);
+    let size = if upscaler_of(taken) == XESS { size_up_to(width, height, scale) } else { size_at(width, height, scale) };
     if scale < asked {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -851,6 +1013,14 @@ fn size_at(width: i32, height: i32, scale: f64) -> (i32, i32) {
     (side(width), side(height))
 }
 
+/// [`size_at`] for XeSS, which takes no side under a third of the output's:
+/// a side the nearest grid line puts under it goes to the first line past it.
+fn size_up_to(width: i32, height: i32, scale: f64) -> (i32, i32) {
+    let (w, h) = size_at(width, height, scale);
+    let least = |output: i32| ((output + 3 * GRID - 1) / (3 * GRID) * GRID).min(output / GRID * GRID).max(GRID);
+    (w.max(least(width)).min(width.max(1)), h.max(least(height)).min(height.max(1)))
+}
+
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
 const FFX_OK: u32 = 0;
 const FFX_ERROR: u32 = 1;
@@ -881,6 +1051,10 @@ const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
 /// by default on RTX 20/30, whose tensor cores have no FP8 math: there K runs
 /// faster than M.
 const PRESET_K: u32 = 11;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_L`: the transformer model NVIDIA made
+/// for Ultra Performance, asked there by default on RTX 40/50
+/// ([`mode_preset`]).
+const PRESET_L: u32 = 12;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the second transformer model, asked
 /// by default from Ada on (FP8 tensor math starts there) and on any adapter
 /// the architecture check does not place.
@@ -888,8 +1062,106 @@ const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_Result_Success`.
 const NGX_SUCCESS: u32 = 1;
-/// Consecutive DLSS-RR frames required before releasing an idle DLSS-SR feature.
+/// Consecutive DLSS-RR frames required before releasing an idle DLSS-SR feature, with the
+/// back-off off ([`sr_backoff_on`]).
 const SR_RELEASE_HYSTERESIS: u32 = 60;
+
+/// With the back-off ([`sr_backoff_on`]): the RR frames in a row before the idle SR feature
+/// is let go, by how many times it was made again after such a release (the last for every
+/// later one). Each making of SR in a run of ray reconstruction is a frame that waits for it,
+/// and a run that keeps falling back to SR for a frame made it again each time.
+const SR_IDLE_GRACE: [u32; 3] = [180, 600, 1800];
+/// Made again this many times within [`SR_REMADE_WINDOW`] after idle releases: the SR feature
+/// is kept from then on, while the card's use is under the layer's target.
+const SR_REMADE_TO_KEEP: usize = 3;
+const SR_REMADE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `CLANCY_DLSS_SR_BACKOFF` (read once): on unless `0`, `off`, `false` or `no`. On, the idle
+/// SR feature waits [`SR_IDLE_GRACE`] frames of ray reconstruction before it goes, longer
+/// after each time it had to be made again, and is kept once made again
+/// [`SR_REMADE_TO_KEEP`] times in a minute ([`SrBackoff`]); off, it goes after
+/// [`SR_RELEASE_HYSTERESIS`] frames, as before. The picture is the same either way.
+fn sr_backoff_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = sr_backoff_asked(std::env::var("CLANCY_DLSS_SR_BACKOFF").ok().as_deref());
+        tracing::info!(
+            on,
+            "DLSS: back-off for letting go of the idle Super Resolution under Ray Reconstruction \
+             (CLANCY_DLSS_SR_BACKOFF)"
+        );
+        on
+    })
+}
+
+fn sr_backoff_asked(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// When the SR feature idle under ray reconstruction goes ([`SR_IDLE_GRACE`]).
+#[derive(Debug)]
+struct SrBackoff {
+    /// The back-off is on ([`sr_backoff_on`]); off, [`SR_RELEASE_HYSTERESIS`] alone.
+    on: bool,
+    /// Which grace holds: how many times SR was made again after an idle release (at most the
+    /// last).
+    step: usize,
+    /// SR was let go idle and not made since.
+    released: bool,
+    /// When SR was made again after idle releases, within the last [`SR_REMADE_WINDOW`].
+    remade: std::collections::VecDeque<std::time::Instant>,
+    /// Made again [`SR_REMADE_TO_KEEP`] times within the window: kept from then on.
+    kept: bool,
+}
+
+/// What a making of SR did to the back-off ([`SrBackoff::made`]).
+#[derive(Debug, PartialEq, Eq)]
+enum SrRemade {
+    /// The next grace, in frames.
+    Longer(u32),
+    /// Kept from now on.
+    Kept,
+}
+
+impl SrBackoff {
+    const fn new(on: bool) -> Self {
+        Self { on, step: 0, released: false, remade: std::collections::VecDeque::new(), kept: false }
+    }
+
+    /// The RR frames in a row the idle SR waits for now.
+    fn grace(&self) -> u32 {
+        if self.on { SR_IDLE_GRACE[self.step.min(SR_IDLE_GRACE.len() - 1)] } else { SR_RELEASE_HYSTERESIS }
+    }
+
+    /// Whether the idle SR goes after `streak` RR frames in a row. With the card's use at the
+    /// layer's target or past it (`card_tight`), after [`SR_RELEASE_HYSTERESIS`] frames as
+    /// before, kept or in a long grace: it never holds memory the textures are short of.
+    fn goes(&self, streak: u32, card_tight: bool) -> bool {
+        if card_tight { streak >= SR_RELEASE_HYSTERESIS } else { streak >= self.grace() && !self.kept }
+    }
+
+    /// The idle SR went.
+    fn let_go(&mut self) {
+        self.released = true;
+    }
+
+    /// SR was made at `now`: after an idle release, the grace steps up, and SR is kept once
+    /// made again [`SR_REMADE_TO_KEEP`] times within [`SR_REMADE_WINDOW`]. `None` for a first
+    /// making, a making after any other release, or with the back-off off.
+    fn made(&mut self, now: std::time::Instant) -> Option<SrRemade> {
+        if !std::mem::take(&mut self.released) || !self.on || self.kept {
+            return None;
+        }
+        self.step = (self.step + 1).min(SR_IDLE_GRACE.len() - 1);
+        self.remade.retain(|&at| now.saturating_duration_since(at) <= SR_REMADE_WINDOW);
+        self.remade.push_back(now);
+        if self.remade.len() >= SR_REMADE_TO_KEEP {
+            self.kept = true;
+            return Some(SrRemade::Kept);
+        }
+        Some(SrRemade::Longer(self.grace()))
+    }
+}
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -1268,6 +1540,9 @@ pub(crate) struct Ngx {
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
     preset: u32,
+    /// Ultra Performance asks [`PRESET_L`] in place of `preset`
+    /// ([`ultra_performance_l`]).
+    ultra_performance_l: bool,
     negate_jitter: bool,
 }
 
@@ -1336,7 +1611,7 @@ pub(crate) fn init_ngx_for_test(
         return Err(format!("NGX init failed ({}; core {core})", result_text(rc)));
     }
     let layout = probe(allocate, destroy).ok_or("NGX parameter layout probe failed")?;
-    Ok(Ngx { capability, allocate, destroy, create, evaluate, release, layout, preset: PRESET_M, negate_jitter: false })
+    Ok(Ngx { capability, allocate, destroy, create, evaluate, release, layout, preset: PRESET_M, ultra_performance_l: false, negate_jitter: false })
 }
 
 /// A UTF-16 string, terminated.
@@ -1487,6 +1762,22 @@ fn default_preset(arch: crate::mfg::Arch) -> u32 {
         Arch::AmpereTuring => PRESET_K,
         Arch::Ada | Arch::Blackwell | Arch::Other => PRESET_M,
     }
+}
+
+/// Whether Ultra Performance asks preset L: on RTX 40/50 (FP8 tensor math,
+/// which L is made for), when `CLANCY_DLSS_PRESET` names no preset and
+/// `CLANCY_DLSS_ULTRA_PERFORMANCE_L` is not off.
+fn ultra_performance_l(arch: crate::mfg::Arch, named: bool, value: Option<&str>) -> bool {
+    use crate::mfg::Arch;
+    matches!(arch, Arch::Ada | Arch::Blackwell)
+        && !named
+        && !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// The preset asked of NGX for a perf-quality value: L for Ultra
+/// Performance (3) when [`ultra_performance_l`], else `preset`.
+fn mode_preset(preset: u32, ultra_performance_l: bool, quality: i32) -> u32 {
+    if ultra_performance_l && quality == 3 { PRESET_L } else { preset }
 }
 
 /// The preset asked (`CLANCY_DLSS_PRESET`: a letter or the number), else
@@ -1658,6 +1949,8 @@ pub fn prepare() -> Result<String, String> {
         (false, crate::mfg::Arch::AmpereTuring) => "default for RTX 20/30",
         (false, _) => "default",
     };
+    let ultra_performance_l =
+        ultra_performance_l(arch, named, std::env::var("CLANCY_DLSS_ULTRA_PERFORMANCE_L").ok().as_deref());
     let negate_jitter = parse_negate_jitter(std::env::var("CLANCY_DLSS_JITTER").ok().as_deref());
     let _ = NGX.set(Ngx {
         capability: get_capability,
@@ -1668,13 +1961,15 @@ pub fn prepare() -> Result<String, String> {
         release,
         layout,
         preset,
+        ultra_performance_l,
         negate_jitter,
     });
     let _ = crate::dlssd::prepare();
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {} ({source}), parameter maps with {}{}",
+        "NGX core {core}, model folder {}, preset {} ({source}){}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
+        if ultra_performance_l { ", L in Ultra Performance (CLANCY_DLSS_ULTRA_PERFORMANCE_L)" } else { "" },
         layout.name,
         if negate_jitter { ", jitter negated (CLANCY_DLSS_JITTER=negate)" } else { "" }
     ))
@@ -1847,6 +2142,10 @@ struct Context {
     sr_has_feature: AtomicBool,
     /// Consecutive successful DLSS-RR evaluations (hysteresis before releasing idle SR).
     rr_streak: AtomicU32,
+    /// When the idle SR feature goes under RR (`CLANCY_DLSS_SR_BACKOFF`).
+    sr_backoff: Mutex<SrBackoff>,
+    /// For XeSS: its context, made at the first dispatch ([`crate::xess`]).
+    xess: crate::xess::Side,
 }
 
 /// Changes of upscaler made while the title ran, without its frame reset
@@ -2051,8 +2350,26 @@ pub unsafe extern "system" fn create_context(context: *mut *mut c_void, desc: *c
     }
     let upscaler = match upscaler_of(taken()) {
         OWN => [DLSS, FSR, DITTO].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
+        // XeSS refused by the card or driver (said once, and in the menu): the maker's upscaler, which the title
+        // is answered with from its next frame reset on ([`resolve`]).
+        XESS if !crate::xess::probe() => xess_refused_to(),
         u => u,
     };
+    if upscaler == OWN {
+        // The maker's upscaler is the title's own (GTX, Intel): no context of the layer's. The title's queries
+        // are answered as FSR's, its dispatches leave the output as it is, until its frame reset (asked for at
+        // its next frame) takes its own path again.
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                "upscaler: XeSS refused on this card, whose maker's upscaler is the title's own; no upscaler of the \
+                 layer's until the title's frame reset (said once)"
+            );
+        }
+        // SAFETY: the title's slot for the context.
+        unsafe { context.write(std::ptr::null_mut()) };
+        return FFX_ERROR;
+    }
     let made = crate::fsr::made_of(desc);
     let (fsr, code) = match upscaler {
         FSR | DITTO => {
@@ -2079,6 +2396,8 @@ pub unsafe extern "system" fn create_context(context: *mut *mut c_void, desc: *c
         rr_has_state: AtomicBool::new(false),
         sr_has_feature: AtomicBool::new(false),
         rr_streak: AtomicU32::new(0),
+        sr_backoff: Mutex::new(SrBackoff::new(sr_backoff_on())),
+        xess: crate::xess::Side::default(),
     };
     tracing::info!(
         upscaler = name(upscaler),
@@ -2282,6 +2601,7 @@ fn make_feature(
     }
     let map = Map { params, layout: ngx.layout };
     let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
+    let preset = mode_preset(ngx.preset, ngx.ultra_performance_l, quality);
     let flags = dlss_create_flags(ctx.flags, auto_exposure);
     map.set_u32(c"CreationNodeMask", 1);
     map.set_u32(c"VisibilityNodeMask", 1);
@@ -2301,7 +2621,7 @@ fn make_feature(
         c"DLSS.Hint.Render.Preset.UltraPerformance",
         c"DLSS.Hint.Render.Preset.UltraQuality",
     ] {
-        map.set_u32(hint, ngx.preset);
+        map.set_u32(hint, preset);
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -2327,7 +2647,7 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = preset_name(preset),
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
@@ -2485,6 +2805,7 @@ fn try_eval_rr(
     gb_targets: Option<crate::gbuffer::FrameTargets>,
     color: &ID3D12Resource,
     depth: &ID3D12Resource,
+    title_depth: crate::object::This,
     vectors: &ID3D12Resource,
     exposure: Option<&ID3D12Resource>,
     title_reactive: Option<&ID3D12Resource>,
@@ -2501,6 +2822,8 @@ fn try_eval_rr(
     dispatch: u64,
     auto_exposure: bool,
 ) -> Option<bool> {
+    // Asked before anything can fail: the water this upscaling leaves is not the next one's.
+    let water = crate::gbuffer::water::take(render, ctx.flags & FFX_DEPTH_INVERTED != 0, title_depth, depth);
     let Some(targets) = gb_targets else {
         ctx.rr_streak.store(0, Relaxed);
         crate::dlssd::note_fallback("no matching G-buffer MRT pass this frame");
@@ -2533,6 +2856,7 @@ fn try_eval_rr(
         camera.map(|(_, _, basis)| basis),
         reactive_color_src,
         hit_held,
+        water,
     ) else {
         ctx.rr_streak.store(0, Relaxed);
         crate::dlssd::note_fallback("G-buffer unpack pass failed");
@@ -2630,13 +2954,19 @@ fn try_eval_rr(
         Ok(()) => {
             ctx.rr_history.evaluated(dispatch, NGX_SUCCESS, now_us);
             ctx.last_was_rr.store(true, Relaxed);
-            // VRAM hygiene with hysteresis: release any idle DLSS-SR feature only after
-            // `SR_RELEASE_HYSTERESIS` consecutive RR successes so transient G-buffer misses
+            // VRAM hygiene with hysteresis: release any idle DLSS-SR feature only after its
+            // grace of consecutive RR successes (`SrBackoff`) so transient G-buffer misses
             // never thrash SR/RR creation.
             let streak = ctx.rr_streak.fetch_add(1, Relaxed).saturating_add(1);
-            if streak >= SR_RELEASE_HYSTERESIS && ctx.sr_has_feature.swap(false, Relaxed) {
-                let idle_sr = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).take();
-                drop(idle_sr);
+            if ctx.sr_has_feature.load(Relaxed) {
+                let card_tight = crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
+                let mut backoff = ctx.sr_backoff.lock().unwrap_or_else(|e| e.into_inner());
+                if backoff.goes(streak, card_tight) && ctx.sr_has_feature.swap(false, Relaxed) {
+                    backoff.let_go();
+                    drop(backoff);
+                    let idle_sr = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    drop(idle_sr);
+                }
             }
             let reactive_src = if title_reactive.is_some() {
                 "title"
@@ -2666,6 +2996,37 @@ fn try_eval_rr(
 /// What the card's time in the feature's making and evaluation goes under
 /// (`crate::cardzones`).
 pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
+
+/// The frame (`crate::frame::current`) of the last evaluation of ray
+/// reconstruction's (0: none yet).
+static RR_LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// Frames after one of ray reconstruction's in which a frame of super
+/// resolution's still counts as inside its run ([`sharpens`]): about a
+/// second at 60 frames a second.
+const RR_RUN_FRAMES: u64 = 60;
+
+/// `CLANCY_DLSS_RR_SHARPEN`: whether the sharpening runs after ray
+/// reconstruction too (unset or `1`, as before); `0` leaves its frames, and
+/// a frame of super resolution's inside its run, unsharpened (NVIDIA asks
+/// for no sharpening with it).
+fn rr_sharpened() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| rr_sharpened_by(std::env::var("CLANCY_DLSS_RR_SHARPEN").ok().as_deref()))
+}
+
+fn rr_sharpened_by(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether the sharpening runs after this frame's upscaling: always where
+/// ray reconstruction is sharpened (`rr_sharpened`); else not on its frames
+/// (`rr_frame`), nor on one of super resolution's within [`RR_RUN_FRAMES`]
+/// of its last (`since_rr`, None while it is not asked for), so the picture
+/// does not pulse when a frame falls back.
+fn sharpens(rr_sharpened: bool, rr_frame: bool, since_rr: Option<u64>) -> bool {
+    rr_sharpened || !(rr_frame || since_rr.is_some_and(|n| n <= RR_RUN_FRAMES))
+}
 
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
@@ -2704,7 +3065,7 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
         resource(0x138),
     );
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
-    if fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
+    if fsr.is_none() && ctx.upscaler.load(Relaxed) == DLSS && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
     }
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
@@ -2758,6 +3119,32 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
     );
     if let Some(fsr) = &fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+    }
+    if ctx.upscaler.load(Relaxed) == XESS {
+        let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
+        if !sizes_usable(render, upscale) {
+            SKIPPED.fetch_add(1, Relaxed);
+            refuse_sizes("XeSS", render, upscale);
+            return FFX_PARAMETER;
+        }
+        let asked = crate::xess::Asked {
+            flags: ctx.flags,
+            color,
+            depth,
+            vectors,
+            exposure,
+            output: out,
+            jitter,
+            vectors_scale: scale,
+            render,
+            upscale,
+            pre_exposure,
+            reset,
+            planes: [read(desc, 0x19C), read(desc, 0x1A0)],
+            fov: read(desc, 0x1A4),
+            dispatch,
+        };
+        return crate::xess::dispatch(&ctx.xess, &asked, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
@@ -2834,6 +3221,7 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
                 gb_targets,
                 color_res,
                 depth_res,
+                title_depth,
                 vectors_res,
                 exposure_res,
                 reactive_res,
@@ -2856,7 +3244,12 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
                 EVALUATED.fetch_add(1, Relaxed);
                 RESETS.fetch_add(u64::from(rr_reset), Relaxed);
                 code = FFX_OK;
-                crate::sharpen::record(list, state, out_res.as_raw(), ctx.flags & FFX_HDR != 0);
+                RR_LAST_FRAME.store(crate::frame::current(), Relaxed);
+                // Ray reconstruction denoises the reflections itself, with a history of its own.
+                crate::stabilise::skipped();
+                if sharpens(rr_sharpened(), true, None) {
+                    crate::sharpen::record(list, state, out_res.as_raw(), ctx.flags & FFX_HDR != 0);
+                }
                 crate::dlssfg::dispatched(
                     list,
                     title_list,
@@ -2922,6 +3315,23 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
                 *refused = made.is_none().then_some(asked);
                 let feature = made.map(Arc::new);
                 ctx.sr_has_feature.store(feature.is_some(), Relaxed);
+                if feature.is_some() {
+                    let remade = ctx.sr_backoff.lock().unwrap_or_else(|e| e.into_inner()).made(std::time::Instant::now());
+                    match remade {
+                        Some(SrRemade::Kept) => tracing::info!(
+                            times = SR_REMADE_TO_KEEP,
+                            within_s = SR_REMADE_WINDOW.as_secs(),
+                            "DLSS: Super Resolution was made again after idle releases under Ray Reconstruction too \
+                             often: it is kept from now on while the card's memory allows (CLANCY_DLSS_SR_BACKOFF)"
+                        ),
+                        Some(SrRemade::Longer(grace)) => tracing::debug!(
+                            grace_frames = grace,
+                            "DLSS: Super Resolution made again after an idle release: the next waits longer \
+                             (CLANCY_DLSS_SR_BACKOFF)"
+                        ),
+                        None => {}
+                    }
+                }
                 let old = std::mem::replace(&mut *slot, feature.clone());
                 (feature, old)
             }
@@ -2997,7 +3407,25 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            crate::stabilise::record(
+                list,
+                state,
+                &crate::stabilise::Frame {
+                    output: out,
+                    vectors,
+                    render,
+                    upscale,
+                    vectors_scale: scale,
+                    vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                    vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                    hdr: ctx.flags & FFX_HDR != 0,
+                    reset,
+                },
+            );
+            let since_rr = crate::dlssd::active().then(|| crate::frame::current().saturating_sub(RR_LAST_FRAME.load(Relaxed)));
+            if sharpens(rr_sharpened(), false, since_rr) {
+                crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(
@@ -3039,8 +3467,43 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
 
 #[cfg(test)]
 mod tests {
-    use super::{GRID, History, MAX_TILES, default_preset, feature_render_size, held_scale, parse_negate_jitter, parse_preset, size_at};
+    use super::{
+        GRID, History, MAX_TILES, default_preset, feature_render_size, held_scale, mode_preset, parse_negate_jitter,
+        parse_preset, perf_quality, size_at, ultra_performance_l,
+    };
     use crate::mfg::Arch;
+
+    #[test]
+    fn a_walk_through_the_modes_asks_for_one_reset() {
+        use super::settled;
+        use std::time::{Duration, Instant};
+        let settle = Duration::from_millis(1200);
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut since = None;
+        assert!(!settled(&mut since, 2, at(0), settle));
+        assert!(!settled(&mut since, 2, at(1100), settle));
+        // The next step before the first one settled: only it is asked for.
+        assert!(!settled(&mut since, 3, at(1150), settle));
+        assert!(!settled(&mut since, 3, at(2300), settle));
+        assert!(settled(&mut since, 3, at(2350), settle));
+        assert!(settled(&mut since, 3, at(2400), settle), "until the reset has taken it");
+        // No wait asked: at once, as before.
+        let mut since = None;
+        assert!(settled(&mut since, 4, at(0), Duration::ZERO));
+    }
+
+    #[test]
+    fn the_settle_time_reads_whole_milliseconds() {
+        use super::{SETTLE_DEFAULT_MS, settle_ms};
+        assert_eq!(settle_ms(None), SETTLE_DEFAULT_MS);
+        assert_eq!(settle_ms(Some("0")), 0);
+        assert_eq!(settle_ms(Some(" 800 ")), 800);
+        assert_eq!(settle_ms(Some("99999")), 10_000);
+        for other in ["", "x", "-5", "1.5"] {
+            assert_eq!(settle_ms(Some(other)), SETTLE_DEFAULT_MS, "{other:?}");
+        }
+    }
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -3226,6 +3689,27 @@ mod tests {
     }
 
     #[test]
+    fn ultra_performance_asks_l_on_rtx_40_and_50_only_by_default() {
+        for arch in [Arch::Ada, Arch::Blackwell] {
+            assert!(ultra_performance_l(arch, false, None), "{arch:?}");
+            assert!(ultra_performance_l(arch, false, Some("1")), "{arch:?}");
+            assert!(!ultra_performance_l(arch, true, None), "{arch:?}: a named preset holds in every mode");
+            for off in ["0", " off ", "FALSE", "no"] {
+                assert!(!ultra_performance_l(arch, false, Some(off)), "{arch:?} {off:?}");
+            }
+        }
+        for arch in [Arch::AmpereTuring, Arch::Other] {
+            assert!(!ultra_performance_l(arch, false, None), "{arch:?}");
+        }
+        let m = default_preset(Arch::Ada);
+        // Ultra Performance's ratio (1/3) asks L; every other mode the preset.
+        for (ratio, want) in [(1.0, m), (2.0 / 3.0, m), (0.58, m), (0.5, m), (1.0 / 3.0, 12)] {
+            assert_eq!(mode_preset(m, true, perf_quality(ratio)), want, "{ratio}");
+            assert_eq!(mode_preset(m, false, perf_quality(ratio)), m, "{ratio} with the switch off");
+        }
+    }
+
+    #[test]
     fn an_asked_preset_wins_over_the_architecture_default() {
         let k = default_preset(Arch::AmpereTuring);
         assert_eq!(parse_preset(Some("M"), k), Ok(13));
@@ -3280,14 +3764,41 @@ pub(crate) fn report(frames: f64) {
         LIVE_CHANGES.load(Relaxed),
         FOLLOWED.load(Relaxed),
     );
+    if let Some(xess) = crate::xess::report() {
+        tracing::debug!("  upscaler: {xess}");
+    }
 }
 
 #[cfg(test)]
 mod live_change_tests {
     use super::{
         DITTO, DLSS, FSR, Live, NOT_TAKEN, OWN, PLAY_GAP_MS, PLAY_SETTLE_MS, TitleState, UPSCALER_SHIFT, Unsteady,
-        in_place, in_play, parse_live, unsteady,
+        amd_hold_asked, in_place, in_play, parse_live, unsteady,
     };
+
+    /// `CLANCY_AMD_UPSCALER_AT_START` is on unless an off word says otherwise.
+    #[test]
+    fn the_amd_hold_is_on_unless_said_off() {
+        let at = |v: &str| amd_hold_asked(Some(std::ffi::OsStr::new(v)));
+        assert!(amd_hold_asked(None));
+        for on in ["", "1", "on", " YES ", "true", "what"] {
+            assert!(at(on), "{on:?}");
+        }
+        for off in ["0", "off", " Off ", "false", "no"] {
+            assert!(!at(off), "{off:?}");
+        }
+    }
+
+    /// FSR and DittoSR at the same scale still change in place, so the AMD hold leaves them live;
+    /// a change of scale, or to or from the title's own or XeSS, takes the reset the hold defers.
+    #[test]
+    fn the_amd_hold_leaves_fsr_and_dittosr_live() {
+        let at = |u: u32, scale: f32| u64::from(scale.to_bits()) | u64::from(u) << UPSCALER_SHIFT;
+        assert!(in_place(at(FSR, 0.5), at(DITTO, 0.5)));
+        assert!(!in_place(at(FSR, 0.5), at(FSR, 2.0 / 3.0)), "the mode");
+        assert!(!in_place(at(FSR, 0.5), at(OWN, 0.5)), "to the title's own");
+        assert!(!in_place(at(FSR, 0.5), at(super::XESS, 0.5)), "to XeSS");
+    }
 
     #[test]
     fn every_change_is_live_by_default_the_upscalers_alone_or_none_when_asked() {
@@ -3474,5 +3985,126 @@ mod reactive_mask_tests {
                 assert_eq!(trace.into_inner(), expected);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod rr_sharpen_tests {
+    use super::{RR_RUN_FRAMES, rr_sharpened_by, sharpens};
+
+    /// The idle SR's grace under RR: 180 frames, then 600 and 1,800 after each time it was
+    /// made again; kept once made again three times within a minute, but let go then too
+    /// while the card is at its target; off, 60 frames always and never kept.
+    #[test]
+    fn idle_sr_waits_longer_each_time_it_is_made_again() {
+        use super::{SR_RELEASE_HYSTERESIS, SrBackoff, SrRemade, sr_backoff_asked};
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut b = SrBackoff::new(true);
+        // A first making, with no release before it: nothing changes.
+        assert_eq!(b.made(t0), None);
+        assert_eq!(b.grace(), 180);
+        assert!(!b.goes(179, false));
+        assert!(b.goes(180, false));
+        b.let_go();
+        assert_eq!(b.made(t0 + Duration::from_secs(5)), Some(SrRemade::Longer(600)));
+        // Made again with no idle release between (a change of size): no step.
+        assert_eq!(b.made(t0 + Duration::from_secs(6)), None);
+        assert!(!b.goes(599, false));
+        b.let_go();
+        assert_eq!(b.made(t0 + Duration::from_secs(20)), Some(SrRemade::Longer(1800)));
+        b.let_go();
+        assert_eq!(b.made(t0 + Duration::from_secs(50)), Some(SrRemade::Kept));
+        assert!(!b.goes(u32::MAX, false));
+        // Kept, with the card at its target: after 60 frames, as before.
+        assert!(b.goes(SR_RELEASE_HYSTERESIS, true));
+        assert!(!b.goes(SR_RELEASE_HYSTERESIS - 1, true));
+        b.let_go();
+        assert_eq!(b.made(t0 + Duration::from_secs(51)), None);
+
+        // Three makings spread past the window: never kept, the grace stays at the last.
+        let mut b = SrBackoff::new(true);
+        for (k, s) in [0u64, 70, 140, 210].into_iter().enumerate() {
+            b.let_go();
+            let want = if k == 0 { SrRemade::Longer(600) } else { SrRemade::Longer(1800) };
+            assert_eq!(b.made(t0 + Duration::from_secs(s)), Some(want));
+        }
+        assert!(b.goes(1800, false));
+        // In the grace of 1,800, with the card at its target: after 60 frames.
+        assert!(!b.goes(SR_RELEASE_HYSTERESIS, false));
+        assert!(b.goes(SR_RELEASE_HYSTERESIS, true));
+        assert!(!b.goes(SR_RELEASE_HYSTERESIS - 1, true));
+
+        // Off: as before.
+        let mut b = SrBackoff::new(false);
+        for k in 0..5u64 {
+            assert_eq!(b.grace(), SR_RELEASE_HYSTERESIS);
+            b.let_go();
+            assert_eq!(b.made(t0 + Duration::from_secs(k)), None);
+        }
+        assert!(b.goes(SR_RELEASE_HYSTERESIS, false));
+
+        assert!(sr_backoff_asked(None));
+        assert!(sr_backoff_asked(Some("1")));
+        assert!(!sr_backoff_asked(Some(" Off ")));
+        assert!(!sr_backoff_asked(Some("0")));
+    }
+
+    #[test]
+    fn ray_reconstruction_is_sharpened_unless_the_key_says_no() {
+        assert!(rr_sharpened_by(None) && rr_sharpened_by(Some("1")) && rr_sharpened_by(Some("")));
+        assert!(!rr_sharpened_by(Some("0")) && !rr_sharpened_by(Some(" Off ")) && !rr_sharpened_by(Some("no")));
+    }
+
+    #[test]
+    fn with_the_key_off_no_frame_of_its_run_is_sharpened() {
+        // As before: every frame.
+        assert!(sharpens(true, true, None) && sharpens(true, false, Some(0)));
+        // Its frames, and a lone fallback inside its run, are not.
+        assert!(!sharpens(false, true, None));
+        assert!(!sharpens(false, false, Some(1)));
+        assert!(!sharpens(false, false, Some(RR_RUN_FRAMES)));
+        // Super resolution long after it, or with it not asked for, is.
+        assert!(sharpens(false, false, Some(RR_RUN_FRAMES + 1)));
+        assert!(sharpens(false, false, None));
+    }
+}
+
+#[cfg(test)]
+mod xess_size_tests {
+    use super::{size_at, size_up_to};
+
+    #[test]
+    fn xess_takes_its_render_sizes_up_to_the_next_grid_line() {
+        // Ultra performance at 2560x1440: the nearest line is 848, under a third (853.3); XeSS gets 864.
+        assert_eq!(size_at(2560, 1440, 0.333), (848, 480));
+        assert_eq!(size_up_to(2560, 1440, 0.333), (864, 480));
+        assert_eq!(size_up_to(1920, 1080, 0.333), (640, 368));
+        assert_eq!(size_up_to(3840, 2160, 0.333), (1280, 720));
+        // Every other mode as the other upscalers have it.
+        for (w, h) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+            for scale in [0.5, 0.58, 0.667, 0.77, 0.999, 1.0] {
+                assert_eq!(size_up_to(w, h, scale), size_at(w, h, scale), "{w}x{h} at {scale}");
+            }
+        }
+        // Never past the output.
+        assert_eq!(size_up_to(40, 20, 0.1), (16, 16));
+    }
+}
+
+#[cfg(test)]
+mod xess_refused_tests {
+    use super::{DLSS, FSR, OWN, maker_upscaler};
+
+    /// XeSS refused: the card's maker's upscaler where it is ready, else the title's own.
+    #[test]
+    fn a_refused_xess_goes_to_the_makers_upscaler_only() {
+        // (NVIDIA, AMD, DLSS ready, FSR ready)
+        assert_eq!(maker_upscaler(true, false, true, true), DLSS, "RTX");
+        assert_eq!(maker_upscaler(true, false, false, true), OWN, "GTX: never FSR on NVIDIA");
+        assert_eq!(maker_upscaler(false, true, false, true), FSR, "AMD");
+        assert_eq!(maker_upscaler(false, true, true, false), OWN, "AMD without FSR: never DLSS on AMD");
+        assert_eq!(maker_upscaler(false, false, true, true), OWN, "Intel or another maker");
+        assert_eq!(maker_upscaler(false, false, false, false), OWN, "no host yet");
     }
 }

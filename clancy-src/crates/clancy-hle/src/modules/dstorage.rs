@@ -18,8 +18,12 @@
 //!
 //! A BCPack request from a file is served from the decoded-result store
 //! when it holds the same request's bytes, and its decoded bytes are kept
-//! there when not ([`store`]); every other request is decoded.
-//! Diagnostics builds count the requests and their time ([`stats`]).
+//! there when not ([`store`]). A plain zlib request may be served from
+//! the bytes the same request decoded to a little earlier, kept in memory
+//! ([`inflate_cache`]); every other request is decoded.
+//! Diagnostics builds count the requests and their time ([`stats`]); every
+//! build counts their waits (`clancy_gpu::streamwait`). What is done while
+//! requests are late, on request: [`catchup`].
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -28,16 +32,18 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clancy_formats::bcpack::{self, Tables};
 use clancy_formats::bcpack_fast;
 use clancy_gpu::mips::Destination;
 
+mod catchup;
 mod destinations;
 mod inflate;
+mod inflate_cache;
 mod stats;
 mod store;
 
@@ -183,9 +189,11 @@ extern "system" fn create_status_array(
         "dstorage: status array"
     );
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
+    let hints = if catchup::policy().in_order { capacity } else { 0 };
+    let polled = (0..hints).map(|_| AtomicU64::new(0)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries },
+        StatusArray { entries, polled },
     );
     put(out, array)
 }
@@ -255,9 +263,25 @@ fn staging_override() -> Option<u64> {
     })
 }
 
+/// The least staging buffer for a PC with this much memory: with the
+/// console's 32 MiB a few large requests held back every other one while most
+/// workers slept. The console's on a PC of little or unknown memory.
+fn staging_floor(ram_gib: Option<u64>) -> u64 {
+    match ram_gib {
+        Some(20..) => 96 << 20,
+        Some(14..) => 64 << 20,
+        _ => STAGING,
+    }
+}
+
+/// The staging buffer where the title asked for `size`.
+fn staging_for(size: u64) -> u64 {
+    staging_override().unwrap_or_else(|| size.max(staging_floor(total_ram_gib())))
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = staging_override().unwrap_or_else(|| u64::from(size));
+    let effective = staging_for(u64::from(size));
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
@@ -298,6 +322,9 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: std::fs::File,
+    /// This open's number, of all opens of the run: what the decoded zlib
+    /// kept in memory knows the file by ([`inflate_cache`]).
+    open: u64,
     /// Handles the workers read through, reopened from `file` and given
     /// back after each read. A synchronous handle runs one read at a time,
     /// so workers sharing `file` would wait for each other's reads.
@@ -370,8 +397,10 @@ impl File {
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
         let side_by_side = seeks == Some(false) && side_by_side_reads();
         let path = path_of(&file);
+        static OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         File {
             file,
+            open: OPENS.fetch_add(1, Ordering::Relaxed),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(!side_by_side),
             id,
@@ -515,6 +544,16 @@ static FILE_VTABLE: Methods<8> = Methods([
 
 struct StatusArray {
     entries: Box<[AtomicI32]>,
+    /// When the title first found each pending entry pending, from
+    /// [`poll_clock`]; 0 before. Only a hint for the order of the requests
+    /// ([`Lanes::polled`]): empty where it is not asked for.
+    polled: Box<[AtomicU64]>,
+}
+
+/// Microseconds since the first call, from 1.
+fn poll_clock() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    1 + START.get_or_init(Instant::now).elapsed().as_micros() as u64
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -523,10 +562,26 @@ type Array = *mut Instance<StatusArray>;
 /// failure, or success.
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
-    let entries = &unsafe { &*this }.state.entries;
-    entries
+    let state = &unsafe { &*this }.state;
+    let result = state
+        .entries
         .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire));
+    if result == E_PENDING {
+        if let Some(polled) = state.polled.get(index as usize)
+            && polled.load(Ordering::Relaxed) == 0
+        {
+            polled.store(poll_clock(), Ordering::Relaxed);
+        }
+        // The title waits: late requests' workers are looked at.
+        catchup::look();
+        if catchup::call_for_help()
+            && let Some(scheduler) = scheduler()
+        {
+            scheduler.help.notify_one();
+        }
+    }
+    result
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -565,6 +620,9 @@ struct Scheduler {
     work: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
+    /// Requests pile up or are late: the helpers take some
+    /// ([`catchup::needs_help`]).
+    help: Condvar,
     /// Workers that started; zero when every spawn failed, so
     /// [`scheduler`] reports none instead of queueing work no worker runs.
     workers_started: AtomicUsize,
@@ -579,6 +637,14 @@ const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
+/// A plain file read up to this holds no staging: each worker has one bounce
+/// buffer of it at most, kept from one request to the next ([`kept`]).
+const PLAIN_FREE: u32 = 8 << 20;
+/// The class of the title's streaming queues, all real-time.
+const REALTIME: usize = 3;
+/// Starts in a row out of the real-time class's order ([`Lanes::polled`]) at
+/// most, so that its oldest read always moves.
+const MOST_AHEAD: usize = 3;
 
 #[derive(Clone, Copy)]
 struct BlockedWinner {
@@ -606,6 +672,21 @@ struct Lanes {
     clock: [u64; PRIORITY_CLASSES],
     now: u64,
     lane_now: [u64; PRIORITY_CLASSES],
+    /// Submitted reads no worker has taken, over every lane.
+    waiting: usize,
+    /// Since when requests wait for staging space alone, no worker having
+    /// started one since.
+    held_since: Option<Instant>,
+    /// The real-time class in the order of its Submits
+    /// (`CLANCY_DSTORAGE_IN_ORDER`, [`Lanes::polled`]), and the starts out of
+    /// that order in a row.
+    in_order: bool,
+    ahead_of_order: usize,
+    /// The least bytes to a status entry go first (`CLANCY_DSTORAGE_URGENT`,
+    /// [`catchup`]), and the reads started so in each class: each class's
+    /// every [`catchup::OLDEST_EVERY`]th takes its oldest read.
+    urgent: bool,
+    turns: [u64; PRIORITY_CLASSES],
 }
 
 /// A queue's requests in the scheduler.
@@ -621,6 +702,10 @@ struct Lane {
     /// entries not written, reads running, and failures not yet reported.
     reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
+    /// Bytes of the reads not started before each status entry that has
+    /// any, by its sequence number; and of those after the last one.
+    batches: VecDeque<(u64, u64)>,
+    loose: u64,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
     running: BTreeMap<u64, Option<(usize, usize)>>,
@@ -667,8 +752,8 @@ fn total_ram_gib() -> Option<u64> {
 ///
 /// Unset `CLANCY_DSTORAGE_WORKERS` shares system RAM with concurrent host
 /// D3D12 pipeline compilation (~400–600 MiB working set per compile worker,
-/// capped by the same tiers) and DirectStorage staging (`STAGING` = 32 MiB
-/// default, plus per-worker decode allocations and thread stacks). Bounding
+/// capped by the same tiers) and DirectStorage staging ([`staging_floor`],
+/// plus per-worker decode allocations and thread stacks). Bounding
 /// default decompression workers to `memory_cap(ram_gib)` (4 at <=16 GiB,
 /// 6 at <=24 GiB, 12 at <=32 GiB, 16 at <=64 GiB, 24 above, 8 if unknown;
 /// `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down, so 16/24/32/64 GiB
@@ -739,15 +824,22 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: staging_override().unwrap_or(STAGING),
+                    staging: staging_for(STAGING),
                     starved: false,
                     blocked: None,
                     clock: [0; PRIORITY_CLASSES],
                     now: 0,
                     lane_now: [0; PRIORITY_CLASSES],
+                    waiting: 0,
+                    held_since: None,
+                    urgent: catchup::policy().urgent,
+                    in_order: catchup::policy().in_order,
+                    ahead_of_order: 0,
+                    turns: [0; PRIORITY_CLASSES],
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
+                help: Condvar::new(),
                 workers_started: AtomicUsize::new(0),
             })
         })
@@ -764,15 +856,24 @@ fn scheduler() -> Option<&'static Scheduler> {
             .map(|n| n.clamp(1, 64))
             .unwrap_or(default_workers);
         let started = (0..workers)
-            .filter(|i| {
+            .filter(|&i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || work(scheduler, i, false))
                     .is_ok()
             })
             .count();
         scheduler.workers_started.store(started, Ordering::Release);
-        tracing::debug!(workers = started, "dstorage: workers");
+        let helpers = (0..catchup::policy().helpers)
+            .filter(|i| {
+                let slot = workers + i;
+                std::thread::Builder::new()
+                    .name(format!("dstorage helper {i}"))
+                    .spawn(move || work(scheduler, slot, true))
+                    .is_ok()
+            })
+            .count();
+        tracing::info!(workers = started, helpers, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         clancy_gpu::on_report(stats::report);
     });
@@ -788,6 +889,19 @@ fn available(scheduler: &'static Scheduler) -> Option<&'static Scheduler> {
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wakes the helpers where they are needed: one, or all (`every`).
+    fn call_help(&self, lanes: &Lanes, every: bool) {
+        if catchup::policy().helpers == 0 || !self.needs_help(lanes) {
+            return;
+        }
+        if every { self.help.notify_all() } else { self.help.notify_one() }
+    }
+
+    fn needs_help(&self, lanes: &Lanes) -> bool {
+        let age = lanes.oldest_waiting().map(|s| s.elapsed());
+        catchup::needs_help(lanes.waiting, age, self.workers_started.load(Ordering::Relaxed))
     }
 }
 
@@ -814,8 +928,12 @@ fn depth_now() -> (usize, usize) {
 /// normal: the title's threads keep theirs over the reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorkerPriority {
-    /// Below normal, the default: the reads take the time the title's
-    /// threads leave.
+    /// Below normal where a worker computes (inflates, unpacks, detiles) and
+    /// holds nothing, normal elsewhere ([`clancy_gpu::heavy`]), the default:
+    /// a worker the title's threads stop holds no lock they ask for.
+    Computing,
+    /// Below normal throughout: the reads take the time the title's threads
+    /// leave.
     Below,
     /// Normal, as the title's own threads: on a processor of few cores a
     /// read the title waits for (a line of dialogue, a message on screen)
@@ -835,23 +953,25 @@ fn worker_priority() -> WorkerPriority {
 }
 
 /// [`worker_priority`] for `value`: `normal` (or `0`, Windows' number for
-/// it), `below` (or `-1`); unset, empty or another word (warned of): normal on
+/// it), `below` (or `-1`), `computing`; unset, empty or another word (warned of): normal on
 /// a small processor (`small`, 12 logical processors or fewer), where reads
 /// below normal waited behind the title's threads (a player's six-core PC:
 /// 120 to 165 ms a request; the A/B on six cores showed no frame-rate cost),
-/// below normal on a larger one, as before.
+/// below normal in its computing on a larger one.
 fn worker_priority_for(value: Option<&std::ffi::OsStr>, small: bool) -> WorkerPriority {
-    const WORDS: [&str; 4] = ["normal", "0", "below", "-1"];
+    const WORDS: [&str; 5] = ["normal", "0", "below", "-1", "computing"];
     match clancy_core::switch::word_in("CLANCY_DSTORAGE_PRIORITY", value, &WORDS) {
         Some(w) if WORDS[..2].contains(&w) => WorkerPriority::Normal,
+        Some("computing") => WorkerPriority::Computing,
         Some(_) => WorkerPriority::Below,
         None if small => WorkerPriority::Normal,
-        None => WorkerPriority::Below,
+        None => WorkerPriority::Computing,
     }
 }
 
-/// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+/// A worker, the `slot`th: runs the next read of the most deserving queue.
+/// A `helper` ([`catchup`]) only while the others need it.
+fn work(scheduler: &'static Scheduler, slot: usize, helper: bool) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{
@@ -859,20 +979,37 @@ fn work(scheduler: &'static Scheduler) {
         };
         let priority = match worker_priority() {
             WorkerPriority::Below => THREAD_PRIORITY_BELOW_NORMAL,
-            WorkerPriority::Normal => THREAD_PRIORITY_NORMAL,
+            WorkerPriority::Normal | WorkerPriority::Computing => THREAD_PRIORITY_NORMAL,
         };
         // SAFETY: the pseudo-handle is valid for the current thread.
         unsafe {
             SetThreadPriority(GetCurrentThread(), priority);
         }
     }
+    if worker_priority() == WorkerPriority::Computing {
+        clancy_gpu::heavy::below();
+    }
+    catchup::enter(slot);
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
-            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+        let job = if helper && !scheduler.needs_help(&lanes) { None } else { lanes.start() };
+        let Some(mut job) = job else {
+            if helper && kept::any() {
+                // Its buffers are not held while it sleeps.
+                drop(lanes);
+                kept::clear();
+                lanes = scheduler.lock();
+                continue;
+            }
+            let signal = if helper { &scheduler.help } else { &scheduler.work };
+            lanes = signal.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
+        scheduler.call_help(&lanes, false);
         drop(lanes);
+        let queued = job.queued.elapsed();
+        catchup::runs(slot, Some(job.queued.at()));
+        catchup::look();
         stats::started(job.queued);
         // A request that panics fails (E_FAIL) and the worker goes on: a worker lost to it left
         // its job unfinished, and the lane waiting on that job waited for good.
@@ -901,12 +1038,28 @@ fn work(scheduler: &'static Scheduler) {
         // (`Lanes::finish`): a view the title writes after the status never
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
+        let mut land = Duration::ZERO;
         if let Some(into) = job.into.take() {
+            let landing = Stamp::now();
             clancy_gpu::mips::landed(into, result.is_ok());
+            land = landing.elapsed();
         }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
-        // Every build: counted with its time from its Submit, for the minute's line.
-        clancy_gpu::cardmem::storage_request_done(job.queued.elapsed(), result.is_ok());
+        let spent = stats::spent();
+        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed), &spent);
+        // Every build: counted with its time from its Submit, for the minute's lines.
+        let total = job.queued.elapsed();
+        clancy_gpu::cardmem::storage_request_done(total, result.is_ok());
+        clancy_gpu::streamwait::storage_done(&clancy_gpu::streamwait::StorageRequest {
+            total,
+            queued,
+            file_bytes: job.request.file_source().map_or(0, |_| u64::from(job.request.source_size)),
+            read: spent.of(Phase::Read),
+            inflate: spent.of(Phase::Inflate),
+            unpack: spent.of(Phase::Unpack),
+            write: spent.of(Phase::Write) + spent.of(Phase::Store),
+            land: land.as_nanos() as u64,
+        });
+        catchup::runs(slot, None);
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion.
         job.request.release_file();
@@ -916,17 +1069,37 @@ fn work(scheduler: &'static Scheduler) {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
+        catchup::look();
     }
 }
 
 impl Lanes {
+    /// When the oldest read no worker has taken was submitted: the first of
+    /// some lane, as a lane's are in the order of their Submits.
+    fn oldest_waiting(&self) -> Option<Stamp> {
+        self.lanes.values().filter_map(|l| l.reads.front()).map(|r| r.2).min_by_key(|s| s.at())
+    }
+
+    /// The reads waiting have changed: said to the counts and to the look for
+    /// late requests.
+    fn waiting_changed(&mut self) {
+        if self.waiting == 0 {
+            self.held_since = None;
+        }
+        clancy_gpu::streamwait::storage_waiting(self.waiting);
+        if catchup::policy() != catchup::Policy::default() {
+            catchup::waits(self.oldest_waiting().map(Stamp::at));
+        }
+    }
+
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any). If the winning lane's
     /// front request exceeds remaining staging, allows up to `MAX_HOL_BYPASS`
-    /// smaller front requests from other lanes to bypass, then pauses bypasses
-    /// until in-flight staging drains enough for the blocked winner (or
-    /// `staged == 0` for oversized requests).
+    /// smaller front requests from other lanes to bypass; after those the
+    /// next staging is the blocked winner's, whoever would win meanwhile,
+    /// and only requests that hold none go by until in-flight staging drains
+    /// enough for it (or `staged == 0` for oversized requests).
     fn start(&mut self) -> Option<Job> {
         if let Some(blocked) = self.blocked {
             let still_front = self
@@ -942,8 +1115,21 @@ impl Lanes {
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
-        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
-        let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
+        let urgent = self.urgent;
+        let turns = self.turns;
+        let oldest = |class: usize| turns[class] % catchup::OLDEST_EVERY == catchup::OLDEST_EVERY - 1;
+        // Within a class: the lane that has started the fewest bytes; on
+        // request, the one nearest its next status entry, or the oldest read.
+        let in_order = self.in_order;
+        let order = |l: &Lane| match (urgent, oldest(l.class)) {
+            _ if in_order && l.class == REALTIME => 0,
+            (false, _) => l.clock,
+            (true, false) => l.bytes_to_status(),
+            (true, true) => 0,
+        };
+        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, order(l), seq);
+        // What holds no staging never waits for any.
+        let fits = |bytes: u64| bytes == 0 || staged == 0 || staged.saturating_add(bytes) <= staging;
 
         let (_, winner_id, winner_seq, winner_staging) = self
             .lanes
@@ -953,58 +1139,80 @@ impl Lanes {
                 Some((key(l, *seq), id, *seq, staging_bytes(req)))
             })
             .min_by_key(|&(k, _, _, _)| k)?;
+        // A read passed as often as it may be is the winner until it starts:
+        // what goes by holding no staging moves the clocks and turns, and
+        // another winner's staging would keep it waiting for ever.
+        let passed = self.blocked.filter(|b| b.bypasses >= MAX_HOL_BYPASS);
+        let (winner_id, winner_seq, winner_staging) = passed
+            .and_then(|b| Some((b.lane, b.seq, staging_bytes(&self.lanes.get(&b.lane)?.reads.front()?.1))))
+            .unwrap_or((winner_id, winner_seq, winner_staging));
 
         let id = if fits(winner_staging) {
             if self.blocked.is_some_and(|b| b.seq == winner_seq) {
                 self.blocked = None;
             }
-            winner_id
+            // What the title asks after goes before the oldest, not for ever.
+            let ahead = (in_order && passed.is_none() && self.ahead_of_order < MOST_AHEAD).then(|| self.polled(winner_id, fits)).flatten();
+            // Another class's turn says nothing of this one's order.
+            if self.lanes.get(&winner_id).is_some_and(|l| l.class == REALTIME) {
+                self.ahead_of_order = if ahead.is_some() { self.ahead_of_order + 1 } else { 0 };
+            }
+            ahead.unwrap_or(winner_id)
         } else {
-            // Preserve accumulated bypasses if another blocked leader takes
-            // over while `staged > 0` so alternating leaders cannot starve.
+            // Only an older read takes the place of one blocked already, with
+            // its count: a newer one's start would clear it, and the older
+            // would be counted from nothing each time.
             let bypasses = self.blocked.map_or(0, |b| b.bypasses);
-            if self.blocked.is_none_or(|b| b.seq != winner_seq) {
+            if self.blocked.is_none_or(|b| winner_seq < b.seq) {
                 self.blocked = Some(BlockedWinner {
                     lane: winner_id,
                     seq: winner_seq,
                     bypasses,
                 });
             }
-            if bypasses >= MAX_HOL_BYPASS {
-                self.starved = true;
-                stats::refused();
-                return None;
-            }
+            // Past the bound only what holds no staging goes by: it keeps the
+            // winner waiting no longer.
+            let capped = bypasses >= MAX_HOL_BYPASS;
             let Some(bypass_id) = self
                 .lanes
                 .iter()
                 .filter_map(|(&id, l)| {
                     let (seq, req, _, _) = l.reads.front()?;
-                    fits(staging_bytes(req)).then_some((key(l, *seq), id))
+                    let bytes = staging_bytes(req);
+                    (if capped { bytes == 0 } else { fits(bytes) }).then_some((key(l, *seq), id))
                 })
                 .min_by_key(|&(k, _)| k)
                 .map(|(_, id)| id)
             else {
-                self.starved = true;
-                stats::refused();
+                self.no_staging();
                 return None;
             };
-            if let Some(blocked) = &mut self.blocked {
-                blocked.bypasses += 1;
-            }
             bypass_id
         };
+        let winner_clock = self.lanes.get(&winner_id).filter(|l| in_order && l.class == REALTIME).map(|l| l.clock);
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
+        if let Some(since) = self.held_since.take() {
+            clancy_gpu::streamwait::storage_held(since.elapsed());
+        }
         let staging = staging_bytes(&request);
+        // Every start that takes staging puts a blocked read off, one that won
+        // its own turn too.
+        if let Some(blocked) = self.blocked.as_mut().filter(|b| staging > 0 && b.seq != seq) {
+            blocked.bypasses += 1;
+        }
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
-        let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+        let size = cost_bytes(&request);
+        lane.batch_started(size);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
-        self.lane_now[class] = lane.clock;
+        self.lane_now[class] = winner_clock.filter(|_| class == REALTIME).unwrap_or(lane.clock);
         lane.clock += size;
+        self.waiting -= 1;
+        self.turns[class] += 1;
+        self.waiting_changed();
         Some(Job {
             lane: id,
             seq,
@@ -1013,6 +1221,35 @@ impl Lanes {
             staging,
             queued,
         })
+    }
+
+    /// A worker found requests and no staging space for any it may start.
+    fn no_staging(&mut self) {
+        self.starved = true;
+        self.held_since.get_or_insert_with(Instant::now);
+        stats::refused();
+    }
+
+    /// The real-time queue the title asks after, other than `winner`, the
+    /// oldest one's: its next read is before a status entry the title has
+    /// found pending, and fits. The title keeps a queue for each slot of its
+    /// streaming ring and takes the slots in their order, so only the oldest
+    /// slot's entry is asked after; any other one that is asked after is a
+    /// read a thread of the title waits for now. The earliest asked first.
+    fn polled(&self, winner: u64, fits: impl Fn(u64) -> bool) -> Option<u64> {
+        if self.lanes.get(&winner)?.class != REALTIME {
+            return None;
+        }
+        self.lanes
+            .iter()
+            .filter(|&(&id, l)| id != winner && l.class == REALTIME)
+            .filter_map(|(&id, l)| {
+                let (seq, request, ..) = l.reads.front()?;
+                let (entry, status) = l.statuses.front()?;
+                (seq < entry && fits(staging_bytes(request))).then_some((status.polled()?, *seq, id))
+            })
+            .min()
+            .map(|(.., id)| id)
     }
 
     fn release_staging(&mut self, job: &mut Job) {
@@ -1056,15 +1293,23 @@ impl Lanes {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(request, into) => {
+                    lane.loose += cost_bytes(&request);
+                    self.waiting += 1;
+                    lane.reads.push_back((seq, request, now, into));
+                }
                 Command::Status(mut status) => {
                     status.submitted = now;
+                    if lane.loose > 0 {
+                        lane.batches.push_back((seq, std::mem::take(&mut lane.loose)));
+                    }
                     lane.statuses.push_back((seq, status));
                 }
             }
         }
         lane.flush();
-        stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        stats::depth(self.waiting);
+        self.waiting_changed();
     }
 }
 
@@ -1077,9 +1322,30 @@ impl Lane {
             unsubmitted: Vec::new(),
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
+            batches: VecDeque::new(),
+            loose: 0,
             running: BTreeMap::new(),
             failures: BTreeMap::new(),
             closed: false,
+        }
+    }
+
+    /// Bytes of reads still to start before the lane's next status entry
+    /// that waits for any (of all of them, where none does).
+    fn bytes_to_status(&self) -> u64 {
+        self.batches.front().map_or(self.loose, |b| b.1)
+    }
+
+    /// The first read of `size` ([`cost_bytes`]) started: it leaves its batch.
+    fn batch_started(&mut self, size: u64) {
+        match self.batches.front_mut() {
+            Some((_, left)) => {
+                *left = left.saturating_sub(size);
+                if *left == 0 {
+                    self.batches.pop_front();
+                }
+            }
+            None => self.loose = self.loose.saturating_sub(size),
         }
     }
 
@@ -1110,11 +1376,18 @@ impl Lane {
     }
 }
 
+/// What a request counts for between the lanes, in bytes.
+fn cost_bytes(request: &Request) -> u64 {
+    u64::from(request.destination_size.max(request.source_size)).max(1)
+}
+
 /// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Plain file reads have a bounce buffer too;
-/// zlib before BCPack also holds the inflated source alongside the input.
+/// the file and the destination. A plain file read has a bounce buffer too,
+/// counted over [`PLAIN_FREE`]; zlib before BCPack also holds the inflated
+/// source alongside the input.
 fn staging_bytes(request: &Request) -> u64 {
-    let file = request.options & MEMORY_SOURCE == 0;
+    let plain = request.options & (ZLIB | BCPACK) == 0 && request.source_size <= PLAIN_FREE;
+    let file = request.options & MEMORY_SOURCE == 0 && !plain;
     let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
     u64::from(file) * u64::from(request.source_size)
         + u64::from(two_stages) * u64::from(request.intermediate_size)
@@ -1138,11 +1411,12 @@ fn close_lane(id: u64) {
     let mut dropped = Vec::new();
     let mut dropped_requests = Vec::new();
     let mut lanes = scheduler.lock();
-    let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
+    let Lanes { lanes: queues, destinations, waiting, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
         return;
     };
     lane.closed = true;
+    *waiting -= lane.reads.len();
     for command in lane.unsubmitted.drain(..) {
         if let Command::Read(r, into) = command {
             destinations.remove(r.address_destination());
@@ -1159,7 +1433,10 @@ fn close_lane(id: u64) {
             dropped.push(into);
         }
     }
+    lane.batches.clear();
+    lane.loose = 0;
     lane.statuses.clear(); // releases their arrays
+    lanes.waiting_changed();
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -1308,6 +1585,13 @@ impl Status {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state.entries[self.index as usize]
     }
+
+    /// When the title first found it pending; `None` before.
+    fn polled(&self) -> Option<u64> {
+        // SAFETY: as in `entry`.
+        let at = unsafe { &*self.array }.state.polled.get(self.index as usize)?.load(Ordering::Relaxed);
+        (at != 0).then_some(at)
+    }
 }
 
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
@@ -1323,13 +1607,16 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     // SAFETY: the title passes an array we created (null tolerated).
-    let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
+    let Some(state) = (unsafe { array.as_ref() }).map(|a| &a.state) else {
         return;
     };
-    let Some(entry) = entries.get(index as usize) else {
+    let Some(entry) = state.entries.get(index as usize) else {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
     };
+    if let Some(polled) = state.polled.get(index as usize) {
+        polled.store(0, Ordering::Relaxed);
+    }
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
     queue(
@@ -1417,7 +1704,9 @@ extern "system" fn submit(this: QueueRef) {
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
     lanes.submit(id);
+    scheduler.call_help(&lanes, true);
     drop(lanes);
+    catchup::look();
     // At most one read each can start: a worker per submitted command, not
     // the whole pool to contend for the lock and go back to sleep (a worker
     // that is running takes the next read itself when it finishes).
@@ -1439,6 +1728,9 @@ fn failure_hint(hr: HRESULT) -> Option<&'static str> {
     match hr {
         INVALID_DATA => Some(
             "the compressed source was rejected as invalid; if this repeats for one title, verify its game files",
+        ),
+        E_OUTOFMEMORY => Some(
+            "the PC had no memory left for the read; close other programs or make the page file larger",
         ),
         END_OF_FILE => Some(
             "the requested range extends past the source length; check the request offset and file size",
@@ -1564,6 +1856,24 @@ fn execute_once(request: &Request, into: Option<&Destination>) -> Result<Served,
         }
         return written.map(|()| Served::Plain).map_err(|hr| fail(hr, "copying"));
     }
+    // Decoded zlib kept in memory: a plain zlib request decoded a little
+    // earlier is copied from there, with no read and no inflate.
+    let reuse = if bc == 0 { inflate_cache::look(request) } else { None };
+    if let Some(inflate_cache::Reuse::Hit(hit)) = &reuse {
+        let n = hit.bytes.len().min(size);
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                out[..n].copy_from_slice(&hit.bytes[..n]);
+                Ok(n)
+            })
+        })?;
+        hit.served();
+        return Ok(Served::Reused);
+    }
+    let miss = match reuse {
+        Some(inflate_cache::Reuse::Miss(key)) => Some((key, std::time::Instant::now())),
+        _ => None,
+    };
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
@@ -1589,15 +1899,27 @@ fn execute_once(request: &Request, into: Option<&Destination>) -> Result<Served,
     }
     let source = unpacked_source(request, bc)?;
     let mut kept = None;
+    let mut decoded = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
             let n = unpack(request, bc, tables, &source, out)?;
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }
+            if let Some((_, from)) = &miss {
+                let ns = u64::try_from(from.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                // Without memory for the copy it is only not kept.
+                if let Some(mut copy) = inflate_cache::block(n) {
+                    copy.extend_from_slice(&out[..n]);
+                    decoded = Some((copy, ns));
+                }
+            }
             Ok(n)
         })
     })?;
+    if let (Some((key, _)), Some((bytes, ns))) = (miss, decoded) {
+        inflate_cache::keep(key, bytes, ns);
+    }
     if let Cow::Owned(source) = source {
         kept::give(source);
     }
@@ -1631,7 +1953,7 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = kept::take(request.intermediate_size as usize);
+        let mut packed = take_waiting(request.intermediate_size as usize).map_err(|hr| fail(request, hr, "memory for the inflated source"))?;
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
         if let Cow::Owned(source) = source {
@@ -1646,9 +1968,12 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
 /// `tables`, else zlib. Returns the bytes it produced.
 fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     match tables {
-        Some(tables) => stats::timed(Phase::Unpack, || match fast_bcpack() {
-            Some(fast) => fast.decode(bc, source, out, tables),
-            None => bcpack::decode(bc, source, out, tables),
+        Some(tables) => stats::timed(Phase::Unpack, || {
+            let _heavy = clancy_gpu::heavy::stretch();
+            match fast_bcpack() {
+                Some(fast) => fast.decode(bc, source, out, tables),
+                None => bcpack::decode(bc, source, out, tables),
+            }
         })
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
@@ -1661,6 +1986,7 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     let _zone = clancy_tracy::zone!("dstorage: inflate");
+    let _heavy = clancy_gpu::heavy::stretch();
     stats::timed(Phase::Inflate, || inflate_into(source, out))
 }
 
@@ -1757,6 +2083,23 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
     }
 }
 
+/// [`kept::take`], tried again as a read short of memory is: the title stops at
+/// a failed request.
+fn take_waiting(len: usize) -> Result<Vec<u8>, HRESULT> {
+    for (tries, &wait) in AGAIN.iter().enumerate() {
+        match kept::take(len) {
+            Err(_) => {
+                if tries == 0 {
+                    tracing::warn!(len, "dstorage: no memory for a read's decoded bytes; tried again for a few seconds");
+                }
+                std::thread::sleep(wait);
+            }
+            taken => return taken,
+        }
+    }
+    kept::take(len)
+}
+
 /// One try of [`read_file_bytes`].
 fn read_file_once(request: &Request) -> Result<Vec<u8>, HRESULT> {
     let size = request.source_size as usize;
@@ -1774,7 +2117,7 @@ fn read_file_once(request: &Request) -> Result<Vec<u8>, HRESULT> {
     {
         return Err(END_OF_FILE);
     }
-    let mut bytes = kept::take(size);
+    let mut bytes = kept::take(size)?;
     read_into(request, &mut bytes)?;
     Ok(bytes)
 }
@@ -1796,7 +2139,8 @@ mod kept {
     }
 
     /// A buffer of `len` bytes: the least kept one large enough, else a new one.
-    pub(super) fn take(len: usize) -> Vec<u8> {
+    /// Without memory for it the request fails, not the process.
+    pub(super) fn take(len: usize) -> Result<Vec<u8>, super::HRESULT> {
         let found = if len <= MOST {
             BUFFERS.with_borrow_mut(|kept| {
                 let at = kept
@@ -1814,10 +2158,26 @@ mod kept {
             Some(mut buffer) => {
                 // Shorter keeps its bytes; longer is zeroed past what it had.
                 buffer.resize(len, 0);
-                buffer
+                Ok(buffer)
             }
-            None => vec![0; len],
+            None => zeroed(len),
         }
+    }
+
+    /// A new buffer of `len` zeros, or the error of a request without memory.
+    fn zeroed(len: usize) -> Result<Vec<u8>, super::HRESULT> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let layout = std::alloc::Layout::array::<u8>(len).map_err(|_| super::E_OUTOFMEMORY)?;
+        // SAFETY: a layout of a size over 0.
+        let at = unsafe { std::alloc::alloc_zeroed(layout) };
+        if at.is_null() {
+            return Err(super::E_OUTOFMEMORY);
+        }
+        // SAFETY: `len` zeroed bytes of the global allocator, with a byte
+        // array's layout, owned by nothing else.
+        Ok(unsafe { Vec::from_raw_parts(at, len, len) })
     }
 
     /// `buffer` is done with: kept for the thread's next [`take`] where there is room.
@@ -1836,30 +2196,45 @@ mod kept {
         });
     }
 
+    /// Whether this thread keeps any buffer.
+    pub(super) fn any() -> bool {
+        BUFFERS.with_borrow(|kept| !kept.is_empty())
+    }
+
+    /// The thread's buffers go.
+    pub(super) fn clear() {
+        BUFFERS.with_borrow_mut(Vec::clear);
+    }
+
     #[cfg(test)]
     mod tests {
         use super::{KEPT, MOST, give, take};
 
         #[test]
+        fn a_buffer_there_is_no_memory_for_fails_the_request_alone() {
+            assert_eq!(take(isize::MAX as usize), Err(super::super::E_OUTOFMEMORY));
+        }
+
+        #[test]
         fn a_buffer_is_kept_for_the_threads_next_request() {
             std::thread::spawn(|| {
-                let mut a = take(4096);
+                let mut a = take(4096).unwrap();
                 assert_eq!(a.len(), 4096);
                 a.fill(7);
                 let at = a.as_ptr();
                 give(a);
                 // Smaller: the same memory, an earlier request's bytes.
-                let b = take(1000);
+                let b = take(1000).unwrap();
                 assert_eq!((b.len(), b.as_ptr()), (1000, at));
                 assert!(b.iter().all(|&x| x == 7));
                 give(b);
                 // Larger than its length now, within its capacity: zeros past what it had.
-                let c = take(4096);
+                let c = take(4096).unwrap();
                 assert_eq!(c.as_ptr(), at);
                 assert!(c[..1000].iter().all(|&x| x == 7) && c[1000..].iter().all(|&x| x == 0));
                 give(c);
                 // Larger than any kept: a new one, zeroed.
-                let d = take(8192);
+                let d = take(8192).unwrap();
                 assert!(d.iter().all(|&x| x == 0));
                 // Over the most: never kept.
                 give(vec![0; MOST + 1]);
@@ -2063,7 +2438,7 @@ mod queue_tests {
     fn the_workers_priority_is_normal_on_a_small_processor_unless_asked_otherwise() {
         use std::ffi::OsStr;
         for small in [false, true] {
-            let default = if small { WorkerPriority::Normal } else { WorkerPriority::Below };
+            let default = if small { WorkerPriority::Normal } else { WorkerPriority::Computing };
             assert_eq!(worker_priority_for(None, small), default, "small {small}");
             for normal in ["normal", "NORMAL", " Normal ", "0"] {
                 assert_eq!(worker_priority_for(Some(OsStr::new(normal)), small), WorkerPriority::Normal, "{normal:?}");
@@ -2071,6 +2446,7 @@ mod queue_tests {
             for below in ["below", "Below", "-1"] {
                 assert_eq!(worker_priority_for(Some(OsStr::new(below)), small), WorkerPriority::Below, "{below:?}");
             }
+            assert_eq!(worker_priority_for(Some(OsStr::new("computing")), small), WorkerPriority::Computing);
             // Empty, or another word (above normal is no choice, warned of): the default.
             for other in ["", "1", "above", "high", "below normal"] {
                 assert_eq!(worker_priority_for(Some(OsStr::new(other)), small), default, "{other:?}");
@@ -2103,18 +2479,26 @@ mod queue_tests {
     }
 
     #[test]
-    fn the_staging_gate_charges_plain_files_and_the_overlapping_decode_buffers() {
+    fn the_staging_gate_charges_large_plain_files_and_the_overlapping_decode_buffers() {
         let base = Request {
             options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 64 << 20,
             source: std::ptr::null(), offset: 0, source_size: 8 << 20, intermediate_size: 24 << 20,
             tag: 0, name: std::ptr::null(),
         };
         let size = |options| staging_bytes(&Request { options, ..base });
-        assert_eq!(size(0) * 4, STAGING);
+        assert_eq!(size(0), 0);
+        assert_eq!(staging_bytes(&Request { source_size: (8 << 20) + 1, ..base }), (8 << 20) + 1);
         assert_eq!(size(MEMORY_SOURCE), 0);
         assert_eq!(size(ZLIB), 8 << 20);
         assert_eq!(size(ZLIB | 2), STAGING);
         assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
+    }
+
+    #[test]
+    fn the_staging_buffer_grows_with_the_pcs_memory_from_the_consoles() {
+        for (ram, mib) in [(None, 32), (Some(7), 32), (Some(13), 32), (Some(14), 64), (Some(19), 64), (Some(20), 96), (Some(127), 96)] {
+            assert_eq!(staging_floor(ram), mib << 20, "{ram:?}");
+        }
     }
 
     #[test]
@@ -2354,6 +2738,7 @@ mod queue_tests {
                 lanes: Mutex::new(test_lanes(32 << 20)),
                 work: Condvar::new(),
                 finished: Condvar::new(),
+                help: Condvar::new(),
                 workers_started: AtomicUsize::new(started),
             }))
         };
@@ -2379,6 +2764,12 @@ mod queue_tests {
             clock: [0; PRIORITY_CLASSES],
             now: 0,
             lane_now: [0; PRIORITY_CLASSES],
+            waiting: 0,
+            held_since: None,
+            urgent: false,
+            in_order: false,
+            ahead_of_order: 0,
+            turns: [0; PRIORITY_CLASSES],
         }
     }
 
@@ -2497,8 +2888,150 @@ mod queue_tests {
             .get_mut(&id)
             .unwrap()
             .unsubmitted
-            .push(Command::Read(QueuedRequest::new(test_req(source_size, 0)), None));
+            .push(Command::Read(QueuedRequest::new(test_req(source_size, ZLIB)), None));
         lanes.submit(id);
+    }
+
+    /// Puts `count` reads of `size` bytes and a status entry into lane `id`, and submits them.
+    fn push_batch(lanes: &mut Lanes, id: u64, count: u32, size: u32, array: Array) {
+        let lane = lanes.lanes.get_mut(&id).unwrap();
+        for _ in 0..count {
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(test_req(size, 0)), None));
+        }
+        lane.unsubmitted.push(test_status(array, 0));
+        lanes.submit(id);
+    }
+
+    #[test]
+    fn the_small_batch_goes_before_the_one_read_ahead_only_on_request_and_the_oldest_still_moves() {
+        let array = status_array_for_test(1);
+        let starts = |urgent: bool| {
+            let mut lanes = test_lanes(1 << 30);
+            lanes.urgent = urgent;
+            // As the title's queues: all real-time.
+            lanes.lanes.insert(1, Lane::new(2, 100));
+            lanes.lanes.insert(2, Lane::new(2, 100));
+            push_batch(&mut lanes, 1, 40, 1 << 20, array);
+            push_batch(&mut lanes, 2, 6, 1 << 20, array);
+            assert_eq!(lanes.waiting, 46);
+            assert_eq!(lanes.lanes[&1].bytes_to_status(), 40 << 20);
+            let order: Vec<u64> = (0..46).map(|_| {
+                let job = lanes.start().unwrap();
+                lanes.finish(&job, Ok(()));
+                job.lane
+            }).collect();
+            assert_eq!(lanes.waiting, 0);
+            assert!(lanes.lanes.values().all(|l| l.batches.is_empty() && l.loose == 0));
+            order
+        };
+        // As the console's: turns by bytes started.
+        assert_eq!(starts(false)[..6], [1, 2, 1, 2, 1, 2]);
+        // On request: the six first, but each fourth start the oldest's.
+        assert_eq!(starts(true)[..9], [2, 2, 2, 1, 2, 2, 2, 1, 1]);
+        release(array);
+    }
+
+    /// The whole of it, on the pool's own threads: a pile of requests raises two workers above
+    /// normal at most, the helpers take some, every request is done, and all go back after.
+    #[test]
+    #[ignore = "sets the pool's variables for the process: run alone"]
+    #[cfg(windows)]
+    fn late_requests_raise_the_workers_and_let_them_down_after() {
+        for (key, value) in [("WORKERS", "3"), ("PRIORITY", "below"), ("LATE_BOOST", "1"), ("URGENT", "1"), ("HELPERS", "2")] {
+            // SAFETY: run alone, before any thread of the pool reads it.
+            unsafe { std::env::set_var(format!("CLANCY_DSTORAGE_{key}"), value) };
+        }
+        let data: Vec<u8> = (0..4u32 << 20).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8 & 0x3f).collect();
+        let mut c = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+        let mut source = vec![0; c.zlib_compress_bound(data.len())];
+        let n = c.zlib_compress(&data, &mut source).unwrap();
+        const REQUESTS: usize = 200;
+        let mut out = vec![0u8; data.len() * REQUESTS];
+        let desc = QueueDesc { source_type: 0, capacity: 1000, priority: 2, name: std::ptr::null(), unknown: 1 };
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(create_queue(std::ptr::null(), &desc, std::ptr::null(), &mut raw), S_OK);
+        let queue: *mut Instance<Queue> = raw.cast();
+        let array = status_array_for_test(1);
+        for part in out.chunks_exact_mut(data.len()) {
+            enqueue_request(queue, &Request {
+                options: MEMORY_SOURCE | ZLIB, destination: part.as_mut_ptr().cast(), _page_offset: 0,
+                destination_size: data.len() as u32, source: source.as_ptr().cast(), offset: 0, source_size: n as u32,
+                intermediate_size: 0, tag: 0, name: std::ptr::null(),
+            });
+        }
+        enqueue_status(queue, array, 0);
+        let started = std::time::Instant::now();
+        while catchup::priorities_now().len() < 5 {
+            assert!(started.elapsed() < Duration::from_secs(60), "three workers and two helpers start");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        submit(queue);
+        let started = std::time::Instant::now();
+        let mut seen = Vec::new();
+        while status_result(array, 0) == E_PENDING {
+            assert!(started.elapsed() < Duration::from_secs(60), "the requests are not done");
+            seen.push(catchup::priorities_now());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(status_result(array, 0), S_OK);
+        assert!(out.chunks_exact(data.len()).all(|part| part == data));
+        let most = seen.iter().map(|p| p.iter().filter(|&&p| p == 1).count()).max().unwrap();
+        println!("{} ms, {} looks, above normal at once: {most}, last: {:?}", started.elapsed().as_millis(), seen.len(), seen.last());
+        assert!((1..=catchup::BOOSTED).contains(&most), "{most} above normal at once");
+        assert!(seen.iter().flatten().all(|p| (-1..=1).contains(p)));
+        // (On a busy PC the thread that lowers them may wait for its turn.)
+        let done = std::time::Instant::now();
+        while catchup::priorities_now() != [-1; 5] {
+            assert!(done.elapsed() < Duration::from_secs(10), "still raised: {:?}", catchup::priorities_now());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        println!("all back after {} ms", done.elapsed().as_millis());
+        close(queue);
+        release(queue);
+        release(array);
+    }
+
+    #[test]
+    fn each_class_counts_its_own_turns_for_its_oldest_read() {
+        let mut lanes = test_lanes(1 << 30);
+        lanes.urgent = true;
+        lanes.lanes.insert(1, Lane::new(1, 100));
+        lanes.lanes.insert(2, Lane::new(2, 100));
+        for _ in 0..6 {
+            push_read(&mut lanes, 1, 1 << 20);
+            push_read(&mut lanes, 2, 1 << 20);
+        }
+        while let Some(job) = lanes.start() {
+            lanes.finish(&job, Ok(()));
+        }
+        assert_eq!(lanes.turns[2] + lanes.turns[3], 12);
+        assert_eq!((lanes.turns[2], lanes.turns[3]), (6, 6));
+        assert_eq!((lanes.turns[0], lanes.turns[1]), (0, 0));
+    }
+
+    #[test]
+    fn reads_with_no_status_after_them_and_a_later_status_are_one_batch() {
+        let array = status_array_for_test(1);
+        let mut lanes = test_lanes(1 << 30);
+        lanes.lanes.insert(1, Lane::new(2, 100));
+        push_read(&mut lanes, 1, 10);
+        push_read(&mut lanes, 1, 20);
+        assert_eq!(lanes.lanes[&1].bytes_to_status(), 30);
+        let job = lanes.start().unwrap();
+        lanes.finish(&job, Ok(()));
+        assert_eq!(lanes.lanes[&1].bytes_to_status(), 20);
+        push_batch(&mut lanes, 1, 1, 5, array);
+        assert_eq!(lanes.lanes[&1].batches.len(), 1);
+        assert_eq!(lanes.lanes[&1].bytes_to_status(), 25);
+        // A status entry with no read before it waits for none.
+        push_batch(&mut lanes, 1, 0, 0, array);
+        assert_eq!(lanes.lanes[&1].batches.len(), 1);
+        while let Some(job) = lanes.start() {
+            lanes.finish(&job, Ok(()));
+        }
+        assert_eq!((lanes.waiting, lanes.lanes[&1].bytes_to_status()), (0, 0));
+        assert!(lanes.oldest_waiting().is_none());
+        release(array);
     }
 
     #[test]
@@ -2529,6 +3062,190 @@ mod queue_tests {
         let realtime = lanes.start().expect("real-time request starts next");
         assert_eq!(realtime.lane, 3);
         lanes.finish(&realtime, Ok(()));
+    }
+
+    #[test]
+    fn the_real_time_class_goes_in_order_and_what_the_title_asks_after_first() {
+        let array = status_array_for_test(3);
+        // The array of a run with the order on.
+        // SAFETY: ours alone, made just above.
+        unsafe { &mut *array }.state.polled = (0..3).map(|_| AtomicU64::new(0)).collect();
+        let mut lanes = test_lanes(1 << 30);
+        (lanes.urgent, lanes.in_order) = (true, true);
+        // Two slots of the ring, the first the larger, and a read of its own.
+        for (id, reads) in [(1, 6), (2, 1), (3, 5)] {
+            lanes.lanes.insert(id, Lane::new(2, 100));
+            let lane = lanes.lanes.get_mut(&id).unwrap();
+            lane.unsubmitted.extend((0..reads).map(|_| Command::Read(QueuedRequest::new(test_req(1 << 20, 0)), None)));
+            lane.unsubmitted.push(test_status(array, id as u32 - 1));
+            lanes.submit(id);
+        }
+        let mut next = || {
+            let job = lanes.start().unwrap();
+            lanes.finish(&job, Ok(()));
+            job.lane
+        };
+        // In order, though the second slot needs fewer bytes.
+        assert_eq!([next(), next()], [1, 1]);
+        // The title finds the third's entry pending: three starts, then one of the oldest.
+        assert_eq!(status_result(array, 2), E_PENDING);
+        assert_eq!((0..10).map(|_| next()).collect::<Vec<_>>(), [3, 3, 3, 1, 3, 3, 1, 1, 1, 2]);
+        assert!(lanes.start().is_none() && !lanes.starved && lanes.held_since.is_none());
+        release(array);
+    }
+
+    #[test]
+    fn reads_that_hold_no_staging_pass_a_blocked_one_without_end() {
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 64));
+        lanes.lanes.insert(2, Lane::new(0, 64));
+        push_read(&mut lanes, 1, 10 << 20);
+        let hold = lanes.start().unwrap();
+        push_read(&mut lanes, 1, 12 << 20);
+        // Plain reads of up to 8 MiB: more than may pass while holding some.
+        for _ in 0..3 * MAX_HOL_BYPASS {
+            let plain = Command::Read(QueuedRequest::new(test_req(1 << 20, 0)), None);
+            lanes.lanes.get_mut(&2).unwrap().unsubmitted.push(plain);
+        }
+        lanes.submit(2);
+        for _ in 0..3 * MAX_HOL_BYPASS {
+            let job = lanes.start().expect("holds nothing");
+            assert_eq!((job.lane, job.staging), (2, 0));
+            lanes.finish(&job, Ok(()));
+        }
+        assert!(lanes.start().is_none() && lanes.starved);
+        // They cost the blocked read none of its turns.
+        assert_eq!(lanes.blocked.map(|b| b.bypasses), Some(0));
+        lanes.finish(&hold, Ok(()));
+        let large = lanes.start().unwrap();
+        assert_eq!(large.lane, 1);
+        // Nor do they wait for an oversized one.
+        lanes.finish(&large, Ok(()));
+        push_read(&mut lanes, 1, 20 << 20);
+        let oversized = lanes.start().unwrap();
+        lanes.lanes.get_mut(&2).unwrap().unsubmitted.push(Command::Read(QueuedRequest::new(test_req(1 << 20, 0)), None));
+        lanes.submit(2);
+        let plain = lanes.start().expect("holds nothing");
+        lanes.finish(&plain, Ok(()));
+        lanes.finish(&oversized, Ok(()));
+        assert_eq!(lanes.staged, 0);
+    }
+
+    #[test]
+    fn a_blocked_read_starts_whatever_goes_by() {
+        // The small ones' size (MiB), the workers, and plain reads or none: the
+        // small ones of the last two fill the staging until one of them waits
+        // for it too.
+        for (size, workers, plain) in [(6, 4, 2000), (6, 6, 0), (10, 4, 0)] {
+            a_blocked_read_starts(size, workers, plain);
+        }
+    }
+
+    fn a_blocked_read_starts(size: u32, workers: usize, plain: usize) {
+        let array = status_array_for_test(1);
+        let mut lanes = test_lanes(32 << 20);
+        lanes.urgent = true;
+        for id in 1..=3 {
+            lanes.lanes.insert(id, Lane::new(1, 10_000));
+        }
+        // The oldest: it wins on the oldest read's turn only (one in four),
+        // where a plain read, older than the small ones, goes by it.
+        push_read(&mut lanes, 1, 24 << 20);
+        for _ in 0..plain {
+            let plain = Command::Read(QueuedRequest::new(test_req(1 << 20, 0)), None);
+            lanes.lanes.get_mut(&3).unwrap().unsubmitted.push(plain);
+        }
+        lanes.submit(3);
+        // On the other turns the small batches win, holding staging.
+        let small = |lanes: &mut Lanes| {
+            let lane = lanes.lanes.get_mut(&2).unwrap();
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(test_req(size << 20, ZLIB)), None));
+            lane.unsubmitted.push(test_status(array, 0));
+            lanes.submit(2);
+        };
+        for _ in 0..8 {
+            small(&mut lanes);
+        }
+        let mut running = std::collections::VecDeque::new();
+        let (mut started, mut blocked) = (None, false);
+        for step in 0..1000 {
+            while running.len() < workers {
+                let Some(job) = lanes.start() else { break };
+                match job.lane {
+                    1 => started = Some(step),
+                    2 => small(&mut lanes),
+                    _ => {}
+                }
+                blocked |= lanes.blocked.is_some_and(|b| b.lane == 1);
+                running.push_back(job);
+            }
+            if started.is_some() {
+                break;
+            }
+            lanes.finish(&running.pop_front().unwrap(), Ok(()));
+        }
+        assert!(blocked, "it had to wait for staging");
+        assert!(started.is_some_and(|step| step < 60), "{size} MiB, {workers} workers: {started:?}");
+        for job in running {
+            lanes.finish(&job, Ok(()));
+        }
+        while let Some(job) = lanes.start() {
+            lanes.finish(&job, Ok(()));
+        }
+        release(array);
+    }
+
+    #[test]
+    fn another_classs_turn_does_not_let_the_oldest_real_time_read_wait_longer() {
+        let array = status_array_for_test(2);
+        // SAFETY: ours alone, made just above.
+        unsafe { &mut *array }.state.polled = (0..2).map(|_| AtomicU64::new(0)).collect();
+        let mut lanes = test_lanes(1 << 30);
+        lanes.in_order = true;
+        for (id, reads) in [(1, 20), (2, 20)] {
+            lanes.lanes.insert(id, Lane::new(2, 100));
+            let lane = lanes.lanes.get_mut(&id).unwrap();
+            lane.unsubmitted.extend((0..reads).map(|_| Command::Read(QueuedRequest::new(test_req(1 << 20, 0)), None)));
+            lane.unsubmitted.push(test_status(array, id as u32 - 1));
+            lanes.submit(id);
+        }
+        assert_eq!(status_result(array, 1), E_PENDING);
+        lanes.lanes.insert(3, Lane::new(1, 100));
+        let mut real_time = Vec::new();
+        for _ in 0..8 {
+            // A small read of the class below wins every second start.
+            push_read(&mut lanes, 3, 1);
+            lanes.clock[2] = 0;
+            let other = lanes.start().unwrap();
+            assert_eq!(other.lane, 3);
+            lanes.finish(&other, Ok(()));
+            let job = lanes.start().unwrap();
+            lanes.finish(&job, Ok(()));
+            real_time.push(job.lane);
+        }
+        assert_eq!(real_time, [2, 2, 2, 1, 2, 2, 2, 1]);
+        while let Some(job) = lanes.start() {
+            lanes.finish(&job, Ok(()));
+        }
+        release(array);
+    }
+
+    #[test]
+    fn a_wait_for_staging_space_lasts_until_the_next_start() {
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(2, 8));
+        push_read(&mut lanes, 1, 10 << 20);
+        push_read(&mut lanes, 1, 10 << 20);
+        let first = lanes.start().unwrap();
+        assert!(lanes.start().is_none());
+        let since = lanes.held_since.unwrap();
+        // Another worker that finds nothing changes nothing.
+        assert!(lanes.start().is_none());
+        assert_eq!(lanes.held_since, Some(since));
+        lanes.finish(&first, Ok(()));
+        let second = lanes.start().unwrap();
+        assert_eq!(lanes.held_since, None);
+        lanes.finish(&second, Ok(()));
     }
 
     #[test]
@@ -2692,7 +3409,18 @@ mod queue_tests {
         lanes.finish(&resumed, Ok(()));
     }
 
-    fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8) {
+    /// A mip handle with one transient read buffer of `len` bytes asked for
+    /// and issued: the handle, the buffer's address, and a hold on its memory.
+    ///
+    /// The caller keeps the hold to the end of its checks. The tests share
+    /// `clancy_gpu::mips` and run in parallel; once a request has landed (or
+    /// been dropped unrun) the buffer's memory is freed, and another test's
+    /// buffer of that size can be allocated at the same address. A
+    /// `destination` question about that address then names the other test's
+    /// buffer, not "title memory", whatever this test's own queue did. While
+    /// the hold lives the address cannot be given out again, so "the buffer is
+    /// gone from the mips" is asked of a range only this test's buffer ever held.
+    fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8, Destination) {
         let handle = clancy_gpu::mips::hand_out(&clancy_gpu::mips::Range {
             kind: clancy_gpu::mips::Kind::Whole,
             texinfo: 0x1000,
@@ -2707,17 +3435,71 @@ mod queue_tests {
         let ptr = clancy_gpu::mips::read_into(handle, 0, len);
         clancy_gpu::mips::issued(handle);
         assert!(clancy_gpu::mips::reads_pending(handle));
-        assert!(matches!(
-            clancy_gpu::mips::destination(ptr as usize, len as usize),
-            Destination::Buffer(_)
-        ));
-        (handle, ptr)
+        let hold = clancy_gpu::mips::destination(ptr as usize, len as usize);
+        assert!(matches!(hold, Destination::Buffer(_)));
+        (handle, ptr, hold)
+    }
+
+    /// The decoded zlib kept in memory, through the whole request: a plain
+    /// zlib request from memory asked again is copied from the cache with the
+    /// same bytes and the same length written (its output shorter than the
+    /// destination: the tail is left as it was both times), and other source
+    /// bytes are decoded anew.
+    #[test]
+    fn a_zlib_request_asked_again_is_served_from_memory_with_the_same_bytes() {
+        let compress = |data: &[u8]| {
+            let mut c = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+            let mut out = vec![0; c.zlib_compress_bound(data.len())];
+            let n = c.zlib_compress(data, &mut out).unwrap();
+            out.truncate(n);
+            out
+        };
+        // Bytes no other test decodes (the key of a memory source is its bytes).
+        let data: Vec<u8> = (0..20_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8 ^ 0x5c).collect();
+        let size: u32 = 32 << 10;
+        let mut source = compress(&data);
+        let (handle, ptr, _hold) = mip_handle_with_buffer(u64::from(size));
+        let into = clancy_gpu::mips::destination(ptr as usize, size as usize);
+        let request = |source: &[u8]| Request {
+            options: ZLIB | MEMORY_SOURCE,
+            destination: ptr.cast(),
+            _page_offset: 0,
+            destination_size: size,
+            source: source.as_ptr().cast(),
+            offset: 0,
+            source_size: source.len() as u32,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        // SAFETY: the mip buffer holds `size` bytes until the handle is released.
+        let out = || unsafe { std::slice::from_raw_parts_mut(ptr, size as usize) };
+
+        out().fill(0xaa);
+        assert!(matches!(execute_once(&request(&source), Some(&into)), Ok(Served::Decoded)));
+        let first = out().to_vec();
+        assert_eq!(&first[..data.len()], &data[..]);
+        assert!(first[data.len()..].iter().all(|&b| b == 0xaa));
+
+        out().fill(0xaa);
+        assert!(matches!(execute_once(&request(&source), Some(&into)), Ok(Served::Reused)));
+        assert_eq!(out(), &first[..]);
+
+        // Other source bytes (the title may write them where the first were): not the kept entry.
+        let mut other = data.clone();
+        other[100] ^= 0xff;
+        source = compress(&other);
+        out().fill(0xaa);
+        assert!(matches!(execute_once(&request(&source), Some(&into)), Ok(Served::Decoded)));
+        assert_eq!(&out()[..other.len()], &other[..]);
+
+        clancy_gpu::mips::release(handle);
     }
 
     #[test]
     fn close_lane_releases_unsubmitted_mip_destinations() {
         let q = queue_for_test();
-        let (handle, ptr) = mip_handle_with_buffer(64);
+        let (handle, ptr, _hold) = mip_handle_with_buffer(64);
         let req = Request {
             options: MEMORY_SOURCE,
             destination: ptr.cast(),
@@ -2748,7 +3530,7 @@ mod queue_tests {
     #[test]
     fn close_lane_releases_submitted_unstarted_mip_destinations() {
         let q = queue_for_test();
-        let (handle, ptr) = mip_handle_with_buffer(64);
+        let (handle, ptr, _hold) = mip_handle_with_buffer(64);
         let scheduler = scheduler().unwrap();
 
         // Reserve 1 byte of staging while submitting a read whose staging size
@@ -2805,7 +3587,7 @@ mod queue_tests {
         let q = queue_for_test();
         close(q);
 
-        let (handle, ptr) = mip_handle_with_buffer(64);
+        let (handle, ptr, _hold) = mip_handle_with_buffer(64);
         let req = Request {
             options: MEMORY_SOURCE,
             destination: ptr.cast(),

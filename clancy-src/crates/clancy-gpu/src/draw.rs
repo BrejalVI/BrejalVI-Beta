@@ -509,6 +509,12 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// The title list is of a compute queue that runs on the host's compute
+    /// queue (`crate::queues::for_kind`): set by the list each time it takes
+    /// a state (made, given a spare one at a submission, reset), and cleared
+    /// with the rest by [`State::clear`], so that a spare state carries no
+    /// other list's queue.
+    compute_queue: bool,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -579,6 +585,17 @@ impl Asker {
 /// Slots of a [`Memo`].
 const MEMO_SLOTS: usize = 64;
 
+/// Draw states' memos of buffer copies emptied (each memo once, whatever it
+/// held) by a change of the count within a frame ([`Memo::at`]), since the
+/// start; counted only with the metrics' CSV on
+/// (`crate::descriptor::stage::counting`).
+static MEMO_DROPS: AtomicU64 = AtomicU64::new(0);
+
+/// [`MEMO_DROPS`].
+pub(crate) fn memo_drops() -> u64 {
+    MEMO_DROPS.load(Ordering::Relaxed)
+}
+
 /// The host copies `crate::shadow::find` gave a list's draws, by (address,
 /// length), one per slot by a hash of the two (a later answer takes the
 /// slot); bytes of the fed heap are answered ahead of it ([`Memo::find`]). An answer stands while no change was told
@@ -606,6 +623,22 @@ impl Memo {
             self.slots.iter_mut().for_each(|s| *s = None);
             self.filled = 0;
         }
+    }
+
+    /// Its answers stand at count `seq` and frame `frame`: emptied if
+    /// either moved. A memo that held any and is emptied by a change of
+    /// the count within its frame is counted once for the metrics' CSV
+    /// ([`memo_drops`]).
+    fn at(&mut self, seq: u64, frame: u64) {
+        if seq == self.seq && frame == self.frame {
+            return;
+        }
+        if seq != self.seq && frame == self.frame && self.filled > 0 && crate::descriptor::stage::counting() {
+            MEMO_DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+        self.clear();
+        self.seq = seq;
+        self.frame = frame;
     }
 
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
@@ -639,13 +672,7 @@ impl Memo {
             return Some(fed.clone());
         }
         // Before the find: a change it does not see moves the count after.
-        let seq = crate::descriptor::stage::seq();
-        let frame = crate::frame::current();
-        if seq != self.seq || frame != self.frame {
-            self.clear();
-            self.seq = seq;
-            self.frame = frame;
-        }
+        self.at(crate::descriptor::stage::seq(), crate::frame::current());
         if self.slots.is_empty() {
             self.slots.resize_with(MEMO_SLOTS, || None);
         }
@@ -785,12 +812,15 @@ struct Scratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    /// [`State::table_lists`] of a stage that reads its lists as constants
+    /// (`b<SLOT_TABLES>`): the address of the 64 KiB they lie in.
+    lists_window: u64,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, lists_window } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -799,6 +829,7 @@ impl Scratch {
         words.reuse();
         starts.reuse();
         selected.reuse();
+        *lists_window = 0;
     }
 }
 
@@ -1149,6 +1180,39 @@ struct Entry {
 enum At {
     Slot(u8),
     Persistent(u32),
+}
+
+/// What a constant buffer shows: a stage that reads its table lists as
+/// constants has them in one such stretch of a scratch chunk, from a multiple
+/// of its size on ([`State::lists_as_constants`]).
+const WINDOW: u64 = clancy_shader::emit::TABLE_WINDOW as u64;
+
+/// The start of the [`WINDOW`] every one of `lists` (byte offset, words read)
+/// lies in, each on 16 bytes; none if no one window holds them so. A list of
+/// which nothing is read lies anywhere (the first window where all are so).
+fn window_of(lists: impl Iterator<Item = (u64, usize)>) -> Option<u64> {
+    let mut window = None;
+    let mut any = false;
+    for (offset, words) in lists {
+        any = true;
+        if words == 0 {
+            continue;
+        }
+        let (first, last) = (offset / WINDOW, (offset + words as u64 * 4 - 1) / WINDOW);
+        if offset % 16 != 0 || first != last || *window.get_or_insert(first) != first {
+            return None;
+        }
+    }
+    if window.is_none() && !any {
+        return None;
+    }
+    Some(window.unwrap_or(0) * WINDOW)
+}
+
+/// The first place from `offset` (on 256 bytes) on at which `bytes` bytes, at
+/// most a [`WINDOW`], lie in one window: less than `bytes` past it.
+fn into_window(offset: u64, bytes: u64) -> u64 {
+    if offset / WINDOW == (offset + bytes.max(1) - 1) / WINDOW { offset } else { offset.next_multiple_of(WINDOW) }
 }
 
 /// Where a stage's bind reads a table's list ([`State::table_lists`]): the
@@ -1913,6 +1977,8 @@ struct Picks<T = crate::shadow::Shadow> {
     /// Slots named since the last pass that nobody has looked at yet, in order, each once
     /// ([`Picks::name_slots`]): what [`ahead`] has not come to is the pass's to look at.
     pending: Vec<u32>,
+    /// Slots [`ahead`] named and leaves to the pass ([`ahead::may_look`]).
+    left: std::collections::HashSet<u32>,
     slots: crate::host::FastMap<u32, Picked<T>>,
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
@@ -1941,6 +2007,7 @@ impl<T> Default for Picks<T> {
             #[cfg(feature = "diagnostics")]
             cursor: 0,
             pending: Vec::new(),
+            left: Default::default(),
             slots: Default::default(),
             by_entry: Default::default(),
             by_watch: Default::default(),
@@ -1969,24 +2036,112 @@ struct Span<T = crate::shadow::Shadow> {
 /// `u64::MAX`, which is admitted once.
 /// Publish the stamp after recording all descriptor updates and refresh requests.
 struct HeapPass<'a> {
-    completed: &'a AtomicU64,
+    gate: &'a HeapGate,
     stamp: u64,
     _lock: std::sync::MutexGuard<'a, ()>,
 }
 
+/// Which pass was done and which is under way.
+struct HeapGate {
+    /// The stamp of the newest pass done.
+    completed: AtomicU64,
+    /// The stamp of the pass under way, which holds `lock`; 0 for none.
+    running: AtomicU64,
+    lock: Mutex<()>,
+}
+
+/// The gate of the once-a-frame pass over the heap's buffer views.
+static HEAP_GATE: HeapGate = HeapGate::new();
+
+/// What a list that asks for its frame's pass does.
+enum PassTurn<'a> {
+    /// It runs the pass.
+    Run(HeapPass<'a>),
+    /// The pass is done.
+    Done,
+    /// Another thread runs it: the list goes on recording, and does not close before the pass of
+    /// this stamp is done ([`HeapGate::settle`]).
+    Owed(u64),
+}
+
+/// `CLANCY_HEAP_PASS_OWED` (read once): on unless turned off.
+fn pass_owed_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::on_by_default("CLANCY_HEAP_PASS_OWED");
+        tracing::info!(on, "buffer views picked by index: a list records on while another thread runs the pass over them (CLANCY_HEAP_PASS_OWED)");
+        on
+    })
+}
+
+/// A list that recorded on behind the pass of `stamp` closes ([`HeapGate::settle`]).
+pub(crate) fn settle_heap_pass(stamp: u64) {
+    HEAP_GATE.settle(stamp);
+}
+
+impl HeapGate {
+    const fn new() -> Self {
+        Self { completed: AtomicU64::new(0), running: AtomicU64::new(0), lock: Mutex::new(()) }
+    }
+
+    /// The turn of a list at `frame`'s pass. With `owe`, one that finds it under way does not
+    /// wait. A pass under way for an older frame is waited for whatever `owe` says: no one may
+    /// have begun this frame's yet.
+    fn turn(&self, frame: u64, owe: bool) -> PassTurn<'_> {
+        let stamp = frame.saturating_add(1);
+        if owe && self.completed.load(Ordering::Acquire) < stamp && self.running.load(Ordering::Acquire) >= stamp {
+            return PassTurn::Owed(stamp);
+        }
+        HeapPass::begin(self, frame).map_or(PassTurn::Done, PassTurn::Run)
+    }
+
+    /// Waits for the pass of `stamp`, which a thread was running when a list came to owe it
+    /// ([`PassTurn::Owed`]). It holds the lock to its end, so the lock had once is enough: a pass
+    /// not done then has unwound, and there is nothing to wait for.
+    fn settle(&self, stamp: u64) {
+        if self.completed.load(Ordering::Acquire) >= stamp {
+            return;
+        }
+        let began = std::time::Instant::now();
+        drop(self.lock.lock().unwrap_or_else(|e| e.into_inner()));
+        crate::hitch::heap_pass_waited(began.elapsed().as_micros() as u64);
+    }
+}
+
+impl Drop for HeapPass<'_> {
+    fn drop(&mut self) {
+        // (Before the lock goes, which is this one's field.)
+        self.gate.running.store(0, Ordering::Release);
+    }
+}
+
 impl<'a> HeapPass<'a> {
-    fn begin(completed: &'a AtomicU64, lock: &'a Mutex<()>, frame: u64) -> Option<Self> {
+    fn begin(gate: &'a HeapGate, frame: u64) -> Option<Self> {
+        let HeapGate { completed, running, lock } = gate;
         let stamp = frame.saturating_add(1);
         if completed.load(Ordering::Acquire) >= stamp {
             return None;
         }
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = match lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let began = std::time::Instant::now();
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                crate::hitch::heap_pass_waited(began.elapsed().as_micros() as u64);
+                guard
+            }
+        };
         // A recorder for this frame or a newer one may have finished while we waited.
-        (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
+        if completed.load(Ordering::Relaxed) >= stamp {
+            return None;
+        }
+        running.store(stamp, Ordering::Release);
+        Some(Self { gate, stamp, _lock: guard })
     }
 
     fn finish(self) {
-        self.completed.store(self.stamp, Ordering::Release);
+        self.gate.completed.store(self.stamp, Ordering::Release);
     }
 }
 
@@ -2067,9 +2222,17 @@ fn look_at(
         return None;
     }
     let handle = heap.handle(index);
-    let view = handle.and_then(|handle| {
-        crate::descriptor::host::HostHeap::looking_at(index, || host.mirror(index, handle, true))
-    });
+    let look = || {
+        let handle = handle?;
+        crate::descriptor::host::HostHeap::looking_at(index, || host.mirror(index, handle, true))?;
+        Some(crate::descriptor::view_memory(handle))
+    };
+    // Making its copy can take milliseconds, in which the title may release the buffer: its view
+    // has ended then (no memory), and the slot is made again without it.
+    let view = match look() {
+        Some(None) => look(),
+        looked => looked,
+    };
     // (Freed and held since the check above: the making left it as it was.)
     if view.is_none() && host.buffer_slot_held(index) {
         return None;
@@ -2077,7 +2240,7 @@ fn look_at(
     let now = match (&view, handle) {
         // The copy the slot shows (`buffer_copy`), not the one
         // the view's range alone would find.
-        (Some(view), Some(handle)) => crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
+        (Some(Some((Some(range), extent))), Some(handle)) => crate::descriptor::host::buffer_copy_of(*range, *extent).map(|(found, watch)| {
             let copy = found.map(|((shadow, address, len), _)| {
                 #[cfg(feature = "diagnostics")]
                 if host.shows(index, &shadow.buffer) == Some(false) {
@@ -2099,13 +2262,41 @@ fn look_at(
 /// aiming). The thread looks at them as they are written, a few at a time, so the pass finds
 /// few left. It names and looks exactly as the pass does, under the same lock; refreshing the
 /// copies is left to the pass, whose list they are for.
+///
+/// `CLANCY_HEAP_FIRST_AHEAD`: the same thread from the making of the host heap until the first
+/// pass is done, whichever way the switch above is. The first pass is the one that enters the
+/// world: it made a copy of every buffer the title had loaded, 0.5 s in which seven recording
+/// threads stood at its lock (four runs). The buffers are there while the title loads: with it
+/// that frame took 402 to 411 ms in six runs, without it 1,006 to 1,021 in three. On unless
+/// turned off.
 pub(crate) mod ahead {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     /// Looks under one hold of the lock: the pass waits for no more than these.
     const AT_ONCE: usize = 64;
+    /// And no more time than this, a look that began before it aside: one that makes a copy
+    /// takes milliseconds.
+    const HOLD: std::time::Duration = std::time::Duration::from_millis(2);
     /// Between two looks round when the last found nothing to do.
     const PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
+
+    /// Recording threads that wait for the picks' lock: this thread lets them have it (the
+    /// lock itself favours the thread that asks again at once).
+    pub(super) static WAITING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    /// Whether the slot at `handle` may be looked at ahead of the pass: one that shows nothing,
+    /// or a view of a buffer the title has, outside its alias pool and a graphics heap not fed yet. The pool's host heap is
+    /// laid out at the first copy asked for in it, of the members there are by then, and may
+    /// wait for the card. Textures are made at their use.
+    pub(super) fn may_look(handle: Option<u64>) -> bool {
+        let Some((_, extent)) = handle.and_then(crate::descriptor::view_memory) else { return true };
+        let Some((at, len)) = extent else { return false };
+        let (from, to) = (at as usize, at.saturating_add(len) as usize);
+        // (The graphics heap is fed over the title buffer registered at the first ask, once a run.)
+        (crate::heapfeed::made() || !crate::regions::in_graphics_heap(from, to.max(from + 1)))
+            && crate::regions::pool_range_of(from).is_none()
+            && crate::shadow::in_title_buffer(at, len)
+    }
 
     /// Slots looked at ahead, for the frame line.
     pub(crate) static LOOKED: AtomicU64 = AtomicU64::new(0);
@@ -2121,14 +2312,60 @@ pub(crate) mod ahead {
         })
     }
 
-    /// Starts the thread, once, at the first pass.
-    pub(super) fn start() {
+    /// Whether the thread looks before the first pass too.
+    fn first_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = clancy_core::switch::on_by_default("CLANCY_HEAP_FIRST_AHEAD");
+            if on {
+                tracing::info!("perf: the heap's buffer views looked at while the title loads (CLANCY_HEAP_FIRST_AHEAD)");
+            }
+            on
+        })
+    }
+
+    /// Whether a pass has been over a heap ([`passed`]).
+    static PASSED: AtomicBool = AtomicBool::new(false);
+
+    /// Whether the thread has work: before the first pass and after it.
+    fn wanted(passed: bool, first: bool, always: bool) -> bool {
+        always || (first && !passed)
+    }
+
+    /// A host heap was made: the thread starts, where it looks before the first pass.
+    pub(crate) fn heap_made() {
+        if first_on() {
+            start();
+        }
+    }
+
+    /// A pass is done.
+    pub(super) fn passed() {
+        if !PASSED.swap(true, Ordering::AcqRel) && first_on() {
+            tracing::info!(looked = LOOKED.load(Ordering::Relaxed), "the heap's first pass is done: buffer views looked at ahead of it");
+        }
+        if on() {
+            start();
+        }
+    }
+
+    /// Starts the thread, once.
+    fn start() {
         static THREAD: std::sync::Once = std::sync::Once::new();
         THREAD.call_once(|| {
             let _ = std::thread::Builder::new().name("clancy-heap-ahead".into()).spawn(|| {
-                crate::list::raise_recording_thread();
-                loop {
-                    if !round() {
+                // (While the title loads it has no frame to hold up.)
+                if on() {
+                    crate::list::raise_recording_thread();
+                }
+                while wanted(PASSED.load(Ordering::Acquire), first_on(), on()) {
+                    // Our own program for indirect executions, else compiled by the first
+                    // of them while others wait. (It is made for the output size.)
+                    static CLAMP: std::sync::Once = std::sync::Once::new();
+                    if first_on() && clancy_core::OUTPUT_SIZE.get().is_some() {
+                        CLAMP.call_once(|| _ = crate::indirect::own_pipeline());
+                    }
+                    if WAITING.load(Ordering::Acquire) > 0 || !round() {
                         std::thread::sleep(PAUSE);
                     }
                 }
@@ -2136,33 +2373,67 @@ pub(crate) mod ahead {
         });
     }
 
-    /// One hold of the lock for each heap a pass has been over; whether any had more to do.
+    /// One hold of the lock for each heap (before a pass has been over it, only where asked);
+    /// whether any had more to do.
     fn round() -> bool {
         let mut more = false;
-        crate::descriptor::each_shader_heap(|heap, host| {
-            // (Tried, not waited for: a pass is under way or a heap goes; and a wait here, with the
-            // list of heaps held, could stand against a thread that has this lock and asks for that.)
-            let Ok(mut kept) = super::HEAP_PICKS.try_lock() else { return };
-            let Some(picks) = kept.as_mut().and_then(|k| k.get_mut(&(std::ptr::from_ref(host) as usize))) else { return };
-            // (the first pass, over every slot, is the recording thread's)
-            if picks.passes == 0 {
+        // (Dropped once the lock is let go, below.)
+        let mut gone = Vec::new();
+        // (Tried, not waited for: a pass is under way or a heap goes; and a wait here, with the
+        // list of heaps held, could stand against a thread that has this lock and asks for that.)
+        let lock = || match super::HEAP_PICKS.try_lock() {
+            Ok(kept) => Some(kept),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        crate::descriptor::each_shader_heap(lock, |kept, heap, host| {
+            if heap.samplers() {
                 return;
             }
-            let (_, why) = picks.name_slots(host);
-            for (count, n) in super::HEAP_PASS_WHY.iter().zip(why) {
-                count.fetch_add(n, Ordering::Relaxed);
+            let at = std::ptr::from_ref(host) as usize;
+            if first_on() {
+                kept.get_or_insert_with(Default::default).entry(at).or_default();
             }
-            let from = picks.pending.len().saturating_sub(AT_ONCE);
-            let slots = picks.pending.split_off(from);
-            for &index in &slots {
-                if let Some((_, now)) = super::look_at(heap, host, index) {
-                    picks.update(index, now);
+            let Some(picks) = kept.as_mut().and_then(|k| k.get_mut(&at)) else { return };
+            // (The events' logs are read again once these are done: a look shows what is there
+            // now, and what changes after it is named then.)
+            if picks.pending.is_empty() {
+                let (_, why) = picks.name_slots(host);
+                for (count, n) in super::HEAP_PASS_WHY.iter().zip(why) {
+                    count.fetch_add(n, Ordering::Relaxed);
                 }
             }
-            LOOKED.fetch_add(slots.len() as u64, Ordering::Relaxed);
+            let began = std::time::Instant::now();
+            for _ in 0..AT_ONCE {
+                let Some(index) = picks.pending.pop() else { break };
+                if !may_look(heap.handle(index)) {
+                    picks.left.insert(index);
+                    continue;
+                }
+                if let Some((_, now)) = super::look_at(heap, host, index) {
+                    gone.extend(picks.update(index, now));
+                }
+                LOOKED.fetch_add(1, Ordering::Relaxed);
+                if began.elapsed() >= HOLD || WAITING.load(Ordering::Acquire) > 0 {
+                    break;
+                }
+            }
             more |= !picks.pending.is_empty();
         });
+        super::let_go(gone);
         more
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn the_first_look_ends_with_the_first_pass() {
+            use super::wanted;
+            assert!(wanted(false, true, false));
+            assert!(!wanted(true, true, false), "the passes after it are the recording threads'");
+            assert!(wanted(true, true, true) && wanted(true, false, true));
+            assert!(!wanted(false, false, false));
+        }
     }
 }
 
@@ -2177,12 +2448,58 @@ fn forget_heap_at(host_ptr: usize) {
     // Take the entry out under the lock and drop it after: a large view
     // heap's `Picks` holds tens of thousands of entries and `Arc<Shadow>`s,
     // and every recording thread passes through this mutex.
-    let gone = HEAP_PICKS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_mut()
-        .and_then(|kept| kept.remove(&host_ptr));
+    let gone = picks_first().as_mut().and_then(|kept| kept.remove(&host_ptr));
     drop(gone);
+}
+
+/// [`HEAP_PICKS`]' lock, before the thread of [`ahead`] takes it again.
+fn picks_first() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<usize, Picks>>> {
+    ahead::WAITING.fetch_add(1, Ordering::AcqRel);
+    let kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+    ahead::WAITING.fetch_sub(1, Ordering::AcqRel);
+    kept
+}
+
+/// Returns once no look ahead of the pass is under way ([`ahead`]): one that begins later finds
+/// no heap that has left the list of heaps.
+pub(crate) fn looks_over() {
+    drop(picks_first());
+}
+
+/// Drops what passes let go of ([`Picks::update`]) on the thread that makes things ahead
+/// (`crate::ahead`), else here. Called with no lock held.
+fn let_go(gone: Vec<Picked>) {
+    static GONE: Mutex<Vec<Picked>> = Mutex::new(Vec::new());
+    /// Kept for that thread at most: past it, it is behind.
+    const MOST: usize = 4096;
+    if gone.is_empty() {
+        return;
+    }
+    if !crate::ahead::on() {
+        return;
+    }
+    let late = {
+        let mut all = GONE.lock().unwrap_or_else(|e| e.into_inner());
+        all.extend(gone);
+        if all.len() > MOST { std::mem::take(&mut *all) } else { Vec::new() }
+    };
+    drop(late);
+    /// A few at a time, behind the thread's other work.
+    fn some() {
+        const AT_ONCE: usize = 64;
+        let (gone, more) = {
+            let mut all = GONE.lock().unwrap_or_else(|e| e.into_inner());
+            let from = all.len().saturating_sub(AT_ONCE);
+            (all.split_off(from), from > 0)
+        };
+        let took = crate::hitch::DriverCall::of("host copies let go");
+        drop(gone);
+        drop(took);
+        if more {
+            crate::ahead::ask(some);
+        }
+    }
+    crate::ahead::ask(some);
 }
 
 impl<T> Picks<T> {
@@ -2270,17 +2587,22 @@ impl<T> Picks<T> {
     }
 
     /// Updates `slot` to `now`, skipping all index/span mutations when nothing
-    /// changed.
-    fn update(&mut self, slot: u32, now: Option<Picked<T>>) {
+    /// changed. Returns what was kept of it where that is let go: it may hold the
+    /// last reference to a host copy, whose end is a call to the driver, so the
+    /// caller drops it with no lock held ([`let_go`]).
+    #[must_use = "dropped with the picks' lock held, it may be a call to the driver there"]
+    fn update(&mut self, slot: u32, now: Option<Picked<T>>) -> Option<Picked<T>> {
         match (self.slots.get(&slot), now.as_ref()) {
-            (None, None) => return,
-            (Some(was), Some(next)) if was.same(next) => return,
+            (None, None) => return None,
+            // (`now` names what stays in the picks: not the last reference to it.)
+            (Some(was), Some(next)) if was.same(next) => return None,
             _ => {}
         }
-        self.take(slot);
+        let was = self.take(slot);
         if let Some(now) = now {
             self.put(slot, now);
         }
+        was
     }
 
     /// Returns the cached snapshot of `(shadow, min_from, max_to)` for every
@@ -2724,6 +3046,60 @@ mod names_the_same_tests {
 }
 
 #[cfg(test)]
+mod list_window_tests {
+    use super::{WINDOW, into_window, window_of};
+
+    #[test]
+    fn lists_lie_in_one_window_or_none() {
+        let of = |lists: &[(u64, usize)]| window_of(lists.iter().copied());
+        assert_eq!(of(&[(0, 1)]), Some(0));
+        assert_eq!(of(&[(0x100, 64), (0xFF00, 64)]), Some(0), "up to its last byte");
+        assert_eq!(of(&[(0xFF00, 65)]), None, "one word past it");
+        assert_eq!(of(&[(0x100, 64), (WINDOW, 4)]), None);
+        assert_eq!(of(&[(3 * WINDOW, 16384), (3 * WINDOW + 0x40, 2)]), Some(3 * WINDOW));
+        assert_eq!(of(&[(0x104, 4)]), None, "not on a row");
+        assert_eq!(of(&[]), None);
+        // A list nothing is read of counts nowhere, even past a window's end.
+        assert_eq!(of(&[(0xFF00, 64), (0x1_0000 + 0x40, 0), (0x5, 0)]), Some(0));
+        assert_eq!(of(&[(0x40, 0)]), Some(0));
+    }
+
+    /// Lists the translation let read as constants (their reads in all at most the window's
+    /// 16,384 words, each on a row of four: `clancy_shader::emit` `table_reads_fit`) copied one
+    /// after another from where `into_window` puts them, as `State::lists_as_constants` does,
+    /// lie in one window, wherever the copy starts: no draw is lost at the window's end.
+    #[test]
+    fn lists_that_fit_the_translation_s_count_lie_in_one_window_once_copied() {
+        for reads in [vec![16_384usize], vec![8_192, 8_192], vec![1, 16_380], vec![0, 4, 16_379, 0], vec![3, 5, 7]] {
+            let all: usize = reads.iter().map(|n| n.next_multiple_of(4)).sum();
+            assert!(all <= WINDOW as usize / 4);
+            for offset in (0..2 * WINDOW).step_by(256 * 61) {
+                let mut at = into_window(offset, all as u64 * 4);
+                let mut lists = Vec::new();
+                for &n in &reads {
+                    lists.push((at, n));
+                    if n != 0 {
+                        at += n.next_multiple_of(4) as u64 * 4;
+                    }
+                }
+                assert!(window_of(lists.iter().copied()).is_some(), "{reads:?} from {offset:#x}: {lists:x?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_lies_in_one_window_within_twice_its_size() {
+        for offset in (0..3 * WINDOW).step_by(256) {
+            for bytes in [16, 256, 272, 4096, WINDOW - 16, WINDOW] {
+                let at = into_window(offset, bytes);
+                assert!(at >= offset && at + bytes <= offset + 2 * bytes, "{offset:#x} {bytes:#x}: {at:#x}");
+                assert!(window_of([(at, bytes as usize / 4)].into_iter()).is_some(), "{offset:#x} {bytes:#x}: {at:#x}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod constant_span_tests {
     use super::{State, constant_span};
 
@@ -2953,7 +3329,9 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            compute_queue,
         } = self;
+        *compute_queue = false;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -3566,6 +3944,54 @@ impl State {
         self.set_again(list);
     }
 
+    /// The title list is of a compute queue the host runs on its compute
+    /// queue: what a pass of ours recorded in it runs there.
+    pub(crate) fn set_compute_queue(&mut self, compute: bool) {
+        self.compute_queue = compute;
+    }
+
+    /// Whether the title list is of a compute queue the host runs on its
+    /// compute queue ([`State::set_compute_queue`]).
+    #[cfg(test)]
+    pub(crate) fn compute_queue(&self) -> bool {
+        self.compute_queue
+    }
+
+    /// Right after a dispatch of `p`: when it is the title's water ray
+    /// prepass, the water it read goes to Ray Reconstruction's guides
+    /// (`crate::gbuffer::water`). Not from a list of the compute queue: the
+    /// guides are read on the graphics queue.
+    fn keep_rr_water(&mut self, list: &HostList, p: &HostPipeline) {
+        if !crate::gbuffer::water::wanted() || !p.stages.iter().any(|s| crate::gbuffer::water::is_prepass(&s.shader.hash)) {
+            return;
+        }
+        if self.compute_queue {
+            crate::gbuffer::water::on_compute_list();
+            return;
+        }
+        if let Some(bound) = self.rr_water_bound()
+            && crate::gbuffer::water::keep(list, bound)
+        {
+            self.after_foreign(list);
+        }
+    }
+
+    /// The water ray prepass' surface and depth, as its table binds them:
+    /// each a whole texture's first level and plane. A view of memory the
+    /// title placed is neither.
+    fn rr_water_bound(&self) -> Option<crate::gbuffer::water::Bound> {
+        let &Root::Table(table) = self.roots_ref(true).get(1)? else {
+            return None;
+        };
+        let read = |offset: u64| match crate::descriptor::view(table.wrapping_add(offset * 4))? {
+            View::Shader(r, None) => Some(r),
+            View::Shader(r, Some(d)) if crate::gbuffer::water::first_plane_2d(&d) => Some(r),
+            _ => None,
+        };
+        use crate::gbuffer::water::{Bound, DEPTH_ENTRY, SURFACE_ENTRY};
+        Some(Bound { surface: read(SURFACE_ENTRY)?, depth: read(DEPTH_ENTRY)? })
+    }
+
     fn set_again(&mut self, list: &HostList) {
         self.set_again_with(list, false);
     }
@@ -4040,8 +4466,9 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            // SAFETY: an open list and a live pipeline. Its first bind is made one thread at a
+            // time (`crate::pipeline::first_bind`).
+            p.first_bind.run(p.pso.as_raw() as usize, || unsafe { l.SetPipelineState(&p.pso) });
             self.host_pipeline = p.pso.as_raw() as usize;
             if p.mesh {
                 list.mesh_bound();
@@ -4168,6 +4595,13 @@ impl State {
             let mut arrays = [None; clancy_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
+                    if !srv && slot == clancy_shader::emit::SLOT_TABLES {
+                        // Ours: the 64 KiB of the scratch chunk the stage's
+                        // table lists lie in, as constants.
+                        // SAFETY: an open list, which holds the chunk.
+                        unsafe { self.sent.set(list, compute, param, Arg::Cbv, self.scratch.lists_window) };
+                        continue;
+                    }
                     if srv && slot == clancy_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -4680,11 +5114,14 @@ impl State {
         // frame.
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        static FRAME: AtomicU64 = AtomicU64::new(0);
-        static WHOLE_PASS: Mutex<()> = Mutex::new(());
         let frame = crate::frame::current();
-        let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
-            return Some(gpu);
+        let pass = match HEAP_GATE.turn(frame, pass_owed_on()) {
+            PassTurn::Run(pass) => pass,
+            PassTurn::Done => return Some(gpu),
+            PassTurn::Owed(stamp) => {
+                list.owe_heap_pass(stamp);
+                return Some(gpu);
+            }
         };
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
@@ -4697,11 +5134,13 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
-        let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = picks_first();
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
             .or_default();
+        let left = std::mem::take(&mut picks.left);
+        picks.pending.extend(left);
         #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut, unused_variables))]
         let (all, mut why) = picks.name_slots(host);
         #[cfg(feature = "diagnostics")]
@@ -4740,6 +5179,8 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        let named_in = started.elapsed();
+        let mut gone = Vec::new();
         for (n, &index) in slots.iter().enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
@@ -4807,8 +5248,9 @@ impl State {
                     }
                 }
             }
-            picks.update(index, now);
+            gone.extend(picks.update(index, now));
         }
+        let looked = started.elapsed();
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans = picks.published_spans();
@@ -4828,9 +5270,10 @@ impl State {
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
         pass.finish();
-        if ahead::on() {
-            ahead::start();
-        }
+        ahead::passed();
+        let us = |t: std::time::Duration| t.as_micros() as u64;
+        crate::hitch::heap_pass(us(started.elapsed()), us(named_in), us(looked - named_in), slots.len() as u64);
+        let_go(gone);
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
@@ -6281,15 +6724,17 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
-                .bytes
-                .iter()
-                .filter(|&&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(u32::from(k))
-                })
-                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
+            let viewed = {
+                let since = crate::cpucounts::view_clock();
+                let looked = !crate::perf_flags::slot_views_skip() || takes_slots(&table_plan.slot_bits, table_plan.every_slot);
+                let viewed = if looked {
+                    slot_viewed(&table_plan.slot_bits, table_plan.every_slot, reads, &built.bytes, &built.at, &built.entries)
+                } else {
+                    Vec::new()
+                };
+                crate::cpucounts::views(looked.then_some(built.bytes.len()), since);
+                viewed
+            };
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -6405,6 +6850,9 @@ impl State {
             }
             target = chunk;
         }
+        if plan.lists_cbv {
+            target = self.lists_as_constants(list, plan, compute, host, heap_key, target, words, starts)?;
+        }
         // Diagnostics: the lists' slots that show a destroyed object
         // (`crate::shows`).
         #[cfg(feature = "diagnostics")]
@@ -6428,6 +6876,92 @@ impl State {
             made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
         }
         Some(host.gpu_handle(view))
+    }
+
+    /// The lists of a stage that reads them as constants (`b<SLOT_TABLES>`),
+    /// which `starts` places in chunk `target`: in one 64 KiB window of a
+    /// chunk, each on 16 bytes, its address kept for the bind
+    /// ([`Scratch::lists_window`]). Lists that do not lie so are copied
+    /// together: whole, and theirs from then on, where all of them fit; else
+    /// the entries the program names (it reads no others, and they fit: the
+    /// translation saw to that), for this bind. Gives the chunk they lie in.
+    #[allow(clippy::too_many_arguments)]
+    fn lists_as_constants(
+        &mut self,
+        list: &HostList,
+        plan: &crate::pipeline::host::Plan,
+        compute: bool,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        mut target: usize,
+        words: &[u32],
+        starts: &mut [Placed],
+    ) -> Option<usize> {
+        // (the entries the program reads of a list, as its translation counted them:
+        // `clancy_shader::emit` `lists_fit_a_constant_buffer`; none of a table it names nothing of)
+        let read = |p: &Placed| {
+            let named = plan.tables.iter().find(|t| t.slot == p.slot).map_or(0, |t| t.named.len());
+            p.len.min(named)
+        };
+        let lie = |starts: &[Placed], chunk| {
+            starts.iter().all(|p| p.chunk == chunk).then(|| window_of(starts.iter().map(|p| (p.offset, read(p)))))?
+        };
+        let window = match lie(starts, target) {
+            Some(window) => window,
+            None => {
+                let whole = starts.iter().map(|p| p.len.next_multiple_of(4)).sum::<usize>() * 4 <= WINDOW as usize;
+                let take = |p: &Placed| if whole { p.len } else { read(p) };
+                let all: usize = starts.iter().map(|p| take(p).next_multiple_of(4)).sum();
+                if !whole {
+                    once!(
+                        words = starts.iter().map(|p| p.len).sum::<usize>(),
+                        read = all,
+                        "table lists as constants: a stage's lists are longer than a constant buffer, it is given the \
+                         entries it names"
+                    );
+                }
+                // Room for them on whichever side of a window's end.
+                let (chunk, offset, to) = self.place(list, heap_key, host, 2 * all)?;
+                let mut at = into_window(offset, all as u64 * 4);
+                for p in starts.iter_mut() {
+                    let n = take(p);
+                    if n == 0 {
+                        // Read nowhere: where the others are, nothing copied.
+                        (p.chunk, p.offset) = (chunk, at);
+                        continue;
+                    }
+                    {
+                        let from: &[u32] = match p.source {
+                            Source::Table(table) => &self.built_ref(compute, table).words,
+                            Source::Own(start) => &words[start..start + p.len],
+                        };
+                        // SAFETY: room for `all` words from the first of
+                        // them on, of the list's scratch memory, which
+                        // nothing else writes; `n` is within the list.
+                        unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(((at - offset) / 4) as usize), n) };
+                    }
+                    (p.chunk, p.offset) = (chunk, at);
+                    if whole && let Source::Table(table) = p.source {
+                        let built = self.built_mut(compute, table);
+                        (built.chunk, built.offset) = (chunk, at);
+                        crate::tablefill::add(crate::tablefill::N::Copied, 1);
+                    }
+                    at += n.next_multiple_of(4) as u64 * 4;
+                }
+                target = chunk;
+                let Some(window) = lie(starts, target) else {
+                    once!("draw: dropped, a stage's table lists do not fit a constant buffer");
+                    return None;
+                };
+                window
+            }
+        };
+        let raw = target as *mut std::ffi::c_void;
+        // SAFETY: the chunk's buffer, which the list holds.
+        let buffer = unsafe { ID3D12Resource::from_raw_borrowed(&raw) }?;
+        // SAFETY: a live buffer.
+        self.scratch.lists_window = unsafe { buffer.GetGPUVirtualAddress() } + window;
+        Some(target)
     }
 
     /// Makes `built` the list of the view table at `table`, descriptor
@@ -7455,7 +7989,7 @@ impl State {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
     }
 
-    /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom).
+    /// Draw the legacy frontend projection on its authored canvas.
     fn set_hud_scissors(&mut self, list: &HostList, viewport: D3D12_VIEWPORT) {
         map_hud_scissors_into(&mut self.hud_scissors, &self.scissors, viewport);
         scissors(list, &self.hud_scissors);
@@ -8019,6 +8553,7 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             list.draw_counts.dispatched();
+            self.keep_rr_water(list, p);
         } else {
             list.draw_counts.drew();
         }
@@ -8237,6 +8772,35 @@ fn entry_kind(entry: u32) -> ResourceType {
         crate::tablefill::UAV => ResourceType::Uav,
         _ => ResourceType::Cbv,
     }
+}
+
+/// Whether a program takes any entry of a table as a slot alone: those of
+/// `slot_bits` (entry k is bit k % 64 of word k / 64), or `every` one.
+/// Where it takes none, [`slot_viewed`] finds none.
+fn takes_slots(slot_bits: &[u64], every: bool) -> bool {
+    every || slot_bits.iter().any(|&w| w != 0)
+}
+
+/// Of a table's entries named by their bytes' place (`bytes`), those the
+/// stage reads and its program takes as a slot alone (`slot_bits`, `every`:
+/// [`takes_slots`]), each with the class the layout names it as (`at`: by
+/// entry of the table, one more than its place in `entries`).
+fn slot_viewed(
+    slot_bits: &[u64],
+    every: bool,
+    reads: Reads<'_>,
+    bytes: &[TableSlot],
+    at: &[TableSlot],
+    entries: &[u32],
+) -> Vec<(u32, ResourceType)> {
+    bytes
+        .iter()
+        .filter(|&&k| {
+            let slot = slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+            (every || slot) && reads.has(u32::from(k))
+        })
+        .filter_map(|&k| Some((u32::from(k), entry_kind(*entries.get(usize::from(*at.get(k as usize)?).checked_sub(1)?)?))))
+        .collect()
 }
 
 /// The word of the table entry at `handle`, made readable as `kind`, if its
@@ -9041,6 +9605,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_mip_change_keeps_the_memo_of_buffer_copies_and_a_buffer_change_empties_it() {
+        use crate::descriptor::stage;
+        let handle = crate::mips::HANDLE | 7 << 24 | 0x71;
+        let frame = 5;
+        let filled = |seq| Memo { slots: Vec::new(), filled: 1, seq, frame };
+        // (Other tests tell changes of buffers side by side: the count may
+        // move between two reads, but not every time.)
+        let kept = (0..64).any(|_| {
+            let mut memo = filled(stage::seq());
+            stage::mips_changed(&[handle]);
+            memo.at(stage::seq(), frame);
+            memo.filled == 1
+        });
+        assert!(kept, "a mip handle's change emptied the memo every time");
+        let mut memo = filled(stage::seq());
+        stage::changed(0x7600_0000, 0x7600_0010);
+        memo.at(stage::seq(), frame);
+        assert_eq!(memo.filled, 0);
+        // A new frame empties it too.
+        let mut memo = filled(stage::seq());
+        memo.at(memo.seq, frame + 1);
+        assert_eq!(memo.filled, 0);
+    }
+
+    #[test]
     fn a_vertex_or_index_view_is_cut_to_the_bytes_its_host_copy_has() {
         for (size, left, bytes) in [
             (64, 4096, 64),
@@ -9054,6 +9643,63 @@ mod tests {
         ] {
             assert_eq!(backed_view_bytes(size, left), bytes, "size {size}, left {left}");
         }
+    }
+
+    /// Looked for in a table no entry of which its program takes as a slot
+    /// alone, slot views are never found: leaving the look out changes
+    /// nothing. Over random tables, and with the entries found named so by
+    /// the rule itself (the look is not empty by accident).
+    #[test]
+    fn slot_views_are_found_only_where_the_program_takes_some() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let (mut left_out, mut found) = (0, 0);
+        for round in 0..20_000 {
+            let len = 1 + below(200) as usize;
+            // The layout's entries, in its order, and by entry of the table its place there.
+            let mut places: Vec<u16> = (0..len as u16).filter(|_| below(4) != 0).collect();
+            for i in (1..places.len()).rev() {
+                places.swap(i, below(i as u64 + 1) as usize);
+            }
+            let entries: Vec<u32> =
+                places.iter().map(|&k| u32::from(k) | (below(3) as u32) << crate::tablefill::CLASS_SHIFT).collect();
+            let mut at = vec![0u16; len];
+            for (i, &k) in places.iter().enumerate() {
+                at[usize::from(k)] = i as u16 + 1;
+            }
+            let bytes: Vec<TableSlot> = places.iter().copied().filter(|_| below(3) == 0).collect();
+            let named: Vec<Option<ResourceType>> = (0..len).map(|_| (below(2) == 0).then_some(ResourceType::Srv)).collect();
+            let picks: Vec<u32> = (0..len as u32).filter(|_| below(9) == 0).collect();
+            let reads = Reads { named: &named, bits: &[], picks: &picks };
+            // None (no word, or words of zeros, as a plan may hold), some, or every entry.
+            let slot_bits: Vec<u64> = match below(4) {
+                0 => Vec::new(),
+                1 => vec![0; below(4) as usize],
+                _ => (0..len.div_ceil(64)).map(|_| below(u64::MAX) & below(u64::MAX)).collect(),
+            };
+            let every = below(8) == 0;
+            let views = slot_viewed(&slot_bits, every, reads, &bytes, &at, &entries);
+            let rule: Vec<(u32, ResourceType)> = bytes
+                .iter()
+                .map(|&k| u32::from(k))
+                .filter(|&k| every || slot_bits.get(k as usize / 64).is_some_and(|w| w >> (k % 64) & 1 != 0))
+                .filter(|&k| named[k as usize].is_some() || picks.contains(&k))
+                .map(|k| (k, entry_kind(entries[places.iter().position(|&p| u32::from(p) == k).unwrap()])))
+                .collect();
+            assert!(views == rule, "round {round}");
+            if takes_slots(&slot_bits, every) {
+                found += views.len();
+            } else {
+                left_out += 1;
+                assert!(views.is_empty(), "round {round}: a view the switch would leave out");
+            }
+        }
+        assert!(left_out > 1_000 && found > 1_000, "{left_out} {found}");
     }
 
     /// Valid draws keep the exact products the unchecked code computed:
@@ -9392,9 +10038,9 @@ mod hud_scissors_reuse_tests {
 #[cfg(test)]
 mod picks_tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::Ordering;
 
-    use super::{HeapPass, Mutex, Picked, Picks};
+    use super::{HeapGate, HeapPass, PassTurn, Picked, Picks};
 
     fn snap_sorted(picks: &mut Picks<u32>) -> Vec<(u32, u64, u64)> {
         let mut out: Vec<(u32, u64, u64)> =
@@ -9425,46 +10071,46 @@ mod picks_tests {
         let a = Arc::new(1u32);
         let b = Arc::new(2u32);
 
-        picks.update(0, Some(Picked { copy: Some((a.clone(), 100, 500)), watch: (100, 500), entry: Some(10) }));
-        picks.update(1, Some(Picked { copy: Some((a.clone(), 200, 400)), watch: (200, 400), entry: Some(11) }));
-        picks.update(2, Some(Picked { copy: Some((b.clone(), 0, 64)), watch: (0, 64), entry: None }));
+        _ = picks.update(0, Some(Picked { copy: Some((a.clone(), 100, 500)), watch: (100, 500), entry: Some(10) }));
+        _ = picks.update(1, Some(Picked { copy: Some((a.clone(), 200, 400)), watch: (200, 400), entry: Some(11) }));
+        _ = picks.update(2, Some(Picked { copy: Some((b.clone(), 0, 64)), watch: (0, 64), entry: None }));
 
         let first = picks.published_spans();
         assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
         assert_eq!(snap_sorted(&mut picks), vec![(1, 100, 500), (2, 0, 64)]);
 
         // Identical update is a complete no-op and keeps the exact same Arc.
-        picks.update(0, Some(Picked { copy: Some((a.clone(), 100, 500)), watch: (100, 500), entry: Some(10) }));
-        picks.update(99, None);
+        _ = picks.update(0, Some(Picked { copy: Some((a.clone(), 100, 500)), watch: (100, 500), entry: Some(10) }));
+        _ = picks.update(99, None);
         let second = picks.published_spans();
         assert!(Arc::ptr_eq(&first, &second));
 
         // Interior range change inside [100, 500) does not invalidate the cached snapshot.
-        picks.update(1, Some(Picked { copy: Some((a.clone(), 250, 350)), watch: (250, 350), entry: Some(11) }));
+        _ = picks.update(1, Some(Picked { copy: Some((a.clone(), 250, 350)), watch: (250, 350), entry: Some(11) }));
         let third = picks.published_spans();
         assert!(Arc::ptr_eq(&first, &third));
         assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
 
         // Expanding the outer bound invalidates and updates the snapshot.
-        picks.update(1, Some(Picked { copy: Some((a.clone(), 50, 600)), watch: (50, 600), entry: Some(11) }));
+        _ = picks.update(1, Some(Picked { copy: Some((a.clone(), 50, 600)), watch: (50, 600), entry: Some(11) }));
         let fourth = picks.published_spans();
         assert!(!Arc::ptr_eq(&first, &fourth));
         assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
         assert_eq!(snap_sorted(&mut picks), vec![(1, 50, 600), (2, 0, 64)]);
 
         // Removing the outer-bound slot shrinks the span back to slot 0's [100, 500).
-        picks.update(1, None);
+        _ = picks.update(1, None);
         assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
         assert_eq!(snap_sorted(&mut picks), vec![(1, 100, 500), (2, 0, 64)]);
 
         // Removing the last slot of copy `b` removes `b` from the snapshot.
-        picks.update(2, None);
+        _ = picks.update(2, None);
         assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
         assert_eq!(snap_sorted(&mut picks), vec![(1, 100, 500)]);
         assert_eq!(picks.views, 1);
 
         // Removing the last remaining slot yields an empty snapshot.
-        picks.update(0, None);
+        _ = picks.update(0, None);
         assert_eq!(snap_sorted(&mut picks), Vec::<(u32, u64, u64)>::new());
         assert_eq!(picks.views, 0);
         assert!(picks.by_entry.is_empty());
@@ -9498,7 +10144,7 @@ mod picks_tests {
                     entry: (next() % 2 == 0).then_some(slot % 16),
                 })
             };
-            picks.update(slot, now);
+            _ = picks.update(slot, now);
             assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
         }
     }
@@ -9508,66 +10154,105 @@ mod picks_tests {
         let mut picks = Picks::<u32>::default();
         let copy = Arc::new(1);
         let weak = Arc::downgrade(&copy);
-        picks.update(0, Some(Picked { copy: Some((copy, 10, 20)), watch: (10, 20), entry: None }));
+        _ = picks.update(0, Some(Picked { copy: Some((copy, 10, 20)), watch: (10, 20), entry: None }));
 
         let reader = picks.published_spans();
-        picks.update(0, None);
+        _ = picks.update(0, None);
         assert_eq!(*reader[0].0, 1);
         drop(reader);
         assert_eq!(weak.strong_count(), 0, "the invalidated cache still owns the removed copy");
     }
 
     #[test]
-    fn heap_pass_publishes_only_after_refresh() {
-        let completed = AtomicU64::new(0);
-        let lock = Mutex::new(());
-        let pass = HeapPass::begin(&completed, &lock, 0).unwrap();
-        // Another recorder can read this stamp while the first is still refreshing.
-        assert_eq!(completed.load(Ordering::Acquire), 0);
-        pass.finish();
-        assert_eq!(completed.load(Ordering::Acquire), 1);
-        assert!(HeapPass::begin(&completed, &lock, 0).is_none());
+    fn a_list_records_on_behind_its_frames_pass_and_waits_for_it_at_its_close() {
+        let gate = HeapGate::new();
+        let PassTurn::Run(pass) = gate.turn(4, true) else { panic!("the first runs it") };
+        assert!(matches!(gate.turn(4, true), PassTurn::Owed(5)));
+        assert!(matches!(gate.turn(3, true), PassTurn::Owed(4)), "a newer pass covers an older frame");
+        std::thread::scope(|s| {
+            let closing = s.spawn(|| {
+                gate.settle(5);
+                gate.completed.load(Ordering::Acquire)
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(!closing.is_finished());
+            pass.finish();
+            assert_eq!(closing.join().unwrap(), 5);
+        });
+        assert!(matches!(gate.turn(4, true), PassTurn::Done));
+        gate.settle(5);
     }
 
-    fn run_heap_pass(gate: &AtomicU64, lock: &Mutex<()>, frame: u64) -> bool {
-        let Some(pass) = HeapPass::begin(gate, lock, frame) else { return false };
+    #[test]
+    fn a_pass_that_unwound_holds_no_list_up_and_the_next_runs_it() {
+        let gate = HeapGate::new();
+        let PassTurn::Run(pass) = gate.turn(1, true) else { panic!("the first runs it") };
+        drop(pass);
+        gate.settle(2);
+        assert!(matches!(gate.turn(1, true), PassTurn::Run(_)));
+    }
+
+    #[test]
+    fn a_newer_frames_pass_is_not_owed_to_an_older_one() {
+        let gate = HeapGate::new();
+        std::thread::scope(|s| {
+            let PassTurn::Run(old) = gate.turn(6, true) else { panic!("the first runs it") };
+            let newer = s.spawn(|| matches!(gate.turn(7, true), PassTurn::Run(_)));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(!newer.is_finished(), "waits for the older one, then runs its own");
+            old.finish();
+            assert!(newer.join().unwrap());
+        });
+    }
+
+    #[test]
+    fn heap_pass_publishes_only_after_refresh() {
+        let gate = HeapGate::new();
+        let pass = HeapPass::begin(&gate, 0).unwrap();
+        // Another recorder can read this stamp while the first is still refreshing.
+        assert_eq!(gate.completed.load(Ordering::Acquire), 0);
+        pass.finish();
+        assert_eq!(gate.completed.load(Ordering::Acquire), 1);
+        assert!(HeapPass::begin(&gate, 0).is_none());
+    }
+
+    fn run_heap_pass(gate: &HeapGate, frame: u64) -> bool {
+        let Some(pass) = HeapPass::begin(gate, frame) else { return false };
         pass.finish();
         true
     }
 
     #[test]
     fn heap_pass_frame_gate_rejects_out_of_order_and_duplicate_frames() {
-        let gate = AtomicU64::new(0);
-        let lock = Mutex::new(());
+        let gate = HeapGate::new();
         let frames = [0u64, 0, 11, 10, 11, 12];
-        let admitted: Vec<bool> = frames.iter().map(|&f| run_heap_pass(&gate, &lock, f)).collect();
+        let admitted: Vec<bool> = frames.iter().map(|&f| run_heap_pass(&gate, f)).collect();
         assert_eq!(admitted, vec![true, false, true, false, false, true]);
-        assert_eq!(gate.load(Ordering::Relaxed), 13);
+        assert_eq!(gate.completed.load(Ordering::Relaxed), 13);
 
-        assert!(run_heap_pass(&gate, &lock, u64::MAX - 2));
-        assert_eq!(gate.load(Ordering::Acquire), u64::MAX - 1);
-        assert!(run_heap_pass(&gate, &lock, u64::MAX - 1));
-        assert_eq!(gate.load(Ordering::Acquire), u64::MAX);
-        assert!(!run_heap_pass(&gate, &lock, u64::MAX));
-        assert!(!run_heap_pass(&gate, &lock, 0));
+        assert!(run_heap_pass(&gate, u64::MAX - 2));
+        assert_eq!(gate.completed.load(Ordering::Acquire), u64::MAX - 1);
+        assert!(run_heap_pass(&gate, u64::MAX - 1));
+        assert_eq!(gate.completed.load(Ordering::Acquire), u64::MAX);
+        assert!(!run_heap_pass(&gate, u64::MAX));
+        assert!(!run_heap_pass(&gate, 0));
     }
 
     #[test]
     fn heap_pass_fast_path_and_gate_agree_at_saturation() {
-        let gate = AtomicU64::new(0);
-        let lock = Mutex::new(());
-        let fast_path = |frame: u64| gate.load(Ordering::Acquire) >= frame.saturating_add(1);
+        let gate = HeapGate::new();
+        let fast_path = |frame: u64| gate.completed.load(Ordering::Acquire) >= frame.saturating_add(1);
 
         assert!(!fast_path(u64::MAX - 2));
-        assert!(run_heap_pass(&gate, &lock, u64::MAX - 2));
+        assert!(run_heap_pass(&gate, u64::MAX - 2));
         assert!(fast_path(u64::MAX - 2));
 
         // Both recorders miss the fast path. By the time the earlier frame
         // acquires the mutex, the later frame has already finished.
         assert!(!fast_path(u64::MAX - 1));
         assert!(!fast_path(u64::MAX));
-        assert!(run_heap_pass(&gate, &lock, u64::MAX));
-        assert!(!run_heap_pass(&gate, &lock, u64::MAX - 1));
+        assert!(run_heap_pass(&gate, u64::MAX));
+        assert!(!run_heap_pass(&gate, u64::MAX - 1));
 
         assert!(fast_path(u64::MAX - 2));
         assert!(fast_path(u64::MAX - 1));
@@ -9594,7 +10279,7 @@ mod picks_tests {
         assert!(!base.same(&no_copy));
 
         let mut picks = Picks::<u32>::default();
-        picks.update(3, Some(base));
+        _ = picks.update(3, Some(base));
 
         #[cfg(feature = "diagnostics")]
         {
@@ -9607,13 +10292,13 @@ mod picks_tests {
         }
 
         let snap = picks.published_spans();
-        picks.update(3, Some(identical));
+        _ = picks.update(3, Some(identical));
         assert!(Arc::ptr_eq(&snap, &picks.published_spans()));
-        picks.update(3, Some(diff_entry));
+        _ = picks.update(3, Some(diff_entry));
         assert!(!picks.by_entry.contains(&(7, 3)));
         assert!(picks.by_entry.contains(&(8, 3)));
         let snap = picks.published_spans();
-        picks.update(3, Some(diff_range));
+        _ = picks.update(3, Some(diff_range));
         assert!(!Arc::ptr_eq(&snap, &picks.published_spans()));
     }
 
@@ -9633,7 +10318,7 @@ mod picks_tests {
             let from = slot_in_copy * 256;
             let to = from + 1024;
             let watch_base = (copy_idx as u64) * 0x1_0000;
-            picks.update(
+            _ = picks.update(
                 slot,
                 Some(Picked {
                     copy: Some((copies[copy_idx].clone(), from, to)),
@@ -9693,7 +10378,7 @@ mod picks_tests {
                 let from = slot_in_copy * 256;
                 let to = from + 1024;
                 let watch_base = (copy_idx as u64) * 0x1_0000;
-                picks.update(
+                _ = picks.update(
                     slot,
                     Some(Picked {
                         copy: Some((copies[copy_idx].clone(), from, to)),

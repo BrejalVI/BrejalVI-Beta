@@ -17,23 +17,52 @@ pub const PRIORITY_VERSION: &str = "1";
 /// button), where before 1.9.2 it closed by default.
 pub const STAY_VERSION: &str = "1";
 
+/// The weather fix is off by default in 2.0 (the owner's: it writes the season into the saves), and is
+/// never turned on by the launcher. Settings saved before (with no `weather_version`) get the version
+/// once and keep their choice ([`crate::play::weather_version_once`]).
+pub const WEATHER_VERSION: &str = "1";
+
+/// The draw distances of the Light profile and of the suggestion on small cards before 2.0 are put
+/// back once, for settings saved before (with no `distances_version`):
+/// [`crate::play::distances_back_once`].
+pub const DISTANCES_VERSION: &str = "1";
+
+/// Motion blur, turned off by the suggestion (from 7) and the PS5 Pro profile before 2.0, is put back
+/// to the game's own once, for settings saved before (with no `effects_version`):
+/// [`crate::play::effects_back_once`].
+pub const EFFECTS_VERSION: &str = "1";
+
+/// The Ultimate Edition and the Vice City Pack are on by default since 2.0 (the owner's); settings
+/// saved before (with no `store_version`) are turned on once, and a choice made after that stays
+/// ([`crate::play::store_on_once`]).
+pub const STORE_VERSION: &str = "1";
+
+/// The frame-rate cap's default is the game's own, 30, since 2.0 (the owner's; 60 before). Settings saved
+/// before (with no `rate_version`) have a cap of 60 put back to it once ([`crate::play::rate_back_once`]).
+pub const RATE_VERSION: &str = "1";
+
 /// Every key with its default, in the order they are written.
 pub const DEFAULTS: &[(&str, &str)] = &[
     ("ui_language", ""),
     ("game_dir", ""),
     ("console", "series-x"),
+    // The engine the game runs in: `normal` (clancy.exe) or `native` ([`crate::engine`]).
+    ("engine", "native"),
     ("language", "auto"),
     ("skip_intro", "off"),
     ("window_mode", "borderless"),
     ("monitor", "primary"),
     ("resolution", "default"),
     ("screen_size", "on"),
-    ("frame_rate", "60"),
+    ("frame_rate", "30"),
     ("vsync", "off"),
-    ("even_pacing", "off"),
+    ("frame_pacing", "on"),
     ("hdr", "off"),
     ("exposure", "0"),
     ("upscaler", "fsr native"),
+    // The benchmark's scene (`default`, the city's centre the same for every PC, or the player's
+    // `save`) and the frame rate its proposal aims at.
+    ("bench_scene", "default"),
     ("fsr_version", "newest"),
     ("dlss_version", "newest"),
     ("anisotropy", "off"),
@@ -57,6 +86,11 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("perf_panel", "off"),
     ("audio_lock", "auto"),
     ("weather_fix", "off"),
+    ("weather_version", WEATHER_VERSION),
+    ("distances_version", DISTANCES_VERSION),
+    ("effects_version", EFFECTS_VERSION),
+    ("store_version", STORE_VERSION),
+    ("rate_version", RATE_VERSION),
     ("cache_dir", ""),
     ("data_dir", ""),
     ("cache_old_seen", "0"),
@@ -65,20 +99,44 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("metrics", "off"),
     ("pipelines_all", "off"),
     ("pipeline_wait", "off"),
+    // The most threads that compile shaders (`CLANCY_SHADER_THREADS`): 0 is the layer's own count.
+    ("shader_threads", "0"),
     ("priority", "on"),
     ("mmcss", "on"),
     ("priority_version", PRIORITY_VERSION),
     ("mods", "on"),
-    ("store_ultimate", "off"),
-    ("store_vice_city", "off"),
+    // DLSS INT8 (Mods, experimental): off until the player turns it on and its package is fetched;
+    // its mode, and whether it makes the generated frames. Never exported nor imported (it loads DLLs).
+    ("dlss_int8", "off"),
+    ("dlss_int8_mode", "auto-performance"),
+    ("dlss_int8_fg", "off"),
+    ("store_ultimate", "on"),
+    ("store_vice_city", "on"),
     ("store_owned", ""),
     ("extra", ""),
     ("reco_version", ""),
+    // The suggestion applied by itself at a new folder's first PLAY: `1` until Graphics is opened
+    // (Home says so meanwhile), then `2`.
+    ("reco_auto", ""),
     ("driver_dismissed", ""),
     ("shaders_seen", ""),
+    // What the shaders were last prepared for (`version|shader key|driver`, [`crate::preload::Prepared`]),
+    // and whether PLAY's question before its first preparation was answered yes.
+    ("prepared_for", ""),
+    ("prepare_asked", ""),
+    ("prepare_tries", ""),
+    // When PLAY last prepared because the driver had lost its shaders (seconds since 1970).
+    ("driver_prepared", ""),
     ("rebar_seen", ""),
+    // The microcode of an Intel processor that may grow unstable, said once ("0x11d").
+    ("cpu_seen", ""),
+    // The notes shown once in a box (the first visit of their page), then as a page's note:
+    // their names, comma separated.
+    ("notes_seen", ""),
     ("save_backup", "on"),
     ("memory_check", "on"),
+    // PLAY prepares the shaders first after an update, a clean install or another driver (Support).
+    ("prepare_auto", "on"),
     ("close_on_play", "off"),
     ("stay_version", STAY_VERSION),
     ("last_tab", "game"),
@@ -88,12 +146,26 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("update_tests", "off"),
     ("saves_import", "ask"),
     ("crash_seen", "0"),
+    // The version installed before the last install that worked (Support's "Back to").
+    ("prev_version", ""),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
 /// kept by the caller); the language of the launcher and the hidden keys are not touched.
-pub const RESET_KEEPS: &[&str] =
-    &["ui_language", "game_dir", "last_tab", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen", "prompts_version", "priority_version"];
+pub const RESET_KEEPS: &[&str] = &[
+    "ui_language", "game_dir", "last_tab", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen", "prompts_version", "priority_version", "notes_seen", "prev_version",
+    "prepared_for", "prepare_asked", "prepare_tries", "driver_prepared",
+    "weather_version",
+    "distances_version",
+    "effects_version",
+    "store_version",
+    "rate_version",
+];
+
+/// The default of `key`; `None` for a key the launcher does not keep.
+pub fn default_of(key: &str) -> Option<&'static str> {
+    DEFAULTS.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -127,6 +199,8 @@ impl Settings {
         let mut prompts_version = None;
         let mut priority_version = None;
         let mut stay_version = None;
+        let (mut known, mut weather_version, mut distances_version, mut store_version) = (false, false, false, false);
+        let (mut effects_version, mut rate_version) = (false, false);
         for line in text.lines() {
             let line = line.trim_start_matches('\u{feff}');
             let Some((key, value)) = line.split_once('=') else { continue };
@@ -143,7 +217,30 @@ impl Settings {
             if key == "stay_version" {
                 stay_version = Some(value.trim());
             }
+            known |= default_of(key).is_some();
+            weather_version |= key == "weather_version";
+            distances_version |= key == "distances_version";
+            effects_version |= key == "effects_version";
+            store_version |= key == "store_version";
+            rate_version |= key == "rate_version";
             s.set(key, value.trim());
+        }
+        // Saved before 2.0: no version of it, for the window to turn it on once.
+        if known && !weather_version {
+            s.set("weather_version", "");
+        }
+        // Likewise for the distances put back once, and the store's content turned on once.
+        if known && !distances_version {
+            s.set("distances_version", "");
+        }
+        if known && !effects_version {
+            s.set("effects_version", "");
+        }
+        if known && !store_version {
+            s.set("store_version", "");
+        }
+        if known && !rate_version {
+            s.set("rate_version", "");
         }
         // Written before 1.7.4 (see [`PROMPTS_VERSION`]): `xbox`, the old default, becomes `auto`.
         if prompts_version != Some(PROMPTS_VERSION) {
@@ -183,7 +280,7 @@ impl Settings {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        std::fs::write(path, self.text())
+        crate::options::write_whole(path, &self.text())
     }
 
     /// The choices back to their defaults, but the game folder (`game_dir`) and what
@@ -263,6 +360,29 @@ mod tests {
     }
 
     #[test]
+    fn a_file_from_before_the_weather_fixs_default_says_so() {
+        let new = Settings::default();
+        assert!(!new.on("weather_fix") && new.get("weather_version") == WEATHER_VERSION, "off by default (2.0)");
+        let old = Settings::parse("weather_fix = off\r\n");
+        assert!(!old.on("weather_fix") && old.get("weather_version").is_empty());
+        // Turned off since: kept.
+        let mut s = Settings::default();
+        s.set("weather_fix", "off");
+        assert_eq!(Settings::parse(&s.text()), s);
+    }
+
+    #[test]
+    fn a_keys_default_is_found_by_its_name() {
+        assert_eq!(default_of("upscaler"), Some("fsr native"));
+        assert_eq!(default_of("priority"), Some("on"));
+        assert_eq!(default_of("game_dir"), Some(""));
+        assert_eq!(default_of("bogus"), None);
+        for (k, v) in DEFAULTS {
+            assert_eq!(default_of(k), Some(*v));
+        }
+    }
+
+    #[test]
     fn reset_keeps_the_folder_and_the_hidden_keys() {
         let mut s = Settings::default();
         s.set("upscaler", "game taa");
@@ -273,5 +393,20 @@ mod tests {
         assert_eq!(s.get("crash_seen"), "42");
         assert_eq!(s.get("ui_language"), "pt");
         assert_eq!(s.get("game_dir"), "C:\\g");
+    }
+
+    #[test]
+    fn the_shaders_are_prepared_by_default_and_what_was_prepared_outlives_a_reset() {
+        let mut s = Settings::default();
+        assert!(s.on("prepare_auto"));
+        assert_eq!(s.get("prepared_for"), "");
+        s.set("prepare_auto", "off");
+        s.set("prepared_for", "2.0.0|manifest 0123abcd.3|32.0.15.6094");
+        s.set("prepare_asked", "1");
+        let back = Settings::parse(&s.text());
+        assert_eq!(back, s);
+        s.reset("C:\\g");
+        assert!(s.on("prepare_auto"));
+        assert_eq!((s.get("prepared_for"), s.get("prepare_asked")), ("2.0.0|manifest 0123abcd.3|32.0.15.6094", "1"));
     }
 }

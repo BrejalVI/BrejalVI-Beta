@@ -440,6 +440,20 @@ fn spare_state() -> crate::draw::State {
     SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
 }
 
+/// Whether a title list of queue kind `kind` runs on the host's compute
+/// queue (`crate::draw::State::set_compute_queue`).
+fn on_compute_queue(kind: u32) -> bool {
+    crate::queues::for_kind(kind) == crate::queues::COMPUTE
+}
+
+/// A spare draw state ([`spare_state`]) for a title list of queue kind
+/// `kind`: marked with that list's queue, whichever list had it before.
+fn spare_state_for(kind: u32) -> crate::draw::State {
+    let mut state = spare_state();
+    state.set_compute_queue(on_compute_queue(kind));
+    state
+}
+
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
 fn idle_list() -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
@@ -756,6 +770,65 @@ fn waited(address: u64, bytes: usize) -> bool {
     (address & !7..address + bytes as u64).step_by(8).any(|word| words.contains(&word))
 }
 
+/// With `CLANCY_SUBMIT_MERGE`: per 8-byte word a wait has named, the host
+/// queues (`crate::queues`, a bit each) whose submissions stood at such a
+/// wait. Named when the title gives the waiting lists to a queue
+/// ([`waited_from`]); as with [`WAITED`], the first frame's waits name
+/// the slots for the frames after.
+static WAITED_FROM: std::sync::Mutex<Option<std::collections::HashMap<u64, u8>>> = std::sync::Mutex::new(None);
+
+/// Notes in `words` that host queue `queue` waits for the `bytes` at
+/// `address` ([`WAITED_FROM`]).
+fn note_waited_from(words: &mut std::collections::HashMap<u64, u8>, address: u64, bytes: u64, queue: usize) {
+    if address == 0 || queue >= 8 {
+        return;
+    }
+    for word in (address & !7..address + bytes.max(1)).step_by(8) {
+        *words.entry(word).or_default() |= 1 << queue;
+    }
+}
+
+/// Whether in `words` a host queue other than `queue` waits for any of the
+/// `bytes` at `address` ([`WAITED_FROM`]).
+fn waited_by_another(words: &std::collections::HashMap<u64, u8>, address: u64, bytes: u64, queue: usize) -> bool {
+    let own = if queue < 8 { 1u8 << queue } else { 0 };
+    (address & !7..address + bytes.max(1))
+        .step_by(8)
+        .any(|word| words.get(&word).is_some_and(|&queues| queues & !own != 0))
+}
+
+/// The waits in `parts` are given to host queue `queue` ([`WAITED_FROM`];
+/// only with `CLANCY_SUBMIT_MERGE` on in some phase of the run).
+pub(crate) fn waited_from(parts: &Parts, queue: usize) {
+    if !crate::perf_flags::submit_merge_ever() || parts.iter().all(|p| p.0.is_empty()) {
+        return;
+    }
+    let mut from = WAITED_FROM.lock().unwrap_or_else(|e| e.into_inner());
+    let words = from.get_or_insert_with(Default::default);
+    for wait in parts.iter().flat_map(|p| p.0.iter()) {
+        let (address, bytes) = wait.place();
+        note_waited_from(words, address as u64, bytes as u64, queue);
+    }
+}
+
+/// Whether a submission to host queue `queue` may send `list` and the
+/// lists after it in one `ExecuteCommandLists` call, with no fence signal
+/// behind the bottom-of-pipe value write `list` ends at
+/// (`CLANCY_SUBMIT_MERGE`, `crate::host::Host::submit`): no wait of the
+/// other host queue has named any memory `list` writes at its end. A
+/// waiter on `queue` itself is sent after this submission, behind all of
+/// it, and the CPU sees the write when the whole flight has landed, so
+/// the signal there gives neither of them anything earlier.
+pub(crate) fn write_end_mergeable(writes: &[(usize, Written, usize)], queue: usize) -> bool {
+    let from = WAITED_FROM.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(words) = from.as_ref() else {
+        return true;
+    };
+    !writes
+        .iter()
+        .any(|&(at, _, bytes)| waited_by_another(words, at as u64, bytes as u64, queue))
+}
+
 /// A bottom-of-pipe value write into memory a value wait has named
 /// ([`WAITED`]), recorded into list `this`: on the console it is made when
 /// the work recorded before it in the queue has run, and a queue waiting
@@ -920,7 +993,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let spare = spare_state();
+        let spare = spare_state_for(list.kind);
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
@@ -1015,7 +1088,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let spare = spare_state();
+        let spare = spare_state_for(list.kind);
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
         let mut places = Vec::with_capacity(earlier.len() + 1);
         for part in earlier {
@@ -1131,6 +1204,7 @@ fn new_list(
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
+            state.set_compute_queue(on_compute_queue(kind));
             std::sync::Mutex::new(state)
         },
         earlier: Vec::new(),
@@ -1214,6 +1288,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     clancy_tracy::title_thread_name("title: records lists");
     raise_recording_thread();
+    crate::overlay::warnings::note_recording_thread();
     let _zone = clancy_tracy::zone!("list: reset");
     // A deferred list is translated through its last recording first, and
     // what those records held let go.
@@ -1242,11 +1317,14 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
+    // SAFETY: the title passes one of our lists.
+    let kind = unsafe { (*this.cast::<List>()).kind };
     with_state(this, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
+        state.set_compute_queue(on_compute_queue(kind));
     });
     S_OK
 }
@@ -1267,8 +1345,13 @@ pub(crate) struct Barrier {
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far), or is a transition of a texture:
 /// recorded here as the texture barrier it stands for
-/// (`crate::barriers::title_transition`).
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+/// (`crate::barriers::title_transition`), or put in `moved` to be recorded with
+/// the call's other transitions.
+fn host_barrier(
+    list: &crate::host::HostList,
+    b: &Barrier,
+    moved: Option<&mut Vec<crate::barriers::Transition>>,
+) -> Option<Barrier> {
     use windows::core::Interface;
     // A title texture's host texture is named by enhanced barriers alone
     // (`crate::barriers`): a legacy barrier that names one names no
@@ -1295,7 +1378,11 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             }
             if crate::resource::host_side(b.first).is_some() {
                 let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-                crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
+                let (resource, after) = (b.first as usize, b.last as u32);
+                match moved {
+                    Some(moved) => moved.push(crate::barriers::Transition { resource, subresource, before, after }),
+                    None => crate::barriers::title_transition(list, resource, subresource, before, after),
+                }
             }
             None
         }
@@ -1375,10 +1462,14 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 fn barriers_now(this: This, barriers: &[Barrier]) {
     if let Some(list) = host_list(this) {
         list.leave_mesh();
+        let grouped = crate::barriers::grouped();
+        let mut moved = Vec::new();
         let mut host: Vec<Barrier> = barriers
             .iter()
-            .filter_map(|b| host_barrier(list, b))
+            .filter_map(|b| host_barrier(list, b, grouped.then_some(&mut moved)))
             .collect();
+        // (Ahead of the call's other barriers, as one by one.)
+        crate::barriers::title_transitions(list, &moved);
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
@@ -3897,6 +3988,77 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
 mod wait_tests;
+
+/// `CLANCY_SUBMIT_MERGE`: which value writes still end their call.
+#[cfg(test)]
+mod state_queue_tests {
+    use super::{SPARE_STATES, spare_state_for};
+
+    /// A state cleared and given back to the pool by a list of one queue
+    /// goes to a list of the other with the new list's queue.
+    #[test]
+    fn a_spare_state_takes_the_queue_of_the_list_it_goes_to() {
+        // Kinds as the title makes lists: 0 direct, 2 compute (CLANCY_ONE_QUEUE unset).
+        for (from, to) in [(true, 0), (false, 2), (true, 2), (false, 0)] {
+            let mut state = crate::draw::State::default();
+            state.set_compute_queue(from);
+            state.clear();
+            assert!(!state.compute_queue(), "a cleared state keeps no queue");
+            state.set_compute_queue(from);
+            SPARE_STATES.lock().unwrap().push(state);
+            assert_eq!(spare_state_for(to).compute_queue(), to == 2, "from {from} to kind {to}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod waited_from_tests {
+    use super::{note_waited_from, waited_by_another};
+    use crate::queues::{COMPUTE, GRAPHICS};
+    use std::collections::HashMap;
+
+    #[test]
+    fn a_write_no_wait_named_merges() {
+        let words = HashMap::new();
+        assert!(!waited_by_another(&words, 0x1000, 8, GRAPHICS));
+        assert!(!waited_by_another(&words, 0x1000, 4, COMPUTE));
+    }
+
+    #[test]
+    fn a_write_only_its_own_queue_waits_for_merges() {
+        let mut words = HashMap::new();
+        note_waited_from(&mut words, 0x1000, 8, GRAPHICS);
+        assert!(!waited_by_another(&words, 0x1000, 8, GRAPHICS));
+        // The same word, from the other queue's side, is waited for by graphics.
+        assert!(waited_by_another(&words, 0x1000, 8, COMPUTE));
+    }
+
+    #[test]
+    fn a_write_the_other_queue_waits_for_keeps_its_signal() {
+        let mut words = HashMap::new();
+        note_waited_from(&mut words, 0x2000, 8, COMPUTE);
+        assert!(waited_by_another(&words, 0x2000, 8, GRAPHICS));
+        // Waited from both: still the other queue's.
+        note_waited_from(&mut words, 0x2000, 8, GRAPHICS);
+        assert!(waited_by_another(&words, 0x2000, 8, GRAPHICS));
+    }
+
+    #[test]
+    fn words_are_matched_by_their_8_bytes() {
+        let mut words = HashMap::new();
+        // A 4-byte wait at the upper half names the whole word.
+        note_waited_from(&mut words, 0x3004, 4, COMPUTE);
+        assert!(waited_by_another(&words, 0x3000, 4, GRAPHICS));
+        assert!(waited_by_another(&words, 0x3004, 4, GRAPHICS));
+        // A write spanning two words, the second named.
+        assert!(waited_by_another(&words, 0x2ffc, 8, GRAPHICS));
+        // The next word is not named.
+        assert!(!waited_by_another(&words, 0x3008, 8, GRAPHICS));
+        // Address 0 is no memory.
+        note_waited_from(&mut words, 0, 8, COMPUTE);
+        assert!(!waited_by_another(&words, 0, 8, GRAPHICS));
+    }
+}
 
 /// A copy of a subresource past the texture's last must not be recorded:
 /// the layout lookup finds none, which is not the no-bracket path.

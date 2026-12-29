@@ -23,6 +23,8 @@ pub(super) enum Store {
     InvertY,
     WheelInvert,
     VehicleAutoCenter,
+    /// The mouse flies in the pilot's seat (`flight_mouse`).
+    FlightMouse,
 }
 
 /// A row backed by the menu file or the live controls store.
@@ -55,6 +57,7 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "invert_y", store: Store::InvertY, values: OFF_ON, first: None },
     Start { key: "wheel_invert", store: Store::WheelInvert, values: OFF_ON, first: None },
+    Start { key: "flight_mouse", store: Store::FlightMouse, values: OFF_ON, first: None },
     Start {
         key: "controls",
         store: Store::Menu,
@@ -64,7 +67,17 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "prompts",
         store: Store::Menu,
-        values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("nintendo", "Nintendo"), ("keys", "look.prompts.keys")],
+        // The values of `clancy_game::prompts::PROMPT_WORDS`; the pads' names are not translated.
+        values: &[
+            ("auto", "menu.choice.auto"),
+            ("xbox", "Xbox Series"),
+            ("xbox360", "Xbox 360"),
+            ("playstation", "PlayStation 5"),
+            ("ps4", "PlayStation 4"),
+            ("nintendo", "Nintendo Switch"),
+            ("steamdeck", "Steam Deck"),
+            ("keys", "look.prompts.keys"),
+        ],
         first: Some("CLANCY_PROMPTS"),
     },
     Start {
@@ -138,6 +151,7 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("CLANCY_PERF_OVERLAY"),
     },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("CLANCY_NO_ADVISOR") },
+    Start { key: "perf_warnings", store: Store::Menu, values: ON_OFF, first: Some("CLANCY_PERF_WARNINGS") },
     Start {
         key: "panel_shown",
         store: Store::Menu,
@@ -221,10 +235,10 @@ pub(super) fn name(text: &'static str) -> &'static str {
 pub(super) fn live_now(o: &Start) -> bool {
     match o.store {
         Store::VehicleAutoCenter => crate::vehicle::auto_center_hook_active(),
-        Store::Sensitivity | Store::InvertY | Store::WheelInvert => true,
+        Store::Sensitivity | Store::InvertY | Store::WheelInvert | Store::FlightMouse => true,
         Store::Menu => matches!(
             o.key,
-            "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
+            "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "perf_warnings"
         ) || o.key.starts_with("panel_")
             || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live()),
     }
@@ -265,6 +279,7 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
         }
         Store::InvertY => usize::from(mouse::look_invert_y()),
         Store::WheelInvert => usize::from(mouse::wheel_invert()),
+        Store::FlightMouse => usize::from(mouse::flight_mouse()),
         Store::VehicleAutoCenter => {
             let value = mouse::vehicle_auto_center_mode().ini_value();
             o.values.iter().position(|&(v, _)| v == value).unwrap_or(0)
@@ -386,12 +401,7 @@ fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
             "gamepad" | "controller" => find("pad"),
             _ => None,
         },
-        "prompts" => match lower.as_str() {
-            "switch" | "switch-pro" => find("nintendo"),
-            "ps" | "ps5" | "dualsense" => find("playstation"),
-            "mnk" | "kbm" | "keyboard" => find("keys"),
-            _ => None,
-        },
+        "prompts" => clancy_game::prompts::prompts_value(&lower).and_then(find),
         "display_mode" => super::display::mode_named(&lower).and_then(find),
         "panel_scale" | "panel_opacity" => find(lower.trim_end_matches('%').trim()),
         "panel_corner" => find(&lower.replace('_', "-")),
@@ -458,6 +468,7 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         Store::Sensitivity => Some(mouse::set_sensitivity(value.parse().expect("numeric sensitivity choice"))),
         Store::InvertY => Some(mouse::set_invert_y(value == "1")),
         Store::WheelInvert => Some(mouse::set_wheel_invert(value == "1")),
+        Store::FlightMouse => Some(mouse::set_flight_mouse(value == "1")),
         Store::VehicleAutoCenter => Some(mouse::set_vehicle_auto_center_mode(
             mouse::AutoCenterMode::parse(value).expect("vehicle auto-center choice"),
         )),
@@ -507,6 +518,12 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         // At once: the panels read it at their next painting.
         clancy_gpu::overlay::panels::set(o.key, value);
         println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+        return;
+    }
+    if o.key == "perf_warnings" {
+        // At once: the warnings' thread looks at the switch each second.
+        clancy_gpu::overlay::warnings::set_on(value != "0");
+        println!("settings       menu: perf_warnings -> {}", name(o.values[to].1));
         return;
     }
     if o.key == "ds_trigger_strength" {
@@ -658,6 +675,8 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
 /// Starts clancy again with the same command line and ends this run. The
 /// variables `clancy run` set from the menu's file are left out, so the new
 /// run reads that file again. False if the new run could not be started.
+// (Under test the menu counts its restarts instead: `look::restart`.)
+#[cfg_attr(test, allow(dead_code))]
 pub(super) fn restart() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut cmd = std::process::Command::new(exe);
@@ -1021,6 +1040,22 @@ mod tests {
         assert_eq!(val("prompts", "xbox"), Some("xbox"));
         assert_eq!(val("prompts", "ps5"), Some("playstation"));
         assert_eq!(val("prompts", "keyboard"), Some("keys"));
+        for (raw, value) in [
+            ("xbox360", "xbox360"),
+            ("x360", "xbox360"),
+            ("ps4", "ps4"),
+            ("DualShock4", "ps4"),
+            ("steamdeck", "steamdeck"),
+            ("steam-deck", "steamdeck"),
+            ("deck", "steamdeck"),
+            ("series", "xbox"),
+        ] {
+            assert_eq!(val("prompts", raw), Some(value), "{raw}");
+        }
+        // Every word the variable takes is a value of the row.
+        for (word, value) in clancy_game::prompts::PROMPT_WORDS {
+            assert_eq!(val("prompts", word), Some(*value), "{word}");
+        }
 
         assert_eq!(val("advisor", "1"), Some("0"));
         assert_eq!(val("advisor", "true"), Some("0"));

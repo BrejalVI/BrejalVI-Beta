@@ -70,6 +70,9 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// A list bound it before any draw or dispatch with it asked
+    /// ([`ask_ahead`]): kept once made, as an asked one is.
+    ahead: AtomicBool,
     /// Created by the title during its world's load (after the menu's hold,
     /// before the render phases): made and kept, since the world draws it
     /// within seconds ([`created`]).
@@ -154,6 +157,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            ahead: AtomicBool::new(false),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -182,6 +186,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            ahead: AtomicBool::new(false),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -251,8 +256,7 @@ impl Pending {
             return;
         }
         // The driver's compiler crashed on this pipeline before: never made,
-        // without waking a worker. Ported from RedHex, from eikkapine/jaxe
-        // amd 09023980 (clancy #208: amdxc64.dll+0x861b9f).
+        // without waking a worker (clancy #208: amdxc64.dll+0x861b9f).
         if let Some(by_removal) = bad_entry(&self.key) {
             SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
             if by_removal {
@@ -337,14 +341,14 @@ impl Pending {
             super::manifest::mode(),
             warming,
             expected.is_some(),
-            expected.as_deref().is_some_and(super::blobs::on_disk),
+            !super::drivercheck::recheck() && expected.as_deref().is_some_and(super::blobs::on_disk),
         );
         let skip = decision == super::manifest::Warm::Skip;
         let warmed = warm_or_make(
             skip,
             || {
                 forget_described();
-                let (made, passed) = super::blobs::unless_on_disk(warming, host);
+                let (made, passed) = super::blobs::unless_on_disk(warming && !super::drivercheck::recheck(), host);
                 let name = super::blobs::take_last_name();
                 let checked = match (decision, expected.as_deref()) {
                     (super::manifest::Warm::Verify, Some(expected)) => {
@@ -405,7 +409,7 @@ impl Pending {
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
-            drop(made);
+            crate::warm_release::release(made);
         }
         {
             let (lock, done) = &DONE;
@@ -431,7 +435,7 @@ impl Pending {
             return false;
         }
         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if self.asked.load(Ordering::Relaxed) != u64::MAX {
+        if self.asked.load(Ordering::Relaxed) != u64::MAX || self.ahead.load(Ordering::Relaxed) {
             return false;
         }
         self.warmed.store(true, Ordering::Relaxed);
@@ -440,7 +444,7 @@ impl Pending {
     }
 
     pub(super) fn needs_blob_only(&self, keep_resident: bool) -> bool {
-        !keep_resident && self.asked.load(Ordering::Relaxed) == u64::MAX
+        !keep_resident && self.asked.load(Ordering::Relaxed) == u64::MAX && !self.ahead.load(Ordering::Relaxed)
     }
 
     /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
@@ -757,6 +761,37 @@ fn unmade_reason(warm_bad: bool, left_out: Option<&str>, untranslated: &[String]
     }
 }
 
+/// [`unmade_reason`] of a pipeline answered as not made.
+fn unmade_reason_of(p: &Pending) -> String {
+    let untranslated: Vec<String> = p
+        .shaders
+        .iter()
+        .filter(|s| matches!(s.translated.get(), Some(None)))
+        .map(|s| format!("{} {}", s.stage, s.hash))
+        .collect();
+    unmade_reason(is_bad_key(&p.key), left_out(&p.shaders), &untranslated)
+}
+
+/// Why a preload run leaves `p` without a host pipeline, and whether another
+/// run would too ([`lasts`]): what `preload-status` is told
+/// (`super::prepare::note_unmade`).
+fn unmade_note(p: &Pending) -> (String, super::prepare::Lasts) {
+    let in_file = is_bad_key(&p.key) && !bad_list(|list| list.this_run.contains(&p.key));
+    let untranslated = p.shaders.iter().any(|s| matches!(s.translated.get(), Some(None)));
+    let lasts = lasts(in_file, left_out(&p.shaders).is_some(), untranslated);
+    (unmade_reason_of(p), lasts)
+}
+
+/// Whether a pipeline answered as not made is not made by a later run of the
+/// same executable either: an entry `warm-bad.txt` held when the run began
+/// (`warm_bad`: not a crash of this run, whose second try is the next run's,
+/// [`bad_line`]), a rule that leaves it out, or a program that does not
+/// translate. Anything else can pass: no memory left, the compiler's first
+/// crash, a panic, a program's code that could not be read again, a refusal.
+fn lasts(warm_bad: bool, left_out: bool, untranslated: bool) -> super::prepare::Lasts {
+    if warm_bad || left_out || untranslated { super::prepare::Lasts::Yes } else { super::prepare::Lasts::No }
+}
+
 /// Whether `key` is said for the first time: the title may create one
 /// pipeline (one key) as many objects, each with its own [`Pending`].
 fn first_of_key(said: &Mutex<BTreeSet<String>>, key: &str) -> bool {
@@ -781,13 +816,7 @@ pub(crate) fn said_unmade(p: &Pending) {
     if !first_of_key(&SAID, &p.key) {
         return;
     }
-    let untranslated: Vec<String> = p
-        .shaders
-        .iter()
-        .filter(|s| matches!(s.translated.get(), Some(None)))
-        .map(|s| format!("{} {}", s.stage, s.hash))
-        .collect();
-    let reason = unmade_reason(is_bad_key(&p.key), left_out(&p.shaders), &untranslated);
+    let reason = unmade_reason_of(p);
     tracing::info!(
         pipeline = %p.key,
         shaders = %p.named(),
@@ -833,6 +862,10 @@ const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
 static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
+
+/// The commit headroom was under [`DRAWN_RESUME_COMMIT_HEADROOM_BYTES`] at its
+/// last look: no more of the known drawn pipelines are kept ([`known_list`]).
+static KNOWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
 /// Set when the commit guard pauses retention ([`refresh_drawn_commit_guard`]),
 /// and again at each of the progress thread's 30-second samples that finds
@@ -874,6 +907,20 @@ fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
 }
 
+/// The commit headroom at which a paused retention of drawn pipelines
+/// resumes (`CLANCY_MEM_RECOVER`): twice the floor that paused it.
+const DRAWN_RESUME_COMMIT_HEADROOM_BYTES: u64 = 2 * DRAWN_LOW_COMMIT_HEADROOM_BYTES;
+
+/// Whether the progress thread's 30-second commit sample, with `headroom`
+/// bytes left to commit, resumes a retention the guard paused (`low`): with
+/// `recover` (`CLANCY_MEM_RECOVER`, on by default) once the headroom is back
+/// to [`DRAWN_RESUME_COMMIT_HEADROOM_BYTES`]. A PC whose memory filled for a
+/// while (another program) paused it for the rest of the run, and every
+/// pipeline drawn after was made again at each of its draws' returns.
+fn drawn_guard_resumes(recover: bool, low: bool, headroom: u64) -> bool {
+    recover && low && headroom >= DRAWN_RESUME_COMMIT_HEADROOM_BYTES
+}
+
 /// Count only candidates subject to the commit guard. An ordinary draw on every
 /// stride boundary of the overall graphics counter used to suppress every sample.
 fn retain_built_graphics(
@@ -892,13 +939,28 @@ fn retain_built_graphics(
     !low.load(Ordering::Relaxed)
 }
 
+/// Takes a look at the commit headroom for the known drawn pipelines
+/// ([`KNOWN_COMMIT_LOW`]): the guesses stop before what the player's own runs
+/// drew, and go on once there is room.
+fn note_known_commit(headroom: u64) {
+    let low = headroom < DRAWN_RESUME_COMMIT_HEADROOM_BYTES;
+    if KNOWN_COMMIT_LOW.swap(low, Ordering::Relaxed) != low {
+        tracing::info!(
+            headroom_mib = headroom >> 20,
+            kept = !low,
+            "pipelines: the ones known to be drawn, not drawn here yet, are kept only with {} GiB of Windows commit headroom",
+            DRAWN_RESUME_COMMIT_HEADROOM_BYTES >> 30
+        );
+    }
+}
+
 fn refresh_drawn_commit_guard() {
     if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
         return;
     }
-    if let Some(commit) = SystemCommit::sample()
-        && drawn_commit_headroom_low(commit.headroom())
-    {
+    let Some(commit) = SystemCommit::sample() else { return };
+    note_known_commit(commit.headroom());
+    if drawn_commit_headroom_low(commit.headroom()) {
         DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
         CODE_RELEASE_ASKED.store(true, Ordering::Relaxed);
         if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
@@ -937,6 +999,25 @@ fn drawn_list() -> &'static HashSet<String> {
             "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (CLANCY_KEEP_DRAWN_PIPELINES=0 to disable)"
         );
         drawn
+    })
+}
+
+/// The keys of the graphics pipelines the title is known to draw and the
+/// player's own list ([`drawn_list`]) does not have yet, read once: kept once
+/// made as those are, under lower limits ([`keep_drawn_pipeline`]), and no
+/// part of a `drawn` hold ([`hold_drawn`]).
+fn known_list() -> &'static HashSet<String> {
+    static KNOWN: OnceLock<HashSet<String>> = OnceLock::new();
+    KNOWN.get_or_init(|| {
+        if !keep_drawn_pipelines_enabled() {
+            return HashSet::new();
+        }
+        let known = super::created::known_drawn(drawn_list());
+        tracing::info!(
+            count = known.len(),
+            "pipelines: ones the title is known to draw, not drawn here yet, are kept resident too (CLANCY_KNOWN_DRAWN=0 to disable)"
+        );
+        known
     })
 }
 
@@ -1117,7 +1198,39 @@ fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
 }
 
 fn keep_drawn_pipeline(key: &str) -> bool {
-    keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key) && !drawn_card_full()
+    keep_drawn_pipelines_enabled()
+        && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
+        && if drawn_before(key) {
+            !drawn_card_full()
+        } else {
+            known_list().contains(key) && !KNOWN_COMMIT_LOW.load(Ordering::Relaxed) && !known_card_full()
+        }
+}
+
+/// The card's use, in tenths of its budget, past which the known drawn
+/// pipelines ([`known_list`]) are no longer kept in the hold: under
+/// [`DRAWN_CARD_TENTHS`], so that guesses never take the room of what the
+/// player's own runs drew, whichever is made first.
+const KNOWN_CARD_TENTHS: u64 = 4;
+
+/// [`drawn_card_full`] for the known drawn pipelines ([`KNOWN_CARD_TENTHS`]).
+fn known_card_full() -> bool {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !on_worker() || !holding_input() {
+        return false;
+    }
+    let card = crate::cardmem::figures().map(|f| (f.budget, f.used));
+    let full = !card_under(card, KNOWN_CARD_TENTHS);
+    if full && !SAID.swap(true, Ordering::Relaxed) {
+        let (budget_mb, used_mb) = card.map_or((0, 0), |(b, u)| (b >> 20, u >> 20));
+        tracing::info!(
+            card_used_mb = used_mb,
+            card_budget_mb = budget_mb,
+            "pipelines: the card's memory reached the known drawn pipelines' ceiling in the hold; the rest of them are \
+             made at their first draw"
+        );
+    }
+    full
 }
 
 /// The card's use, in tenths of its budget, past which the drawn pipelines
@@ -1139,7 +1252,12 @@ static DRAWN_CARD_STOPPED: AtomicBool = AtomicBool::new(false);
 /// Whether the card's `(budget, used)` leaves room to keep another drawn
 /// pipeline ([`DRAWN_CARD_TENTHS`]). With no figures, it does.
 fn card_allows_drawn(card: Option<(u64, u64)>) -> bool {
-    card.is_none_or(|(budget, used)| used <= budget / 10 * DRAWN_CARD_TENTHS)
+    card_under(card, DRAWN_CARD_TENTHS)
+}
+
+/// Whether the card's `(budget, used)` is within `tenths` of the budget.
+fn card_under(card: Option<(u64, u64)>, tenths: u64) -> bool {
+    card.is_none_or(|(budget, used)| used <= budget / 10 * tenths)
 }
 
 /// Whether the card is past [`DRAWN_CARD_TENTHS`] of its budget while the
@@ -1195,13 +1313,15 @@ pub(crate) struct SystemCommit {
     used: u64,
     limit: u64,
     growth: u64,
+    /// The PC's memory no program holds now.
+    free: u64,
 }
 
 impl SystemCommit {
     /// Asked of `GlobalMemoryStatusEx`, not `K32GetPerformanceInfo`: the
     /// latter also counts every process, thread and handle of the system, and
     /// a guard that asked it at each pipeline the title created in its
-    /// world's load held the load (larp's report: about 1 min 50 s of black
+    /// world's load held the load (a report: about 1 min 50 s of black
     /// screen on a PC with 378 processes).
     pub(crate) fn sample() -> Option<Self> {
         use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -1216,6 +1336,7 @@ impl SystemCommit {
             used: m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile),
             limit: m.ullTotalPageFile,
             growth: crate::pagefile::growth(m.ullTotalPhys, m.ullTotalPageFile),
+            free: m.ullAvailPhys,
         })
     }
 
@@ -1339,6 +1460,76 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// A list binds `p` (the title's `SetPipelineState`, `super::bound`), ahead
+/// of its draws or dispatches: if it is not made, it is asked for now, at
+/// the front of the queue, so that the workers make it while the title
+/// records on, and the pipelines one list binds before its draws, or lists
+/// recorded later (`CLANCY_DEFER_LISTS`), are made side by side rather than
+/// one after another at their draws. Never waits and never makes a
+/// pipeline on the calling thread; the draw still waits for its own
+/// ([`ready`]): nothing is left out or drawn with another pipeline.
+///
+/// Kept once made ([`Pending::ahead`]), as one a draw asked for. The ask of
+/// a draw (the frame, the drawn and dispatched lists of the next start) is
+/// left to the draw. A quad mask variant is never bound.
+///
+/// Only where every draw waits for its pipeline however long
+/// ([`waits_for_all`], the title's watchdog fed): elsewhere a draw waits for
+/// one a worker makes only within its frame's budget, where one no worker
+/// took was made whole on the draw's thread ([`wait`]), and an ask ahead
+/// would turn that into a dropped draw. Read from the heartbeat itself, so
+/// the answer of [`waits_for_all`] is not fixed before it is known.
+/// `CLANCY_PIPELINE_ASK_AHEAD=0` leaves the ask to the draw.
+pub(crate) fn ask_ahead(p: &Arc<Pending>) {
+    if HEARTBEAT.load(Ordering::Relaxed) == 0 || p.made.get().is_some() || !ask_ahead_on() {
+        return;
+    }
+    ask_ahead_fed(p, workers);
+}
+
+/// [`ask_ahead`] where draws wait for every pipeline: `workers` says
+/// whether there are workers to make it (else nothing is asked nor marked:
+/// the draw makes it, as before).
+fn ask_ahead_fed(p: &Arc<Pending>, workers: impl FnOnce() -> bool) {
+    if p.base.is_some()
+        || (p.ahead.load(Ordering::Relaxed) && p.queue_state.load(Ordering::Relaxed) >= REQUESTED)
+        || !workers()
+    {
+        return;
+    }
+    // Marked under the queue's lock, where a worker making it only for its
+    // blob decides whether to let it go ([`Pending::release_if_unasked`]):
+    // being made now, it is kept; let go already, it is asked for again.
+    let state = {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        p.ahead.store(true, Ordering::Relaxed);
+        p.queue_state.load(Ordering::Relaxed)
+    };
+    if asks_ahead_at(state) {
+        ASKED_AHEAD.fetch_add(1, Ordering::Relaxed);
+        start(p, REQUESTED);
+    }
+}
+
+/// Whether [`ask_ahead`] asks for a pipeline standing at `state`: only one
+/// neither asked for nor being made.
+fn asks_ahead_at(state: u8) -> bool {
+    state < REQUESTED
+}
+
+/// Pipelines a bind asked for ahead of their draws ([`ask_ahead`]).
+static ASKED_AHEAD: AtomicU64 = AtomicU64::new(0);
+
+/// `CLANCY_PIPELINE_ASK_AHEAD` (on unless `0` or `off`; read once).
+fn ask_ahead_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "CLANCY_PIPELINE_ASK_AHEAD",
+        "a pipeline not made yet is asked for when a list binds it, ahead of its draw",
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1706,6 +1897,7 @@ fn end_episode() {
             waits = e.waits,
             longest_s = format_args!("{:.1}", e.longest.as_secs_f64()),
             still_being_made = waiting(),
+            asked_at_bind_total = ASKED_AHEAD.load(Ordering::Relaxed),
             "pipelines: title threads waited for pipelines being made"
         );
     } else {
@@ -1949,6 +2141,13 @@ static WORKERS: AtomicU64 = AtomicU64::new(0);
 /// Pipelines being made now, by workers and by title threads.
 pub(crate) fn making_now() -> u64 {
     BUSY.load(Ordering::Relaxed) + HERE_NOW.load(Ordering::Relaxed)
+}
+
+/// The workers making a pipeline now, the workers there are now (fewer once
+/// a hold's extra ones left, [`leaves`]) and the title threads making one
+/// themselves ([`claim`]).
+pub(crate) fn worker_load() -> [u64; 3] {
+    [BUSY.load(Ordering::Relaxed), WORKERS.load(Ordering::Relaxed), HERE_NOW.load(Ordering::Relaxed)]
 }
 
 /// What all of a frame's waits past its budget may take ([`wait_lasting`]).
@@ -2263,6 +2462,11 @@ static PHASES_HOOKED: AtomicBool = AtomicBool::new(false);
 /// When (host ms) the menu's hold ended; 0 while it has not.
 static HOLD_ENDED_MS: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the title's menu has been let go: from then on a pipeline is made because the game draws with it.
+pub(super) fn past_the_hold() -> bool {
+    HOLD_ENDED_MS.load(Ordering::Relaxed) != 0
+}
+
 /// The longest the world-load window stays open after the hold, in case the
 /// render phases are never built (a title left at its menu).
 const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
@@ -2310,6 +2514,9 @@ fn listed() {
     hold_drawn();
     let _ = HELD_FROM.set(Instant::now());
     HOLD.store(true, Ordering::Relaxed);
+    // A preload asked to run minimized (`CLANCY_PRELOAD_WINDOW`): from here the workers
+    // have the whole list, whatever the title does while its window is minimized.
+    crate::preloadwindow::minimize(crate::preloadwindow::Step::HoldBegan);
     let spawned = std::thread::Builder::new().name("clancy-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names are then
@@ -2547,8 +2754,22 @@ static FINISHED: AtomicU64 = AtomicU64::new(0);
 static FIRST_WAITING: AtomicU64 = AtomicU64::new(0);
 static FIRST_FINISHED: AtomicU64 = AtomicU64::new(0);
 
+/// Of [`FINISHED`]: those answered as not made (the host refused it, a
+/// program of it does not translate, `warm-bad.txt`, a panic, the compiler's
+/// crash): a preload's `failed` (`super::prepare`).
+static NOT_MADE: AtomicU64 = AtomicU64::new(0);
+
 /// `p` left the queue made.
 fn finished(p: &Pending) {
+    if matches!(p.made.get(), Some(None)) {
+        NOT_MADE.fetch_add(1, Ordering::Relaxed);
+        // A preload run keeps why, for `preload-status` (`super::prepare::save_unmade`). Not
+        // the queue a removed device answers (`HostPipeline::new`).
+        if preload_run() && !crate::host::lost() {
+            let (why, lasts) = unmade_note(p);
+            super::prepare::note_unmade(&p.key, &why, lasts);
+        }
+    }
     FINISHED.fetch_add(1, Ordering::Relaxed);
     if p.first.swap(false, Ordering::Relaxed) {
         FIRST_FINISHED.fetch_add(1, Ordering::Relaxed);
@@ -2695,6 +2916,7 @@ fn progress() {
             {
                 last_commit_sample = Instant::now();
                 if let Some(commit) = SystemCommit::sample() {
+                    note_known_commit(commit.headroom());
                     if keep_graphics_pipelines() {
                         let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
                         if low && !commit_warning_active {
@@ -2705,6 +2927,19 @@ fn progress() {
                     if low_sample_releases_code(keep_drawn_pipelines_enabled(), commit.headroom()) {
                         refresh_drawn_commit_guard();
                         CODE_RELEASE_ASKED.store(true, Ordering::Relaxed);
+                    } else if drawn_guard_resumes(
+                        crate::memrecover::on(),
+                        DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+                        commit.headroom(),
+                    ) {
+                        DRAWN_COMMIT_LOW.store(false, Ordering::Relaxed);
+                        DRAWN_COMMIT_WARNED.store(false, Ordering::Relaxed);
+                        tracing::info!(
+                            headroom_mib = commit.headroom() >> 20,
+                            "pipelines: Windows commit headroom is back over {} GiB; drawn-pipeline and quad mask variant \
+                             retention resumes (CLANCY_MEM_RECOVER)",
+                            DRAWN_RESUME_COMMIT_HEADROOM_BYTES >> 30
+                        );
                     }
                 }
             }
@@ -2849,9 +3084,14 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
+            let cards = crate::overlay::cards();
+            if (hold || of >= SHOWN_FROM) && (shown != Some((made, of, loading_cache)) || (cards && crate::overlay::notice::stale())) {
                 shown = Some((made, of, loading_cache));
-                crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+                if cards {
+                    crate::overlay::notice::show(made, of, loading_cache);
+                } else {
+                    crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+                }
             }
         }
     });
@@ -2869,7 +3109,7 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
     const COLUMNS: u16 = 40;
     let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
     let title = clancy_core::i18n::text(key);
-    const HINT: &str = "You can continue once the pipelines are compiled.";
+    let hint = clancy_core::i18n::text("overlay.pipelines_hint");
     let count = format!("{made} / {of}");
     let count_w = clancy_core::i18n::display_width(&count) as u16;
     let filled = (made * u64::from(u16::MAX)).checked_div(of).map_or(u16::MAX, |f| f as u16);
@@ -2884,7 +3124,7 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
                 ],
             },
             Row { band: Band::Meter { parts: vec![(filled, [220, 36, 60])], mark: None, thick: 4 }, spans: Vec::new() },
-            Row { band: Band::Plain, spans: vec![Span { column: 0, text: HINT.into(), tone: Tone::Dim }] },
+            Row { band: Band::Plain, spans: vec![Span { column: 0, text: hint.into(), tone: Tone::Dim }] },
         ],
     }
     .fit(COLUMNS)
@@ -3231,16 +3471,112 @@ fn next(index: usize, workers: usize, slot: usize) -> Option<(Arc<Pending>, bool
 /// On AMD the default is capped at 8: the driver's compiler (amdxc64)
 /// crashes under parallel load (clancy #208). An explicit
 /// `CLANCY_PRELOAD_THREADS` (or `CLANCY_PRELOAD_CPU`) value still wins:
-/// `low`, `medium`, `high`, `max` or a number.
+/// `low`, `medium`, `high`, `max` or a number. `CLANCY_SHADER_THREADS`
+/// is a ceiling over all of that ([`decide_workers`]).
 fn worker_count() -> (usize, usize) {
     let logical = clancy_core::processors::usable();
     let ram_gib = total_ram_gib();
-    let default = world_workers_for(logical, ram_gib);
-    let env_val = std::env::var("CLANCY_PIPELINE_WORKERS")
+    let preload = std::env::var("CLANCY_PIPELINE_WORKERS")
         .or_else(|_| std::env::var("CLANCY_PRELOAD_THREADS"))
         .or_else(|_| std::env::var("CLANCY_PRELOAD_CPU"))
         .ok();
-    let asked = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+    let raw = std::env::var("CLANCY_SHADER_THREADS").ok();
+    let limit = parse_shader_threads(raw.as_deref(), logical);
+    let amd_cap = !crate::host::on_wine() && amd_host();
+    let d = decide_workers(logical, ram_gib, preload.as_deref(), limit.limit(), amd_cap);
+    if d.amd_capped {
+        tracing::info!(
+            workers = d.workers,
+            while_held = d.while_held,
+            logical,
+            "host pipeline workers: AMD default capped at 8 (amdxc64 compiler crashes, clancy #208; CLANCY_PRELOAD_THREADS wins)"
+        );
+    }
+    SHADER_THREADS_SHOWN.store(limit.limit().unwrap_or(0), Ordering::Relaxed);
+    tracing::info!("{}", shader_threads_line(raw.as_deref(), limit, preload.is_some(), &d));
+    tracing::info!(workers = d.workers, while_held = d.while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    if hydrate::left_out_by_workers(d.workers) {
+        tracing::warn!(
+            workers = d.workers,
+            "pipelines: idle making of released ones from their blobs off (CLANCY_PSO_IDLE_HYDRATE): it runs on a \
+             second pipeline worker, and CLANCY_SHADER_THREADS or CLANCY_PRELOAD_THREADS leaves one"
+        );
+    }
+    (d.workers, d.while_held)
+}
+
+/// What `CLANCY_SHADER_THREADS` asks for ([`parse_shader_threads`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ShaderThreads {
+    /// Unset, empty or `0`: the counts as they are without it.
+    Auto,
+    /// At most this many threads prepare shaders and pipelines (1 to the
+    /// logical processors).
+    Limit(usize),
+    /// Not a number: read as [`ShaderThreads::Auto`], and said in the log.
+    Unreadable,
+}
+
+impl ShaderThreads {
+    fn limit(self) -> Option<usize> {
+        match self {
+            ShaderThreads::Limit(n) => Some(n),
+            ShaderThreads::Auto | ShaderThreads::Unreadable => None,
+        }
+    }
+}
+
+/// `CLANCY_SHADER_THREADS` on `logical` usable processors: unset, empty or
+/// `0` automatic; a whole number outside 1 to `logical` is brought inside
+/// (a negative one to 1, one too large to `logical`); anything else is
+/// unreadable and automatic.
+fn parse_shader_threads(value: Option<&str>, logical: usize) -> ShaderThreads {
+    let most = logical.max(1);
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else { return ShaderThreads::Auto };
+    let digits = v.strip_prefix(['+', '-']).unwrap_or(v);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return ShaderThreads::Unreadable;
+    }
+    if v.starts_with('-') {
+        // `-0` is 0.
+        return if digits.bytes().all(|b| b == b'0') { ShaderThreads::Auto } else { ShaderThreads::Limit(1) };
+    }
+    match digits.parse::<u64>() {
+        Ok(0) => ShaderThreads::Auto,
+        Ok(n) => ShaderThreads::Limit(usize::try_from(n).unwrap_or(usize::MAX).min(most)),
+        // More digits than a u64 holds: too large.
+        Err(_) => ShaderThreads::Limit(most),
+    }
+}
+
+/// The pipeline workers [`worker_count`] starts, and why.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct WorkerCounts {
+    /// Those that stay once the title has its input.
+    workers: usize,
+    /// Those while it is held at its menu (the first `workers` of them stay).
+    while_held: usize,
+    /// The AMD default of 8 applied.
+    amd_capped: bool,
+    /// `CLANCY_SHADER_THREADS` lowered either count.
+    limited: bool,
+}
+
+/// The workers' counts on `logical` usable processors with `ram_gib` of
+/// memory. `preload`: `CLANCY_PRELOAD_THREADS` (or its aliases), which sets
+/// both counts as before. `limit`: `CLANCY_SHADER_THREADS`
+/// ([`parse_shader_threads`]), a ceiling applied last, over the preload
+/// value too: it only ever lowers a count. `amd_cap`: the host is an AMD
+/// card off Wine, whose default is capped at 8 (#208) unless `preload`
+/// asks otherwise; the limit never raises a count past that cap.
+fn decide_workers(
+    logical: usize,
+    ram_gib: Option<u64>,
+    preload: Option<&str>,
+    limit: Option<usize>,
+    amd_cap: bool,
+) -> WorkerCounts {
+    let asked = match preload.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("low") => Some((logical / 4).max(1)),
         Some("medium" | "med") => Some((logical / 2).max(2)),
         Some("high") => Some((logical * 3 / 4).clamp(2, 24)),
@@ -3250,20 +3586,53 @@ fn worker_count() -> (usize, usize) {
     };
     let (mut workers, mut while_held) = match asked {
         Some(n) => (n, n),
-        None => (default, hold_workers_for(logical, ram_gib)),
+        None => (world_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib)),
     };
-    if asked.is_none() && !crate::host::on_wine() && amd_host() {
-        workers = workers.min(8);
-        while_held = while_held.min(8);
-        tracing::info!(
-            workers,
-            while_held,
-            logical,
-            "host pipeline workers: AMD default capped at 8 (amdxc64 compiler crashes, clancy #208; CLANCY_PRELOAD_THREADS wins)"
-        );
+    let amd_capped = asked.is_none() && amd_cap;
+    if amd_capped {
+        workers = workers.min(AMD_DEFAULT_WORKERS);
+        while_held = while_held.min(AMD_DEFAULT_WORKERS);
     }
-    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
-    (workers, while_held)
+    let mut limited = false;
+    if let Some(most) = limit {
+        let most = most.max(1);
+        limited = workers > most || while_held > most;
+        workers = workers.min(most);
+        while_held = while_held.min(most);
+    }
+    WorkerCounts { workers, while_held, amd_capped, limited }
+}
+
+/// The AMD default's most workers (the driver's compiler under parallel load, #208).
+const AMD_DEFAULT_WORKERS: usize = 8;
+
+/// `CLANCY_SHADER_THREADS` as [`worker_count`] took it (0: automatic), for
+/// the performance panel ([`shader_threads_limit`]).
+static SHADER_THREADS_SHOWN: AtomicUsize = AtomicUsize::new(0);
+
+/// The limit `CLANCY_SHADER_THREADS` set on the threads that prepare
+/// shaders and pipelines, once the workers started; `None` automatic.
+pub(crate) fn shader_threads_limit() -> Option<usize> {
+    Some(SHADER_THREADS_SHOWN.load(Ordering::Relaxed)).filter(|&n| n > 0)
+}
+
+/// The log's one line on `CLANCY_SHADER_THREADS`: what was asked, what it
+/// came to and the counts it left.
+fn shader_threads_line(raw: Option<&str>, asked: ShaderThreads, preload: bool, d: &WorkerCounts) -> String {
+    let limit = match asked {
+        ShaderThreads::Auto => "auto".to_owned(),
+        ShaderThreads::Limit(n) => n.to_string(),
+        ShaderThreads::Unreadable => "auto (unreadable)".to_owned(),
+    };
+    let raw = raw.map_or_else(|| "unset".to_owned(), |r| format!("{:?}", r.trim()));
+    format!(
+        "shader threads: CLANCY_SHADER_THREADS={raw} limit={limit} workers={} while_held={}{}{}{}",
+        d.workers,
+        d.while_held,
+        if d.limited { " (lowered by the limit)" } else { "" },
+        if d.amd_capped { " amd_default_cap=8" } else { "" },
+        if preload { " preload_threads=set" } else { "" },
+    )
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
@@ -3340,7 +3709,7 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
 ///
 /// The host driver compiles on these threads: under Wine, vkd3d-proton's
 /// DXIL to SPIR-V translation recurses deep enough to pass 2 MiB on some of
-/// the title's programs (taken from the Darner fork, `0a7cc751e`).
+/// the title's programs.
 /// The translator runs on them too, and on Windows its structuring passed
 /// the 2 MiB default once (#1153, 1.9.5: `Bools::forget` in
 /// `clancy_shader::structure` recursing over a decision diagram of some
@@ -3576,11 +3945,13 @@ fn set_own_priority<T: Copy + PartialEq>(
 
 /// Raises a worker that just took `p` ([`Queue::pop`]) itself (`raise`), if
 /// a draw asked for `p` before ([`ready`] marks the ask before it queues it,
-/// under the queue's lock): whether it did ([`raise_marked`]). A thread that
+/// under the queue's lock) or a list bound it ([`ask_ahead`], marked the
+/// same way): whether it did ([`raise_marked`]). A thread that
 /// waits for `p` and looks at its maker later ([`boost_maker`]) finds it
 /// marked and leaves it.
 fn boost_on_pop(lock: &Mutex<()>, mark: &AtomicU8, p: &Pending, raise: impl FnOnce() -> bool) -> bool {
-    p.asked.load(Ordering::Relaxed) != u64::MAX && raise_marked(lock, mark, || true, raise)
+    (p.asked.load(Ordering::Relaxed) != u64::MAX || p.ahead.load(Ordering::Relaxed))
+        && raise_marked(lock, mark, || true, raise)
 }
 
 /// Raises the worker making `p` (`raise`, given its index), through its
@@ -3602,6 +3973,10 @@ fn boost_maker_in(p: &Pending, locks: &[Mutex<()>], marks: &[AtomicU8], raise: i
 fn boost_maker(p: &Pending) {
     let raised = boost_maker_in(p, &PRIORITY_LOCKS, &BOOSTED, |i| {
         let handle = WORKER_HANDLES[i].load(Ordering::Acquire);
+        // `CLANCY_SLOW_FIRST`, `CLANCY_SMT_SPLIT`: on any processor while it is waited for.
+        if handle != 0 {
+            clancy_core::cpusets::any_processor(handle as isize);
+        }
         // SAFETY: a handle of ours with the right to set the priority, never closed.
         handle != 0
             && unsafe {
@@ -3645,9 +4020,13 @@ impl Drop for Making<'_> {
 /// workers 0 and 1 always go on, so the hold always ends.
 const BRAKE_FROM: usize = 2;
 /// The brake holds workers from [`BRAKE_FROM`] on once Windows' commit
-/// headroom is under the first, until it is back at the second.
+/// headroom is under the first (or the free memory, [`BRAKE_FREE_LOW`]), until it is back at the second.
 const BRAKE_LOW: u64 = 4 << 30;
 const BRAKE_RESUME: u64 = 6 << 30;
+/// The same for the PC's free memory: with a large page file the commit goes
+/// on long after the memory is gone, and the compilers page each other out.
+const BRAKE_FREE_LOW: u64 = 1 << 30;
+const BRAKE_FREE_RESUME: u64 = 3 << 29;
 /// Out of the brake, the headroom is asked at one pipeline in this many.
 const BRAKE_STRIDE: u64 = 16;
 static BRAKE_CHECKS: AtomicU64 = AtomicU64::new(0);
@@ -3661,16 +4040,18 @@ fn brakes(index: usize, holding: bool) -> bool {
     holding && index >= BRAKE_FROM
 }
 
-/// Whether the brake holds with `left` bytes of commit headroom, `braked`
-/// already or not: under [`BRAKE_LOW`] it begins, under [`BRAKE_RESUME`] it
-/// goes on.
-fn brake_holds(braked: bool, left: u64) -> bool {
-    left < if braked { BRAKE_RESUME } else { BRAKE_LOW }
+/// Whether the brake holds with `left` bytes of commit headroom and `free` of
+/// the PC's memory, `braked` already or not: under [`BRAKE_LOW`] or
+/// [`BRAKE_FREE_LOW`] it begins, under [`BRAKE_RESUME`] or
+/// [`BRAKE_FREE_RESUME`] it goes on.
+fn brake_holds(braked: bool, left: u64, free: u64) -> bool {
+    let (least, least_free) = if braked { (BRAKE_RESUME, BRAKE_FREE_RESUME) } else { (BRAKE_LOW, BRAKE_FREE_LOW) };
+    left < least || free < least_free
 }
 
 /// The commit brake: while the title is held at its menu for the first
 /// compilation, workers from [`BRAKE_FROM`] on wait here, before they take a
-/// pipeline, while Windows' commit headroom is low ([`brake_holds`]). Each
+/// pipeline, while Windows' commit headroom or the free memory is low ([`brake_holds`]). Each
 /// compiling worker adds about half a GB to the process, and the whole list
 /// made at once on a PC with many processors filled Windows' commit (the
 /// driver's compiler then fails with out of memory, or the process does).
@@ -3683,8 +4064,8 @@ fn wait_for_commit_headroom(index: usize) {
     if !braked && !BRAKE_CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(BRAKE_STRIDE) {
         return;
     }
-    let Some(mut left) = SystemCommit::sample().map(|c| c.headroom()) else { return };
-    if !brake_holds(braked, left) {
+    let Some((mut left, mut free)) = SystemCommit::sample().map(|c| (c.headroom(), c.free)) else { return };
+    if !brake_holds(braked, left, free) {
         return;
     }
     BRAKED.store(true, Ordering::Relaxed);
@@ -3693,14 +4074,17 @@ fn wait_for_commit_headroom(index: usize) {
             headroom_mib = left >> 20,
             low_mib = BRAKE_LOW >> 20,
             resume_mib = BRAKE_RESUME >> 20,
-            "host pipeline workers: Windows commit headroom is low; only two workers compile until it is back"
+            free_mib = free >> 20,
+            free_low_mib = BRAKE_FREE_LOW >> 20,
+            free_resume_mib = BRAKE_FREE_RESUME >> 20,
+            "host pipeline workers: Windows commit headroom or the PC's free memory is low; only two workers compile until it is back"
         );
     }
     let began = Instant::now();
-    while brake_holds(true, left) && holding_input() {
+    while brake_holds(true, left, free) && holding_input() {
         std::thread::sleep(Duration::from_millis(100));
         match SystemCommit::sample() {
-            Some(c) => left = c.headroom(),
+            Some(c) => (left, free) = (c.headroom(), c.free),
             None => break,
         }
     }
@@ -3729,6 +4113,9 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
     let spawned = builder.spawn(move || {
         WORKER_SLOT.set(slot);
         register_worker(slot);
+        // `CLANCY_SLOW_FIRST`, `CLANCY_SMT_SPLIT`: the background cores
+        // preferred while nothing waits for this worker.
+        clancy_core::cpusets::background_thread();
         // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a worker past
         // them (a replacement for one the compiler crashed under, [`lost`])
         // has its own, which no waiter raises by.
@@ -3760,7 +4147,10 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             };
             // A draw asked for it before this worker took it: raised from the
             // start, and set back after it ([`after_made`]).
-            if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
+            if boost_on_pop(lock, mark, &p, || {
+                clancy_core::cpusets::any_processor_current();
+                set_own_thread_priority(true)
+            }) {
                 BOOSTS.fetch_add(1, Ordering::Relaxed);
             }
             // Below the title's own threads (loading, recording), but not
@@ -3792,6 +4182,12 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             // Raised by a waiter: only the worker sets itself back, at its
             // next pipeline ([`after_made`]).
             raised = after_made(lock, mark, raised);
+            // Raised for it (a waiter's raise, or its own on taking it): back
+            // to the background cores before the next, while it holds none
+            // a waiter could raise it for.
+            if clancy_core::cpusets::placing() {
+                clancy_core::cpusets::background_thread();
+            }
             let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
             WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
             WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
@@ -3942,6 +4338,29 @@ fn an_unmade_pipeline_is_said_with_its_first_reason() {
     assert_eq!(unmade_reason(false, None, &[]), "the host refused it, or its making panicked");
 }
 
+/// What a preload tells `preload-status` of a pipeline it did not make: for good only where the
+/// next run would not make it either.
+#[test]
+fn only_what_every_run_leaves_out_lasts() {
+    use super::prepare::Lasts;
+    assert_eq!(lasts(true, false, false), Lasts::Yes, "warm-bad.txt, as the run found it");
+    assert_eq!(lasts(false, true, false), Lasts::Yes, "left out by a rule or CLANCY_LEAVE_OUT");
+    assert_eq!(lasts(false, false, true), Lasts::Yes, "a program that does not translate");
+    // No memory, a refusal, a panic: nothing that says it of the pipeline itself.
+    assert_eq!(lasts(false, false, false), Lasts::No);
+
+    // The compiler crashed on it in this run: left out for its rest, and the next run tries.
+    let p = Pending::with_key(Vec::new(), None, "crashed-in-this-run-test".to_owned());
+    assert_eq!(unmade_note(&p).1, Lasts::No);
+    assert!(bad_now(&p.key));
+    assert!(is_bad_key(&p.key) && !bad_now(&p.key));
+    assert_eq!(unmade_note(&p).1, Lasts::No);
+    // The same entry read from the file.
+    bad_list(|list| list.this_run.remove(&p.key));
+    assert_eq!(unmade_note(&p).1, Lasts::Yes);
+    bad_list(|list| list.keys.remove(&p.key));
+}
+
 #[test]
 fn an_unmade_pipeline_is_said_once_a_key() {
     let said = Mutex::new(BTreeSet::new());
@@ -4051,8 +4470,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 }
 
 /// Compiler crashes and hangs recorded by the runtime guard, one per line
-/// (`warm-bad.txt` beside the pipeline blobs). Ported from RedHex's
-/// `pipeline/known.rs`, from eikkapine/jaxe amd 09023980: recorded entries
+/// (`warm-bad.txt` beside the pipeline blobs). Recorded entries
 /// use `<key> fp=<fingerprint> ...` so older binaries still see the key in
 /// column one while translator updates retry them automatically; bare
 /// `<key> ...` lines remain compatible and `#` begins a comment.
@@ -4163,6 +4581,8 @@ struct BadList {
     /// runs ([`Ended::Removal`]): no crash of the compiler, no fault of the driver, no line
     /// written by hand. Only these can be tried again ([`retry_line`]).
     by_removal: HashSet<String>,
+    /// Of `keys`, those put there by a crash of this run ([`bad_now`]), not read from the file.
+    this_run: HashSet<String>,
 }
 
 /// [`parse_bad_keys`], with each key's kind. With `retry`, a `# retry <key> fp=<fp>` line takes
@@ -4217,7 +4637,7 @@ fn parse_bad_list(text: &str, fingerprint: &str, retry: bool) -> BadList {
     }
     let only_removal: HashSet<String> = by_removal.difference(&other).cloned().collect();
     other.extend(by_removal);
-    BadList { keys: other, by_removal: only_removal }
+    BadList { keys: other, by_removal: only_removal, this_run: HashSet::new() }
 }
 
 /// The key of a `<prefix><key> fp=<fingerprint> ...` line, if `line` is one under `fingerprint`.
@@ -4510,7 +4930,7 @@ fn removed_after_driver_fault() -> bool {
         if f.key.is_empty() {
             continue;
         }
-        bad_keys(|keys| keys.insert(f.key.clone()));
+        bad_now(&f.key);
         if let Some(dir) = dir {
             let path = dir.join(WARM_BAD_FILE);
             if let Err(e) = append_line(&path, &fault_line(&f.key, &fingerprint, &f.at, &f.name)) {
@@ -4590,6 +5010,18 @@ fn bad_list<R>(f: impl FnOnce(&mut BadList) -> R) -> R {
 /// alone ([`BadList::by_removal`]).
 fn bad_entry(key: &str) -> Option<bool> {
     bad_list(|list| list.keys.contains(key).then(|| list.by_removal.contains(key)))
+}
+
+/// Leaves `key`'s pipeline out for the rest of this run, for a crash in this run; whether it
+/// was not left out already.
+fn bad_now(key: &str) -> bool {
+    bad_list(|list| {
+        let new = list.keys.insert(key.to_owned());
+        if new {
+            list.this_run.insert(key.to_owned());
+        }
+        new
+    })
 }
 
 fn is_bad_key(key: &str) -> bool {
@@ -4775,10 +5207,12 @@ fn warm_mesh(p: &HostPipeline) {
             };
             // SAFETY: the worker's own open list, closed below and never
             // executed; the heaps, root signature and pipeline are live.
+            // (This is the pipeline's first bind, or one beside a title thread's: it takes the same
+            // turn, `super::first_bind`.)
             let closed = unsafe {
                 warm.list.SetDescriptorHeaps(&warm.heaps);
                 warm.list.SetGraphicsRootSignature(&p.root);
-                warm.list.SetPipelineState(&p.pso);
+                p.first_bind.run(windows::core::Interface::as_raw(&p.pso) as usize, || warm.list.SetPipelineState(&p.pso));
                 warm.list.DispatchMesh(1, 1, 1);
                 warm.list.Close()
             };
@@ -5003,7 +5437,7 @@ fn lost(slot: usize) {
         "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (clancy #208; CLANCY_COMPILER_GUARD=0: not caught)"
     );
     // Left out for the rest of this run either way.
-    let known = bad_keys(|keys| !keys.insert(p.key.clone()));
+    let known = !bad_now(&p.key);
     if !known {
         note_bad_pipeline(&p.key, &format!("{:?}", p.shaders), Ended::Compiler);
     }
@@ -5043,17 +5477,111 @@ const MAX_GUARD_REPLACEMENTS: u64 = 4;
 /// hold at the menu is short. `CLANCY_PRELOAD_FLUSH_S` (default 120): how long
 /// it waits at most for the blob writer before leaving.
 fn preload_done(made: u64) {
+    if LEAVING.swap(true, Ordering::SeqCst) {
+        // A stop asked for ([`preload_stop`]) saves and ends the run.
+        loop {
+            std::thread::park();
+        }
+    }
+    let limit = Duration::from_secs(flush_limit_s(std::env::var("CLANCY_PRELOAD_FLUSH_S").ok().as_deref()));
+    let not_written = preload_save(limit);
+    if crate::host::lost() {
+        // Most of the queue was answered as not made for the device alone: nothing is said of it,
+        // to `preload-status` or as `done`. The report of the loss ends the process
+        // (`crate::host::creation_lost`); a report that does not come back is not waited for.
+        tracing::warn!(made, "pipelines: the device was lost, the preload is not done");
+        std::thread::sleep(LOST_REPORT_LIMIT);
+        clancy_core::logging::close();
+        std::process::exit(1);
+    }
+    // The whole list was gone through: what it left with no blob is said to `preload-status`.
+    super::prepare::save_unmade();
+    super::drivercheck::save();
+    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
+    super::prepare::publish_final(progress_now(), false);
+    clancy_core::logging::close();
+    // All is on disk: a detach of the title's images that hangs does not make it a failure.
+    clancy_core::exitcode::set_if_cut(0);
+    std::process::exit(0);
+}
+
+/// How long a preload run waits for the report of a lost device to end the process.
+const LOST_REPORT_LIMIT: Duration = Duration::from_secs(60);
+
+/// A preload run's end: the list and the manifest saved, then the blobs'
+/// writer given at most `limit` to write what it has queued; the entries it
+/// did not write, which a later run makes again.
+fn preload_save(limit: Duration) -> u64 {
     super::blobs::save_created();
     // The blobs are written by their own thread: until it has none left.
-    let limit = Duration::from_secs(flush_limit_s(std::env::var("CLANCY_PRELOAD_FLUSH_S").ok().as_deref()));
     let began = Instant::now();
-    while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
+    // A stop asked for meanwhile (`super::prepare`, the stop file seen while a whole run
+    // leaves) cuts the wait to the stop's: the launcher ends the process 20 s after it asks.
+    let limit_now = || if super::prepare::stop_seen() { limit.min(super::prepare::STOP_FLUSH) } else { limit };
+    while !flushed(super::blobs::queued_writes(), began.elapsed(), limit_now()) {
         std::thread::sleep(Duration::from_millis(100));
     }
-    let not_written = super::blobs::queued_writes();
-    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
+    // What the writer appended to the list meanwhile is in it; the manifest once more, for
+    // the pipelines made while it wrote.
+    super::blobs::save_created();
+    super::blobs::queued_writes()
+}
+
+/// A preload run is leaving ([`preload_done`] or [`preload_stop`]): only the
+/// first of them saves and ends the process.
+static LEAVING: AtomicBool = AtomicBool::new(false);
+
+/// The launcher asked a preload run to stop (`super::prepare`, `prepare-stop`):
+/// what is made is saved as at the end ([`preload_save`]), and the run ends
+/// with [`super::prepare::EXIT_STOPPED`]. The pipelines still being made are
+/// left; a later run makes them. Returns at once if the run is already leaving.
+pub(super) fn preload_stop() {
+    if LEAVING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let made = FINISHED.load(Ordering::Relaxed);
+    tracing::info!(made, left = WAITING.load(Ordering::Relaxed), "pipelines: preload asked to stop (prepare-stop), saving what is made");
+    // The launcher ends the process 20 s after it asks: the writer gets a few seconds, not
+    // `CLANCY_PRELOAD_FLUSH_S`.
+    let limit = super::prepare::STOP_FLUSH.min(Duration::from_secs(flush_limit_s(std::env::var("CLANCY_PRELOAD_FLUSH_S").ok().as_deref())));
+    let not_written = preload_save(limit);
+    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload stopped, leaving");
+    super::prepare::publish_final(progress_now(), true);
     clancy_core::logging::close();
-    std::process::exit(0);
+    // Not `process::exit`: its detach of the title's threads has a watchdog that ends the
+    // process with 1 when they do not come back in time, and the workers are inside the
+    // driver's compiler here. What matters is on disk (blobs are renamed whole), and the
+    // launcher reads 79 as stopped.
+    // SAFETY: ends this process.
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        let _ = TerminateProcess(GetCurrentProcess(), super::prepare::EXIT_STOPPED as u32);
+    }
+    std::process::exit(super::prepare::EXIT_STOPPED);
+}
+
+/// Whether this run is a preload run (`CLANCY_PRELOAD`, [`preload_asked`]), read once.
+pub(crate) fn preload_run() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| preload_asked(std::env::var("CLANCY_PRELOAD").ok().as_deref()))
+}
+
+/// Where a preload run is (`super::prepare`): the pipelines made and those
+/// known so far ([`FINISHED`], and [`WAITING`] on top: the list's and the
+/// title's, quad mask variants included), those not made, and the phase.
+pub(super) fn progress_now() -> super::prepare::Progress {
+    let made = FINISHED.load(Ordering::Relaxed);
+    let phase = super::prepare::phase(
+        HELD_FROM.get().is_some(),
+        LISTED_QUEUED.load(Ordering::Relaxed),
+        LEAVING.load(Ordering::Relaxed),
+    );
+    super::prepare::Progress {
+        made,
+        total: made + WAITING.load(Ordering::Relaxed),
+        failed: NOT_MADE.load(Ordering::Relaxed),
+        phase,
+    }
 }
 
 const PRELOAD_FLUSH_S: u64 = 120;
@@ -5264,6 +5792,14 @@ mod tests {
     }
 
     #[test]
+    fn the_known_pipelines_go_on_once_the_commit_headroom_is_back() {
+        note_known_commit(DRAWN_RESUME_COMMIT_HEADROOM_BYTES - 1);
+        assert!(KNOWN_COMMIT_LOW.load(Ordering::Relaxed));
+        note_known_commit(DRAWN_RESUME_COMMIT_HEADROOM_BYTES);
+        assert!(!KNOWN_COMMIT_LOW.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn drawn_pipelines_are_kept_up_to_six_tenths_of_the_card_budget() {
         const GIB: u64 = 1 << 30;
         // An 8 GB card's budget, as the system gives it.
@@ -5273,6 +5809,10 @@ mod tests {
         assert!(card_allows_drawn(Some((budget, ceiling))));
         assert!(!card_allows_drawn(Some((budget, ceiling + 1))));
         assert!(!card_allows_drawn(Some((budget, budget))));
+        // The known ones stop with a fifth of the budget left to the player's own.
+        assert!(card_under(Some((budget, budget / 10 * 4)), KNOWN_CARD_TENTHS));
+        assert!(!card_under(Some((budget, budget / 10 * 4 + 1)), KNOWN_CARD_TENTHS));
+        assert_eq!(ceiling - budget / 10 * KNOWN_CARD_TENTHS, budget / 10 * 2);
         // The world's copies keep a fifth of the budget under their own line.
         assert_eq!(budget / 10 * 8 - ceiling, budget / 10 * 2);
         assert!(card_allows_drawn(None), "no figures: the commit guard alone decides");
@@ -5288,11 +5828,16 @@ mod tests {
         assert!(brakes(7, true));
         assert!(!brakes(7, false), "after the hold no worker is held");
         // Under 4 GiB it begins; it lets go only at 6 GiB.
-        assert!(brake_holds(false, BRAKE_LOW - 1));
-        assert!(!brake_holds(false, BRAKE_LOW));
-        assert!(brake_holds(true, BRAKE_LOW));
-        assert!(brake_holds(true, BRAKE_RESUME - 1));
-        assert!(!brake_holds(true, BRAKE_RESUME));
+        let free = BRAKE_FREE_RESUME;
+        assert!(brake_holds(false, BRAKE_LOW - 1, free));
+        assert!(!brake_holds(false, BRAKE_LOW, free));
+        assert!(brake_holds(true, BRAKE_LOW, free));
+        assert!(brake_holds(true, BRAKE_RESUME - 1, free));
+        assert!(!brake_holds(true, BRAKE_RESUME, free));
+        // So with the PC's free memory, whatever the page file leaves.
+        assert!(brake_holds(false, 64 << 30, BRAKE_FREE_LOW - 1));
+        assert!(!brake_holds(false, 64 << 30, BRAKE_FREE_LOW));
+        assert!(brake_holds(true, 64 << 30, BRAKE_FREE_RESUME - 1));
     }
 
     #[test]
@@ -5425,7 +5970,7 @@ mod tests {
 
     #[test]
     fn commit_headroom_saturates_at_zero() {
-        let commit = SystemCommit { used: 60 << 30, limit: 64 << 30, growth: 0 };
+        let commit = SystemCommit { used: 60 << 30, limit: 64 << 30, growth: 0, free: 8 << 30 };
         assert_eq!(commit.headroom(), 4 << 30);
         let over_limit = SystemCommit { used: 65 << 30, ..commit };
         assert_eq!(over_limit.headroom(), 0);
@@ -5531,6 +6076,101 @@ mod tests {
         assert_eq!(world_workers_for(13, Some(31)), default_workers_for(13, Some(31)));
         assert_eq!(world_workers_for(20, Some(31)), 12);
         assert_eq!(world_workers_for(32, Some(63)), 16);
+    }
+
+    #[test]
+    fn shader_threads_reads_auto_a_limit_brought_inside_or_unreadable() {
+        use ShaderThreads::{Auto, Limit, Unreadable};
+        for auto in [None, Some(""), Some("  "), Some("0"), Some("00"), Some("-0"), Some("+0")] {
+            assert_eq!(parse_shader_threads(auto, 12), Auto, "{auto:?}");
+        }
+        assert_eq!(parse_shader_threads(Some("4"), 12), Limit(4));
+        assert_eq!(parse_shader_threads(Some(" 6 "), 12), Limit(6));
+        assert_eq!(parse_shader_threads(Some("+3"), 12), Limit(3));
+        assert_eq!(parse_shader_threads(Some("1"), 12), Limit(1));
+        assert_eq!(parse_shader_threads(Some("12"), 12), Limit(12));
+        // Outside 1 to the logical processors: brought inside.
+        assert_eq!(parse_shader_threads(Some("13"), 12), Limit(12));
+        assert_eq!(parse_shader_threads(Some("999999999999999999999999"), 12), Limit(12));
+        assert_eq!(parse_shader_threads(Some("-1"), 12), Limit(1));
+        assert_eq!(parse_shader_threads(Some("-40"), 12), Limit(1));
+        for bad in ["auto", "4.5", "4 threads", "0x4", "+", "-", "low", "四"] {
+            assert_eq!(parse_shader_threads(Some(bad), 12), Unreadable, "{bad}");
+            assert_eq!(Unreadable.limit(), None);
+        }
+        // No processors read: 1 at most.
+        assert_eq!(parse_shader_threads(Some("8"), 0), Limit(1));
+    }
+
+    #[test]
+    fn shader_threads_only_lowers_the_counts() {
+        // Unset: as before.
+        let auto = decide_workers(12, Some(31), None, None, false);
+        assert_eq!((auto.workers, auto.while_held, auto.limited), (3, 12, false));
+        // Lowers the hold's count and keeps the world's where it is already lower.
+        let four = decide_workers(12, Some(31), None, Some(4), false);
+        assert_eq!((four.workers, four.while_held, four.limited), (3, 4, true));
+        let one = decide_workers(12, Some(31), None, Some(1), false);
+        assert_eq!((one.workers, one.while_held), (1, 1));
+        // A limit above both counts changes nothing.
+        let twelve = decide_workers(12, Some(31), None, Some(12), false);
+        assert_eq!((twelve.workers, twelve.while_held, twelve.limited), (3, 12, false));
+        assert_eq!(decide_workers(24, Some(63), None, Some(24), false), decide_workers(24, Some(63), None, None, false));
+    }
+
+    #[test]
+    fn shader_threads_never_raises_the_amd_cap() {
+        // 32 logical processors and 64 GB: 16 without the cap, 8 with it.
+        let amd = decide_workers(32, Some(63), None, None, true);
+        assert_eq!((amd.workers, amd.while_held, amd.amd_capped), (8, 8, true));
+        // A limit over the cap keeps it; under it lowers it.
+        let over = decide_workers(32, Some(63), None, Some(32), true);
+        assert_eq!((over.workers, over.while_held, over.amd_capped, over.limited), (8, 8, true, false));
+        let under = decide_workers(32, Some(63), None, Some(5), true);
+        assert_eq!((under.workers, under.while_held, under.limited), (5, 5, true));
+        // Other cards keep their counts.
+        let other = decide_workers(32, Some(63), None, None, false);
+        assert_eq!((other.workers, other.while_held, other.amd_capped), (16, 16, false));
+    }
+
+    #[test]
+    fn preload_threads_sets_the_count_and_shader_threads_caps_it() {
+        // `CLANCY_PRELOAD_THREADS` alone: as before, and on AMD past the cap (asked for).
+        assert_eq!(decide_workers(12, Some(31), Some("high"), None, false).workers, 9);
+        let amd = decide_workers(32, Some(63), Some("16"), None, true);
+        assert_eq!((amd.workers, amd.while_held, amd.amd_capped), (16, 16, false));
+        assert_eq!(decide_workers(12, Some(31), Some("max"), None, false).workers, 12);
+        assert_eq!(decide_workers(12, Some(31), Some("40"), None, false).workers, 32);
+        // Both: the lower wins.
+        let both = decide_workers(12, Some(31), Some("high"), Some(4), false);
+        assert_eq!((both.workers, both.while_held, both.limited), (4, 4, true));
+        let amd_both = decide_workers(32, Some(63), Some("16"), Some(10), true);
+        assert_eq!((amd_both.workers, amd_both.while_held), (10, 10));
+        // The limit never raises a smaller preload count.
+        let small = decide_workers(12, Some(31), Some("2"), Some(8), false);
+        assert_eq!((small.workers, small.while_held, small.limited), (2, 2, false));
+        // An unreadable preload value is the default, then the limit.
+        let junk = decide_workers(12, Some(31), Some("lots"), Some(6), false);
+        assert_eq!((junk.workers, junk.while_held), (3, 6));
+    }
+
+    #[test]
+    fn the_shader_threads_line_says_what_was_asked_and_what_it_came_to() {
+        let d = decide_workers(32, Some(63), None, Some(6), true);
+        assert_eq!(
+            shader_threads_line(Some(" 6"), ShaderThreads::Limit(6), false, &d),
+            "shader threads: CLANCY_SHADER_THREADS=\"6\" limit=6 workers=6 while_held=6 (lowered by the limit) amd_default_cap=8"
+        );
+        let auto = decide_workers(12, Some(31), None, None, false);
+        assert_eq!(
+            shader_threads_line(None, ShaderThreads::Auto, false, &auto),
+            "shader threads: CLANCY_SHADER_THREADS=unset limit=auto workers=3 while_held=12"
+        );
+        let both = decide_workers(12, Some(31), Some("high"), Some(4), false);
+        assert_eq!(
+            shader_threads_line(Some("x"), ShaderThreads::Unreadable, true, &both),
+            "shader threads: CLANCY_SHADER_THREADS=\"x\" limit=auto (unreadable) workers=4 while_held=4 (lowered by the limit) preload_threads=set"
+        );
     }
 
     /// A panic out of a pipeline's making answers it (not made) and wakes
@@ -5801,6 +6441,18 @@ mod tests {
         assert!(!low_sample_releases_code(true, DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         // Drawn pipelines not kept: no guard, no release by commit.
         assert!(!low_sample_releases_code(false, 0));
+    }
+
+    #[test]
+    fn a_paused_retention_resumes_once_the_headroom_is_back_to_twice_the_floor() {
+        let floor = DRAWN_LOW_COMMIT_HEADROOM_BYTES;
+        // Between the floor and twice it: still paused (no flapping at the floor).
+        assert!(!drawn_guard_resumes(true, true, floor));
+        assert!(!drawn_guard_resumes(true, true, 2 * floor - 1));
+        assert!(drawn_guard_resumes(true, true, 2 * floor));
+        // Not paused, or the recovery off: nothing to resume.
+        assert!(!drawn_guard_resumes(true, false, 64 << 30));
+        assert!(!drawn_guard_resumes(false, true, 64 << 30));
     }
 
     #[test]
@@ -6758,5 +7410,64 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
+    }
+}
+
+/// A bind's ask ahead of the draw ([`ask_ahead`]).
+#[cfg(test)]
+mod ask_ahead_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_pipeline_neither_asked_for_nor_being_made_is_asked_ahead() {
+        assert!(asks_ahead_at(NOT_QUEUED));
+        assert!(asks_ahead_at(QUEUED));
+        assert!(!asks_ahead_at(REQUESTED));
+        assert!(!asks_ahead_at(MAKING));
+    }
+
+    /// Bound while a worker makes it only for its blob: marked, so that it
+    /// is kept once made, as one a draw asked for (neither made for its
+    /// blob alone nor let go after), and not queued again.
+    #[test]
+    fn a_pipeline_bound_ahead_is_kept_once_made() {
+        let p = Arc::new(Pending::with_key(Vec::new(), None, "ask-ahead-kept-test".to_owned()));
+        assert!(p.needs_blob_only(false));
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        ask_ahead_fed(&p, || true);
+        assert!(p.ahead.load(Ordering::Relaxed));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+        assert!(!p.needs_blob_only(false));
+        assert!(!p.release_if_unasked(false));
+        assert!(!p.warmed.load(Ordering::Relaxed));
+        // The draw's own ask is left to the draw.
+        assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
+
+        // With no workers nothing is marked nor queued: the draw makes it,
+        // as before.
+        let none = Arc::new(Pending::with_key(Vec::new(), None, "ask-ahead-no-workers-test".to_owned()));
+        ask_ahead_fed(&none, || false);
+        assert!(!none.ahead.load(Ordering::Relaxed));
+        assert_eq!(none.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+
+        let q = Pending::with_key(Vec::new(), None, "ask-ahead-unbound-test".to_owned());
+        assert!(q.release_if_unasked(false));
+        assert!(q.warmed.load(Ordering::Relaxed));
+    }
+
+    /// Already asked for, or being made: nothing is asked again. A quad
+    /// mask variant is never asked ahead.
+    #[test]
+    fn nothing_is_asked_again_nor_for_a_quad_variant() {
+        let p = Arc::new(Pending::with_key(Vec::new(), None, "ask-ahead-again-test".to_owned()));
+        p.ahead.store(true, Ordering::Relaxed);
+        for state in [REQUESTED, MAKING] {
+            p.queue_state.store(state, Ordering::Relaxed);
+            ask_ahead_fed(&p, || panic!("asked again at {state}"));
+        }
+        let base = Arc::new(Pending::with_key(Vec::new(), None, "ask-ahead-base-test".to_owned()));
+        let quad = Arc::new(Pending::quad_of(&base));
+        ask_ahead_fed(&quad, || panic!("a quad mask variant asked ahead"));
+        assert!(!quad.ahead.load(Ordering::Relaxed));
     }
 }

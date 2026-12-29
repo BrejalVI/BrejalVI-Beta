@@ -372,6 +372,9 @@ struct Change {
     found_hashes: Option<Arc<Hashes>>,
     /// With [`kept_check`]: the hashes of the pieces its reads brought.
     hashes: Hashes,
+    /// The texture's wait for the levels it brings by reads
+    /// (`crate::streamwait`); none for a drop, or one found in the store.
+    wait: Option<crate::streamwait::Wait>,
 }
 
 /// A handle's record.
@@ -435,6 +438,23 @@ struct Buffer {
 struct Memory {
     at: *mut u8,
     len: usize,
+    /// The allocation's size ([`BLOCKS`]).
+    room: usize,
+}
+
+/// Transient buffers' memory done with, for the next ones: a drive goes through thousands a
+/// second.
+static BLOCKS: clancy_core::blocks::Blocks = clancy_core::blocks::Blocks::new();
+/// The most of it kept while no buffer has it.
+const BLOCKS_MOST: usize = 32 << 20;
+
+/// [`BLOCKS_MOST`] under the memory pressure: half while tight, none while critical.
+fn blocks_most(pressure: u8) -> usize {
+    match pressure {
+        0 => BLOCKS_MOST,
+        1 => BLOCKS_MOST / 2,
+        _ => 0,
+    }
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -446,8 +466,12 @@ unsafe impl Sync for Memory {}
 impl Memory {
     /// `len` zeroed bytes.
     fn zeroed(len: usize) -> Arc<Memory> {
-        let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+        static HOOK: std::sync::Once = std::sync::Once::new();
+        HOOK.call_once(|| {
+            crate::lowram::on_memory_pressure(|pressure| BLOCKS.shrink(blocks_most(pressure)));
+        });
+        let mut bytes = std::mem::ManuallyDrop::new(BLOCKS.zeroed(len));
+        Arc::new(Memory { at: bytes.as_mut_ptr(), len, room: bytes.capacity() })
     }
 
     /// The bytes, to read.
@@ -463,8 +487,9 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: the box `zeroed` made, freed only here.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+        // SAFETY: the vector `zeroed` made, all `len` bytes of it written, taken back only here.
+        let bytes = unsafe { Vec::from_raw_parts(self.at, self.len, self.room) };
+        BLOCKS.give(bytes, blocks_most(crate::lowram::memory_pressure()));
     }
 }
 
@@ -510,9 +535,11 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    // Before the lock: the workers that make textures ahead are started by
-    // the run's first call here, not under the locks at its first texture.
+    // Before the lock: the workers that make textures ahead, and the burst
+    // helpers, are started by the run's first call here, not under the locks
+    // at its first texture nor on the thread that submits at its first burst.
     ahead_thread();
+    burst_helpers();
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(Mips::default))
 }
@@ -616,7 +643,10 @@ fn ahead_thread() -> Option<&'static Arc<crate::workers::Workers<Weak<Hosted>>>>
                 "clancy-mips-ahead",
                 AHEAD_WORKERS,
                 Some(AHEAD_PLACES),
-                crate::host::frame_thread,
+                || {
+                    crate::host::frame_thread();
+                    crate::hitch::makes_ahead();
+                },
                 |hosted: Weak<Hosted>| {
                     make_ahead_of(&hosted, Hosted::made_or_refused, Hosted::make_ahead);
                 },
@@ -651,6 +681,204 @@ fn make_ahead_of<T>(item: &Weak<T>, decided: impl FnOnce(&T) -> bool, make: impl
     }
     make(&item);
     true
+}
+
+// ---------------------------------------------------------------------------
+// The burst helpers (`CLANCY_TEXTURE_HELPERS`).
+//
+// A drain (`Host::mips_send`) makes, in its ops' order, every texture its
+// copies go into or out of that no one made before it. The threads that make
+// textures ahead ([`ahead`]) take them in the same order, oldest first; in a
+// burst of streaming (aiming, a zoom, a turn of the camera into a new area)
+// they fall behind, and the drain, on the thread that submits, makes the rest
+// one after another. With [`BURST_FROM`] or more of its textures not made,
+// the drain hands the back part of them to a few helper threads, which make
+// them from the back while it goes on from the front: each texture is still
+// made once (`Hosted::make_ahead_by`; one the drain reaches while a helper
+// makes it waits for that make), and the drain still sends every copy in its
+// order. A helper that finds a texture decided already passes over it.
+
+/// A drain's textures not made yet from which the helpers help.
+const BURST_FROM: usize = 64;
+/// Textures handed over in one item of the helpers' queue.
+const BURST_BATCH: usize = 16;
+/// Items the helpers' queue holds at most: a hand-over never waits for room.
+const BURST_PLACES: usize = 1024;
+/// The most helpers.
+const MOST_HELPERS: usize = 3;
+
+/// The helpers on `usable` logical processors (`clancy_core::processors`)
+/// with `CLANCY_TEXTURE_HELPERS` as `asked`: a number, 0 to [`MOST_HELPERS`]
+/// (`0`: none, the drain makes them as before); unset, by the processors.
+/// On 8 or fewer, none: the threads ahead are one or two and the title's
+/// own take the rest. On 12 or fewer (six cores), one: the title's recording
+/// threads keep the cores, and the three threads ahead are there already.
+/// Then two to 16, three above. With whether it was asked and readable.
+fn helpers_for(usable: usize, asked: Option<&str>) -> (usize, Option<bool>) {
+    let by_processors = match usable {
+        0..=8 => 0,
+        9..=12 => 1,
+        13..=16 => 2,
+        _ => MOST_HELPERS,
+    };
+    match asked.map(str::trim).filter(|v| !v.is_empty()) {
+        None => (by_processors, None),
+        Some(v) => match v.parse::<u64>() {
+            Ok(n) => (usize::try_from(n).unwrap_or(MOST_HELPERS).min(MOST_HELPERS), Some(true)),
+            Err(_) => (by_processors, Some(false)),
+        },
+    }
+}
+
+/// The helpers' queue and how many helpers started (the share handed over
+/// counts those, not those asked for), started by the run's first call into
+/// this module beside the threads ahead ([`with_mips`]); `None`: no helper.
+fn burst_helpers() -> Option<&'static (Arc<crate::workers::Workers<Vec<Weak<Hosted>>>>, usize)> {
+    static HELPERS: OnceLock<Option<(Arc<crate::workers::Workers<Vec<Weak<Hosted>>>>, usize)>> = OnceLock::new();
+    HELPERS
+        .get_or_init(|| {
+            let usable = clancy_core::processors::usable();
+            let asked = std::env::var("CLANCY_TEXTURE_HELPERS").ok();
+            let (wanted, how) = helpers_for(usable, asked.as_deref());
+            if how == Some(false) {
+                tracing::warn!(
+                    value = asked.as_deref().unwrap_or(""),
+                    "mip handles: CLANCY_TEXTURE_HELPERS is not a number of helpers (0 to {MOST_HELPERS}); the \
+                     default for this processor is used"
+                );
+            }
+            let workers = crate::workers::start_exactly(
+                "clancy-mips-burst",
+                wanted,
+                Some(BURST_PLACES),
+                crate::host::frame_thread,
+                |batch: Vec<Weak<Hosted>>| {
+                    let from = std::time::Instant::now();
+                    let (made, late) =
+                        help(&batch, Hosted::made_or_refused, |h| h.make_ahead_by(crate::texevents::Maker::Burst));
+                    HELPED[0].fetch_add(made, Relaxed);
+                    HELPED[1].fetch_add(late, Relaxed);
+                    HELPED[2].fetch_add(u64::try_from(from.elapsed().as_nanos()).unwrap_or(u64::MAX), Relaxed);
+                },
+            );
+            let started = workers.as_ref().map_or(0, |(_, started)| *started);
+            tracing::info!(
+                helpers = started,
+                usable,
+                asked = how == Some(true),
+                "mip handles: helpers that make a large burst's textures from the back while its drain makes them \
+                 from the front (CLANCY_TEXTURE_HELPERS; by default none on 8 logical processors or fewer, one on \
+                 12 or fewer, two on 16 or fewer, three above)"
+            );
+            workers
+        })
+        .as_ref()
+}
+
+/// The textures `textures` names (a drain's, from its last op back) that
+/// are not `decided`, each once, in that order.
+fn not_made_back_to_front<'a, T: 'a>(
+    textures: impl Iterator<Item = &'a Arc<T>>,
+    decided: impl Fn(&T) -> bool,
+) -> Vec<Arc<T>> {
+    let mut seen = HashSet::new();
+    textures.filter(|t| !decided(t) && seen.insert(Arc::as_ptr(t) as usize)).cloned().collect()
+}
+
+/// How many of `pending` textures, counted from the back, `helpers` take:
+/// all but the drain's own share, as if it were one more helper.
+fn helpers_share(pending: usize, helpers: usize) -> usize {
+    if helpers == 0 { 0 } else { pending - pending.div_ceil(helpers + 1) }
+}
+
+/// Hands the first `share` of `pending` (back to front) to the helpers'
+/// queue in batches, as `Weak`s, with `push`; how many textures found no
+/// place (the drain makes those).
+fn give_helpers<T>(pending: &[Arc<T>], share: usize, mut push: impl FnMut(Vec<Weak<T>>) -> bool) -> u64 {
+    let mut no_place = 0;
+    for batch in pending[..share.min(pending.len())].chunks(BURST_BATCH) {
+        if !push(batch.iter().map(Arc::downgrade).collect()) {
+            no_place += batch.len() as u64;
+        }
+    }
+    no_place
+}
+
+/// A helper's batch: each live texture not `decided` is made with `make`,
+/// which says whether it made it. How many it made, and how many it found
+/// made (or let go) before it got to them.
+fn help<T>(batch: &[Weak<T>], decided: impl Fn(&T) -> bool, make: impl Fn(&T) -> bool) -> (u64, u64) {
+    let (mut made, mut late) = (0, 0);
+    for item in batch {
+        let mut by_this = false;
+        if make_ahead_of(item, &decided, |t| by_this = make(t)) && by_this {
+            made += 1;
+        } else {
+            late += 1;
+        }
+    }
+    (made, late)
+}
+
+/// Bursts helped, their textures not made at the drain, handed to the
+/// helpers, and of those finding no place in their queue.
+static BURSTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// By the helpers: textures made, found decided before they got to them,
+/// and the ns spent.
+static HELPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// At the last minute's line: its time (s since the first burst) and the
+/// drains' own makes since the start.
+static BURST_LINE: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+/// Before a drain makes `ops`' textures (`Host::mips_send`): with
+/// [`BURST_FROM`] or more of them not made and a helper, hands the back part
+/// to the helpers. Never waits for them.
+pub(crate) fn burst(ops: &[Op]) {
+    if ops.len() < BURST_FROM / 2 {
+        return;
+    }
+    // No helper (8 logical processors or fewer, or `CLANCY_TEXTURE_HELPERS=0`):
+    // no look at the ops on the thread that submits.
+    let Some((helpers, count)) = burst_helpers() else { return };
+    let textures = ops.iter().rev().flat_map(|op| match op {
+        Op::Copy { from, into, .. } => [Some(into), Some(from)],
+        Op::Upload { into, .. } => [Some(into), None],
+        Op::Shows { hosted, .. } => [Some(hosted), None],
+    });
+    let pending = not_made_back_to_front(textures.flatten(), Hosted::made_or_refused);
+    if pending.len() < BURST_FROM {
+        return;
+    }
+    let share = helpers_share(pending.len(), *count);
+    let no_place = give_helpers(&pending, share, |batch| helpers.push(batch));
+    for (counter, n) in BURSTS.iter().zip([1, pending.len() as u64, share as u64, no_place]) {
+        counter.fetch_add(n, Relaxed);
+    }
+    burst_minute();
+}
+
+/// The helpers' line at info, at most once a minute, from a burst.
+fn burst_minute() {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_secs();
+    let mut line = BURST_LINE.lock().unwrap_or_else(|e| e.into_inner());
+    if now < line.0 + 60 {
+        return;
+    }
+    let drained = crate::texevents::made_by(crate::texevents::Maker::Drain);
+    let since = now - line.0;
+    let by_drains = drained.saturating_sub(line.1);
+    *line = (now, drained);
+    drop(line);
+    let take = |a: &AtomicU64| a.swap(0, Relaxed);
+    let [bursts, pending, given, no_place] = BURSTS.each_ref().map(take);
+    let [made, late, ns] = HELPED.each_ref().map(take);
+    tracing::info!(
+        "mip handles: burst helpers (CLANCY_TEXTURE_HELPERS) in the last {since} s: {bursts} bursts with {pending} \
+         textures not made at their drain, {given} handed to the helpers ({no_place} found no place), {made} made by \
+         the helpers in {:.0} ms, {late} made by another first; {by_drains} made by the drains themselves",
+        ns as f64 / 1e6
+    );
 }
 
 /// What waits for the submission about to start, in order.
@@ -716,7 +944,18 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         found,
         found_hashes,
         hashes: Hashes::new(),
+        wait: (!found && new.0 < new.1).then(crate::streamwait::Wait::begin),
     });
+}
+
+/// The levels `handle`'s last change brings are fewer than the title showed: a
+/// drop to a coarser set that it reads whole again. No texture waits below
+/// what was asked for it, so it leaves that count (`crate::streamwait`).
+pub fn coarser(handle: u64) {
+    let wait = with_mips(|m| mip_record(m, handle).ok().and_then(|r| r.changes.back_mut()?.wait.take()));
+    if let Some(wait) = wait {
+        wait.uncount();
+    }
 }
 
 /// The levels of `r`'s description.
@@ -1531,7 +1770,10 @@ fn detile(
             .iter()
             .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
+        let heavy = crate::heavy::stretch();
+        let detiled = crate::texture::detile_into(r, bytes, data, &detile_parts);
+        drop(heavy);
+        if !detiled {
             add(NOT_DETILED, 1);
             continue;
         }
@@ -1553,6 +1795,7 @@ fn detile(
             let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
             let mut image = vec![0u8; row_bytes * m.height as usize];
             let slice_bytes = image.len();
+            let _heavy = crate::heavy::stretch();
             if r.detile(bytes, 0, in_layout, &mut image, row_bytes, slice_bytes).is_ok() {
                 d.cpu.push((slice, image));
             }
@@ -1589,8 +1832,12 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
 /// the one before it is.
 fn advance(store: &mut Store, handle: u64, r: &mut Record) {
     while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
-        let Some(c) = r.changes.pop_front() else { break };
+        let Some(mut c) = r.changes.pop_front() else { break };
+        let wait = c.wait.take();
         complete(store, handle, r, c);
+        if let Some(wait) = wait {
+            wait.came();
+        }
     }
 }
 
@@ -1946,9 +2193,12 @@ impl Store {
 /// An explicit launch limit takes precedence over the target-based ceiling,
 /// with a budget for the card's memory (`target`) or without one (then
 /// nothing is kept unless the limit asks for it).
+const ROOMY_TARGET: u64 = 14 << 30;
 fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
     match (cap, target) {
         (Some(cap), _) => cap,
+        // A card of 16 GB has the room to keep more: a level kept is one not made again.
+        (None, Some(target)) if target >= ROOMY_TARGET => (target / 8).min(2048 << 20),
         (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
         (None, None) => 0,
     }
@@ -1979,7 +2229,11 @@ mod kept_cap_tests {
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
         assert_eq!(kept_limit(Some(0), None), 128 << 20);
         assert_eq!(kept_limit(Some(7680 << 20), None), 320 << 20);
-        assert_eq!(kept_limit(Some(u64::MAX), None), 512 << 20);
+        // 12 GB cards as before; from a target of 14 GiB (cards of 16 GB) an eighth, to 2 GiB.
+        assert_eq!(kept_limit(Some(12 << 30), None), 512 << 20);
+        assert_eq!(kept_limit(Some((14 << 30) - 1), None), 512 << 20);
+        assert_eq!(kept_limit(Some(14 << 30), None), 1792 << 20);
+        assert_eq!(kept_limit(Some(u64::MAX), None), 2048 << 20);
         assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
         assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
     }
@@ -2010,13 +2264,51 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+/// Every kept mip texture leaves the store now (counted, as the trim's), if
+/// the store's lock is free (`crate::oomretry`: a creation was refused for
+/// want of memory): none otherwise, so a creation made under the lock does
+/// not wait on itself. Returns their bytes.
+pub(crate) fn drop_kept_now() -> u64 {
+    let mut g = match MIPS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return 0,
+    };
+    let Some(m) = g.as_mut() else { return 0 };
+    let frame = crate::frame::current();
+    let mut bytes = 0;
+    while let Some(b) = m.store.drop_oldest(frame) {
+        bytes += b;
+    }
+    bytes
+}
+
 /// The store's look at the card's memory once a submission
-/// (`Host::mips_send`), and the heaps' compaction ([`compact`]).
+/// (`Host::mips_send`), and the heaps' compaction ([`compact`]). Where a thread that reads
+/// levels in has the handles, the look is left to a later submission (a frame has several)
+/// rather than waited for, which would hold the frame up: at most [`MOST_LEFT`] in a row, so
+/// that a full card is still seen to.
 pub(crate) fn submission() {
-    with_mips(|m| {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    const MOST_LEFT: u32 = 16;
+    static LEFT: AtomicU32 = AtomicU32::new(0);
+    let look = |m: &mut Mips| {
         m.store.trim();
         compact(m);
-    });
+    };
+    let held = match MIPS.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
+    if held.is_none() && LEFT.fetch_add(1, Ordering::Relaxed) < MOST_LEFT {
+        return;
+    }
+    LEFT.store(0, Ordering::Relaxed);
+    match held {
+        Some(mut g) => look(g.get_or_insert_with(Mips::default)),
+        None => with_mips(look),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2060,6 +2352,42 @@ const SPARSE_MILLI: u64 = 500;
 const COMPACT_EVERY: u64 = 4;
 /// Relocations refused in a look before it ends (no room in fuller heaps).
 const COMPACT_MOST_REFUSED: u32 = 4;
+/// The processor time a look takes at most by default, in milliseconds
+/// (`CLANCY_TEXHEAP_COMPACT_MS`): it runs on the submitting thread under the
+/// handles' lock, so on a slow processor a look of many textures held up the
+/// frame and every thread that shows a texture.
+const COMPACT_MOST_MS_DEFAULT: u64 = 1;
+
+/// `CLANCY_TEXHEAP_COMPACT_MS`, read once: the most time a look of the
+/// compaction takes before it moves nothing more; `None` for no limit (`0`).
+fn compact_most_time() -> Option<std::time::Duration> {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| compact_most_ms(std::env::var("CLANCY_TEXHEAP_COMPACT_MS").ok().as_deref()));
+    (ms != 0).then(|| std::time::Duration::from_millis(ms))
+}
+
+/// A `CLANCY_TEXHEAP_COMPACT_MS` value: whole milliseconds (spaces around them
+/// left out, at most 100), [`COMPACT_MOST_MS_DEFAULT`] for none or anything else.
+fn compact_most_ms(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).map_or(COMPACT_MOST_MS_DEFAULT, |ms| ms.min(100))
+}
+
+/// Whether a look of the compaction stops before its next move: it moved
+/// `moved` textures of `bytes`, had `refused` moves refused, and its moves
+/// have run for `spent` of its `most` time (none: no limit). The time stops
+/// a look only after its first move, so every look moves one texture at least.
+fn compact_look_done(
+    moved: usize,
+    bytes: u64,
+    refused: u32,
+    spent: std::time::Duration,
+    most: Option<std::time::Duration>,
+) -> bool {
+    moved >= COMPACT_MOST_TEXTURES
+        || bytes >= COMPACT_MOST_BYTES
+        || refused >= COMPACT_MOST_REFUSED
+        || (moved > 0 && most.is_some_and(|most| spent >= most))
+}
 
 static COMPACT_LOOKS: AtomicU64 = AtomicU64::new(0);
 /// Since the start: textures moved and their bytes, kept ones dropped from
@@ -2175,8 +2503,11 @@ fn compact(m: &mut Mips) {
         .collect();
     order.sort_by_key(|g| g.rank);
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
+    // The time limit counts the moves alone: the look of the handles before them is the same
+    // whatever is moved, and counted with it a slow processor would move nothing at all.
+    let (start, most_time) = (std::time::Instant::now(), compact_most_time());
     for g in order {
-        if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
+        if compact_look_done(moved, bytes, refused, start.elapsed(), most_time) {
             break;
         }
         let Some(old) = g.hosted.made() else { continue };
@@ -3317,6 +3648,67 @@ pub(crate) fn line(frames: f64) {
 }
 
 #[cfg(test)]
+mod compact_limit_tests {
+    use std::time::Duration;
+
+    use super::{
+        COMPACT_MOST_BYTES, COMPACT_MOST_MS_DEFAULT, COMPACT_MOST_REFUSED, COMPACT_MOST_TEXTURES, compact_look_done,
+        compact_most_ms,
+    };
+
+    #[test]
+    fn a_look_stops_at_its_time_as_at_its_counts() {
+        let ms = Duration::from_millis;
+        let most = Some(ms(1));
+        assert!(!compact_look_done(0, 0, 0, Duration::ZERO, most));
+        assert!(!compact_look_done(0, 0, 0, ms(5), most), "no move yet: one at least");
+        assert!(!compact_look_done(3, 4 << 20, 1, Duration::from_micros(999), most));
+        assert!(compact_look_done(3, 4 << 20, 1, ms(1), most), "its time");
+        assert!(compact_look_done(COMPACT_MOST_TEXTURES, 0, 0, Duration::ZERO, most));
+        assert!(compact_look_done(0, COMPACT_MOST_BYTES, 0, Duration::ZERO, most));
+        assert!(compact_look_done(0, 0, COMPACT_MOST_REFUSED, Duration::ZERO, most));
+        // No limit: the counts alone, as before.
+        assert!(!compact_look_done(3, 4 << 20, 1, ms(50), None));
+    }
+
+    /// A look whose search of the handles alone took past the limit still moves: the clock
+    /// starts at the moves, and the first move is never held back by time.
+    #[test]
+    fn a_long_search_of_the_handles_still_leaves_a_move() {
+        let most = Some(Duration::from_millis(1));
+        // The search took 3 ms; each move takes 0.4 ms (the clocks as the look reads them).
+        let search = Duration::from_millis(3);
+        let per_move = Duration::from_micros(400);
+        let moves = |clock_from_search: bool| {
+            let mut moved = 0usize;
+            for _ in 0..10 {
+                let spent = per_move * moved as u32 + if clock_from_search { search } else { Duration::ZERO };
+                if compact_look_done(moved, 0, 0, spent, most) {
+                    break;
+                }
+                moved += 1;
+            }
+            moved
+        };
+        assert_eq!(moves(false), 3, "1 ms of moves after the search");
+        // Even a clock counted from the search's start leaves the first move.
+        assert_eq!(moves(true), 1);
+    }
+
+    #[test]
+    fn the_limit_reads_whole_milliseconds() {
+        assert_eq!(compact_most_ms(None), COMPACT_MOST_MS_DEFAULT);
+        assert_eq!(COMPACT_MOST_MS_DEFAULT, 1);
+        assert_eq!(compact_most_ms(Some("0")), 0);
+        assert_eq!(compact_most_ms(Some(" 4 ")), 4);
+        assert_eq!(compact_most_ms(Some("1000")), 100);
+        for other in ["", "x", "-1", "0.5"] {
+            assert_eq!(compact_most_ms(Some(other)), COMPACT_MOST_MS_DEFAULT, "{other:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod make_ahead_tests {
     use std::cell::Cell;
     use std::sync::{Arc, Weak};
@@ -3357,5 +3749,127 @@ mod make_ahead_tests {
         drop(strong);
         assert_eq!(weak.strong_count(), 0);
         assert!(!make_ahead_of(&weak, |_| false, |_| panic!("a texture let go is never made")));
+    }
+}
+
+#[cfg(test)]
+mod burst_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, OnceLock, Weak};
+    use std::time::{Duration, Instant};
+
+    use super::{BURST_BATCH, MOST_HELPERS, give_helpers, help, helpers_for, helpers_share, not_made_back_to_front};
+
+    #[test]
+    fn helpers_leave_a_six_core_processor_to_the_title() {
+        let by = |usable| helpers_for(usable, None).0;
+        assert_eq!([1, 4, 8, 10, 12, 14, 16, 20, 64].map(by), [0, 0, 0, 1, 1, 2, 2, 3, 3]);
+        assert_eq!(helpers_for(12, Some("0")), (0, Some(true)));
+        assert_eq!(helpers_for(4, Some(" 2 ")), (2, Some(true)));
+        assert_eq!(helpers_for(64, Some("99")), (MOST_HELPERS, Some(true)));
+        assert_eq!(helpers_for(12, Some("many")), (1, Some(false)));
+        assert_eq!(helpers_for(12, Some("")), (1, None));
+    }
+
+    #[test]
+    fn the_drain_keeps_its_own_share_at_the_front() {
+        assert_eq!(helpers_share(64, 0), 0);
+        assert_eq!(helpers_share(64, 1), 32);
+        assert_eq!(helpers_share(65, 1), 32);
+        assert_eq!(helpers_share(64, 3), 48);
+        assert_eq!(helpers_share(1000, 3), 750);
+    }
+
+    #[test]
+    fn pending_textures_go_back_to_front_once_each_and_undecided_only() {
+        let t: Vec<Arc<u32>> = (0..6).map(Arc::new).collect();
+        // A drain's textures from its last op back, with repeats; 2 and 4 made already.
+        let named = [&t[5], &t[4], &t[3], &t[5], &t[2], &t[1], &t[3], &t[0]];
+        let pending = not_made_back_to_front(named.into_iter(), |v| *v == 2 || *v == 4);
+        assert_eq!(pending.iter().map(|v| **v).collect::<Vec<_>>(), [5, 3, 1, 0]);
+    }
+
+    #[test]
+    fn hand_out_gives_the_back_in_batches_and_counts_what_found_no_place() {
+        let t: Vec<Arc<u32>> = (0..100).map(Arc::new).collect();
+        let mut got: Vec<Vec<u32>> = Vec::new();
+        let no_place = give_helpers(&t, 40, |batch| {
+            got.push(batch.iter().map(|w| *w.upgrade().unwrap()).collect());
+            got.len() < 3
+        });
+        assert_eq!(got.iter().map(Vec::len).collect::<Vec<_>>(), [BURST_BATCH, BURST_BATCH, 40 - 2 * BURST_BATCH]);
+        assert_eq!(got[0][0], 0);
+        assert_eq!(no_place, (40 - 2 * BURST_BATCH) as u64);
+        // Weak: the helpers' queue keeps nothing alive.
+        let one = Arc::new(7u32);
+        let mut kept: Vec<Weak<u32>> = Vec::new();
+        give_helpers(std::slice::from_ref(&one), 1, |b| {
+            kept.extend(b);
+            true
+        });
+        drop(one);
+        assert!(kept[0].upgrade().is_none());
+    }
+
+    /// A texture as the protocol sees it: made once, by whoever gets the cell.
+    struct Tex {
+        by: OnceLock<&'static str>,
+        makes: AtomicUsize,
+    }
+
+    impl Tex {
+        fn make(&self, who: &'static str) -> bool {
+            let mut mine = false;
+            self.by.get_or_init(|| {
+                mine = true;
+                self.makes.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_micros(300));
+                who
+            });
+            mine
+        }
+    }
+
+    #[test]
+    fn helpers_and_the_drain_make_every_texture_exactly_once() {
+        static BATCHES_DONE: AtomicUsize = AtomicUsize::new(0);
+        static MADE_BY_HELPERS: AtomicUsize = AtomicUsize::new(0);
+        let helpers = 3;
+        let work = |batch: Vec<Weak<Tex>>| {
+            let (made, _) = help(&batch, |t: &Tex| t.by.get().is_some(), |t| t.make("helper"));
+            MADE_BY_HELPERS.fetch_add(made as usize, Ordering::Relaxed);
+            BATCHES_DONE.fetch_add(1, Ordering::Relaxed);
+        };
+        let (queue, started) =
+            crate::workers::start_exactly("burst-test", helpers, Some(64), || {}, work).unwrap();
+        assert_eq!(started, helpers);
+        let textures: Vec<Arc<Tex>> =
+            (0..256).map(|_| Arc::new(Tex { by: OnceLock::new(), makes: AtomicUsize::new(0) })).collect();
+        // The drain's order is front to back; the helpers get the back part, last first.
+        let back: Vec<Arc<Tex>> = textures.iter().rev().cloned().collect();
+        let share = helpers_share(back.len(), helpers);
+        let mut pushed = 0;
+        assert_eq!(
+            give_helpers(&back, share, |b| {
+                pushed += 1;
+                queue.push(b)
+            }),
+            0
+        );
+        for t in &textures {
+            t.make("drain");
+            assert!(t.by.get().is_some());
+        }
+        let until = Instant::now() + Duration::from_secs(10);
+        while BATCHES_DONE.load(Ordering::Relaxed) < pushed {
+            assert!(Instant::now() < until, "the helpers did not finish their batches");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(textures.iter().all(|t| t.makes.load(Ordering::Relaxed) == 1));
+        let helped = textures.iter().filter(|t| *t.by.get().unwrap() == "helper").count();
+        assert_eq!(helped, MADE_BY_HELPERS.load(Ordering::Relaxed));
+        assert!(helped > 0, "the helpers made none");
+        // The helpers never touched the drain's own share at the front.
+        assert!(textures[..back.len() - share].iter().all(|t| *t.by.get().unwrap() == "drain"));
     }
 }

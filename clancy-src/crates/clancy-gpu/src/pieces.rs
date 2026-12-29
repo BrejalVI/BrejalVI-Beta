@@ -141,11 +141,19 @@ const CHUNK: u64 = 4 << 20;
 /// its memory: smaller chunks give more of the memory of released pieces back, for more mapping
 /// operations on the graphics queue. For cards of 8 GB, where streamed geometry is the second
 /// largest pool past the budget (700-800 MB of the card's 7.4-7.6 GB in a run at their limits);
-/// not yet measured. Read once, at the first large buffer.
+/// not yet measured. Read once, at the first large buffer. Unset, 2 MB on a small card with
+/// `CLANCY_SMALL_CARD_PACK` on (its default since 2.0; `crate::cardmem::small_card_pack`), settled once the card is
+/// known (4 MB before).
 fn chunk() -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&bytes) = BYTES.get() {
+        return bytes;
+    }
+    let asked = std::env::var("CLANCY_GEOMETRY_CHUNK_MB").ok();
+    let Some(asked) = chunk_asked(asked, crate::cardmem::small_card_pack) else {
+        return CHUNK;
+    };
     *BYTES.get_or_init(|| {
-        let asked = std::env::var("CLANCY_GEOMETRY_CHUNK_MB").ok();
         let bytes = chunk_for(asked.as_deref());
         match asked.as_deref().map(str::trim) {
             None => {}
@@ -162,6 +170,16 @@ fn chunk() -> u64 {
     })
 }
 
+/// The value [`chunk`] goes by: `CLANCY_GEOMETRY_CHUNK_MB` as set (`set`), else `2` where the
+/// small card's packing is on (`pack`, asked only where it is unset), else unset; `None` while
+/// that waits for the card.
+fn chunk_asked(set: Option<String>, pack: impl FnOnce() -> Option<bool>) -> Option<Option<String>> {
+    if set.is_some() {
+        return Some(set);
+    }
+    Some(pack()?.then(|| "2".to_owned()))
+}
+
 /// [`chunk`] for the value of `CLANCY_GEOMETRY_CHUNK_MB`.
 fn chunk_for(var: Option<&str>) -> u64 {
     match var.map(str::trim) {
@@ -173,7 +191,18 @@ fn chunk_for(var: Option<&str>) -> u64 {
 
 #[cfg(test)]
 mod chunk_tests {
-    use super::{CHUNK, LARGE, chunk_for};
+    use super::{CHUNK, LARGE, chunk_asked, chunk_for};
+
+    #[test]
+    fn the_small_card_pack_asks_2_mb_only_where_the_variable_is_unset() {
+        let set = |v: &str| Some(v.to_owned());
+        assert_eq!(chunk_asked(set("4"), || panic!("asked")), Some(set("4")));
+        assert_eq!(chunk_asked(set("1"), || Some(true)), Some(set("1")));
+        assert_eq!(chunk_asked(None, || Some(true)), Some(set("2")));
+        assert_eq!(chunk_asked(None, || Some(false)), Some(None));
+        assert_eq!(chunk_asked(None, || None), None);
+        assert_eq!(chunk_for(chunk_asked(None, || Some(true)).unwrap().as_deref()), 2 << 20);
+    }
 
     #[test]
     fn geometry_chunks_are_4_mb_unless_1_or_2_are_asked() {
@@ -410,8 +439,65 @@ static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
 /// took copies ([`take`]), or a copy was given up ([`release_room`]).
 static DRAINED: Condvar = Condvar::new();
 
-fn state() -> std::sync::MutexGuard<'static, Option<State>> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+/// The holder of [`STATE`], for `CLANCY_LOCK_BOOST` (`clancy_core::lockboost`):
+/// the title's threads make pieces at their own level and the layer's frame
+/// threads wait behind them for the table.
+static STATE_HOLDER: clancy_core::lockboost::Holder = clancy_core::lockboost::Holder::new();
+
+/// [`STATE`] held, its holder noted ([`STATE_HOLDER`]) and let go when
+/// dropped. (An `Option` only so that [`StateGuard::wait_timeout`] can hand
+/// the lock to a condition variable: `Some` otherwise.)
+struct StateGuard(Option<std::sync::MutexGuard<'static, Option<State>>>);
+
+impl std::ops::Deref for StateGuard {
+    type Target = Option<State>;
+    fn deref(&self) -> &Option<State> {
+        self.0.as_ref().expect("the table's lock is held")
+    }
+}
+
+impl std::ops::DerefMut for StateGuard {
+    fn deref_mut(&mut self) -> &mut Option<State> {
+        self.0.as_mut().expect("the table's lock is held")
+    }
+}
+
+impl Drop for StateGuard {
+    fn drop(&mut self) {
+        // (Before the lock itself goes, with the field after this.)
+        if self.0.is_some() {
+            clancy_core::lockboost::letting_go(&STATE_HOLDER);
+        }
+    }
+}
+
+impl StateGuard {
+    /// `wait.wait_timeout` with the table's lock: let go while asleep, held
+    /// (and noted) again after.
+    fn wait_timeout(mut self, wait: &Condvar, left: std::time::Duration) -> StateGuard {
+        clancy_core::lockboost::letting_go(&STATE_HOLDER);
+        let g = self.0.take().expect("the table's lock is held");
+        let g = wait.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+        clancy_core::lockboost::taken(&STATE_HOLDER);
+        StateGuard(Some(g))
+    }
+}
+
+fn state() -> StateGuard {
+    let g = if clancy_core::lockboost::on() {
+        match STATE.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                clancy_core::lockboost::contended(&STATE_HOLDER);
+                STATE.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        }
+    } else {
+        STATE.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    clancy_core::lockboost::taken(&STATE_HOLDER);
+    StateGuard(Some(g))
 }
 
 /// The host copy object of each slot (an own buffer's in each of its
@@ -682,6 +768,10 @@ type Cut = (ID3D12Resource, u64, *mut u8);
 /// The upload memory `want` asks for. Called with no lock held: a creation
 /// is a driver call.
 fn make_upload(want: Want) -> Option<Made> {
+    #[cfg(feature = "diagnostics")]
+    if crate::uploadretry::refuse() {
+        return None;
+    }
     let host = crate::host::host()?;
     Some(match want {
         Want::Own(len) => {
@@ -883,6 +973,63 @@ pub fn ended(object: usize, system: usize) {
     }
 }
 
+/// [`go_up`] again for bytes that found no upload memory
+/// (`crate::uploadretry`), if their piece is still there and no program was
+/// declared to write it. They are read and queued under the pieces' lock: a
+/// fill queued before holds no later bytes. A refill whatever it was first:
+/// lists sent since may read the piece. On the submitting thread, which does
+/// not wait for room: a submission would have to make it.
+pub(crate) fn go_up_again(unsent: crate::uploadretry::Unsent) {
+    let crate::uploadretry::Unsent { address, id, system, len, at } = unsent;
+    let mut made = None;
+    loop {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
+        let Some(to) = s
+            .pieces
+            .get(&address)
+            .filter(|p| p.id == id && !p.written)
+            .and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
+        else {
+            // (What was made is let go after the lock.)
+            drop(g);
+            return;
+        };
+        let ((buffer, offset, data), spare) = match s.cut(len as u64, made.take()) {
+            Ok(cut) => cut,
+            Err(want) => {
+                drop(g);
+                made = make_upload(want);
+                if made.is_none() {
+                    add(NO_UPLOAD, 1);
+                    crate::uploadretry::piece(unsent);
+                    return;
+                }
+                continue;
+            }
+        };
+        // SAFETY: the upload memory cut for these `len` bytes.
+        let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
+        if !read_system(system, into).0 {
+            add(UNREADABLE, 1);
+        }
+        s.bytes += len as u64;
+        s.copies.push(crate::host::CopyUp {
+            class: crate::host::CopyClass::Pieces,
+            to: to.0,
+            from: buffer,
+            offset,
+            at: to.1 + at,
+            len: len as u64,
+        });
+        s.refills = true;
+        HAS_COPIES.store(true, Ordering::Release);
+        drop(g);
+        drop(spare);
+        return;
+    }
+}
+
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`, queued for the next submission; dropped if the
 /// piece is gone by then. `refill`: the piece's bytes were up before ([`filled`]).
@@ -896,11 +1043,18 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, refill: bool
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
         release_room(state(), len as u64);
+        crate::uploadretry::piece(crate::uploadretry::Unsent { address, id, system, len, at });
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_title(system as *const u8, into) {
+    let (read, how) = read_system(system, into);
+    match how {
+        SystemRead::InPlace => add(IN_PLACE, 1),
+        SystemRead::Faulted => add(IN_PLACE_FAULTED, 1),
+        SystemRead::Guarded => {}
+    }
+    if !read {
         add(UNREADABLE, 1);
     }
     let mut g = state();
@@ -923,6 +1077,79 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, refill: bool
     HAS_COPIES.store(true, Ordering::Release);
 }
 
+/// `CLANCY_PIECES_READ_IN_PLACE` (on unless `0` or `off`; read once): a
+/// piece's system copy that lies whole in the streamed memory's arena is
+/// copied where it is ([`read_system`]); off, every one is read by the
+/// guarded reader (`crate::host::read_title`), as before.
+fn read_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "CLANCY_PIECES_READ_IN_PLACE", "a piece's system copy in the arena read where it is")
+}
+
+/// How a piece's system copy was read ([`read_system`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SystemRead {
+    /// Copied where it is, with no call into the system.
+    InPlace,
+    /// The copy where it is faulted; the guarded reader read it then.
+    Faulted,
+    /// By the guarded reader alone.
+    Guarded,
+}
+
+/// The `into.len()` bytes of the system copy at `system` into `into`
+/// (upload memory of ours, written and never read): whether all were read,
+/// and how.
+///
+/// A piece's system copy lies in the streamed memory's arena
+/// (`crate::pager`): no heap committed at its reservation and no view the
+/// runtime mapped, so the guarded reader does not read it in place
+/// (`crate::safecopy::read`) and every piece went through the kernel. The
+/// arena is the pager's own reservation, whose pages are committed
+/// readable and writable or not committed at all, never guarded; when a
+/// piece is made and when a vertex copy is filled, the title's thread is in
+/// the call that holds the chunk, so its pages are there, and the bytes
+/// are copied where they are (`crate::safecopy::copy_known`, as the
+/// rectangle expansion reads them at submission). The pager may still
+/// take a block back on another thread: the copy then faults, the vectored
+/// handler returns it as failed, and the guarded reader reads the range
+/// as before, writing every byte of `into` again or saying it is not
+/// readable. Outside the arena, or with [`read_in_place`] off, the guarded
+/// reader alone.
+fn read_system(system: usize, into: &mut [u8]) -> (bool, SystemRead) {
+    let in_arena = read_in_place() && crate::pager::in_arena(system, into.len());
+    read_system_with(
+        system,
+        into,
+        in_arena,
+        |src, dst, len| {
+            #[cfg(feature = "diagnostics")]
+            crate::regions::read_any(src as usize, len);
+            crate::safecopy::copy_known(src, dst, len)
+        },
+        crate::host::read_title,
+    )
+}
+
+/// [`read_system`] with whether to read in place (`in_arena`), the copy in
+/// place (`in_place`: source, destination, bytes; false if it faulted, part
+/// of the destination perhaps written) and the guarded reader (`guarded`).
+fn read_system_with(
+    system: usize,
+    into: &mut [u8],
+    in_arena: bool,
+    in_place: impl FnOnce(*const u8, *mut u8, usize) -> bool,
+    guarded: impl FnOnce(*const u8, &mut [u8]) -> bool,
+) -> (bool, SystemRead) {
+    if !in_arena {
+        return (guarded(system as *const u8, into), SystemRead::Guarded);
+    }
+    if in_place(system as *const u8, into.as_mut_ptr(), into.len()) {
+        return (true, SystemRead::InPlace);
+    }
+    (guarded(system as *const u8, into), SystemRead::Faulted)
+}
+
 /// Waits, if upload bytes over the bound wait for a submission, until one
 /// took them (at most a second, counted); then counts `len` with them.
 fn wait_for_room(len: u64) {
@@ -937,7 +1164,7 @@ fn wait_for_room(len: u64) {
                 add(WAIT_TIMEOUTS, 1);
                 break;
             }
-            g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+            g = g.wait_timeout(&DRAINED, left);
         }
     }
     g.get_or_insert_with(State::default).bytes += len;
@@ -947,7 +1174,7 @@ fn wait_for_room(len: u64) {
 /// upload memory, or its piece gone): its bytes go, under `g` (the table's
 /// lock), and a making waiting for room is woken once the lock is let go.
 /// Left unwoken, it slept out its whole second.
-fn release_room(mut g: std::sync::MutexGuard<'_, Option<State>>, len: u64) {
+fn release_room(mut g: StateGuard, len: u64) {
     let Some(s) = g.as_mut() else { return };
     s.bytes = s.bytes.saturating_sub(len);
     drop(g);
@@ -1353,7 +1580,9 @@ mod at {
     pub(super) const COPY_WAITS: usize = 54;
     pub(super) const RECTS_GONE: usize = 55;
     pub(super) const HOST_WAITS: usize = 56;
-    pub(super) const COUNTS: usize = 57;
+    pub(super) const IN_PLACE: usize = 57;
+    pub(super) const IN_PLACE_FAULTED: usize = 58;
+    pub(super) const COUNTS: usize = 59;
 }
 use at::*;
 
@@ -1564,7 +1793,8 @@ pub(crate) fn report(frames: f64) {
          buffers made {:.3}, own buffers made {:.3}; now \
          {live} pieces ({} MB), {large} large buffers, {own} own buffers, {resting} spaces waiting, {:.1} MB up \
          waiting; refused (served from title memory) {}: no slot {}, no buffer {}; upload memory refused {}, reads \
-         not all there {}, waits for upload memory {:.2} ({:.2} gave up after 1 s)",
+         not all there {}, system copies read in place {:.2} (of them faulted and read through the kernel {}), \
+         waits for upload memory {:.2} ({:.2} gave up after 1 s)",
         per(MADE),
         per(MADE + 1),
         per(MADE + 2),
@@ -1591,6 +1821,8 @@ pub(crate) fn report(frames: f64) {
         c[NO_BUFFER],
         c[NO_UPLOAD],
         c[UNREADABLE],
+        per(IN_PLACE) + per(IN_PLACE_FAULTED),
+        c[IN_PLACE_FAULTED],
         per(WAITS),
         per(WAIT_TIMEOUTS),
     );
@@ -1709,5 +1941,131 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod system_read_tests {
+    use super::{SystemRead, read_system, read_system_with};
+
+    fn bytes(len: usize) -> Vec<u8> {
+        (0..len).map(|i| ((i * 7) ^ (i >> 5)) as u8).collect()
+    }
+
+    #[test]
+    fn in_the_arena_the_copy_is_read_where_it_is_and_the_kernel_is_not_asked() {
+        let src = bytes(6000);
+        let mut into = vec![0xAA; src.len()];
+        let how = read_system_with(
+            src.as_ptr() as usize,
+            &mut into,
+            true,
+            |from, to, len| {
+                assert_eq!((from, len), (src.as_ptr(), src.len()));
+                // SAFETY: the test's buffers, `len` bytes each.
+                unsafe { std::ptr::copy_nonoverlapping(from, to, len) };
+                true
+            },
+            |_, _| panic!("the guarded reader asked for a copy read in place"),
+        );
+        assert_eq!(how, (true, SystemRead::InPlace));
+        assert_eq!(into, src);
+    }
+
+    #[test]
+    fn a_fault_in_place_falls_back_to_the_guarded_reader_which_writes_it_all_again() {
+        let src = bytes(6000);
+        let mut into = vec![0xAA; src.len()];
+        let how = read_system_with(
+            src.as_ptr() as usize,
+            &mut into,
+            true,
+            |_, to, len| {
+                // Half written before the fault.
+                // SAFETY: the test's destination, `len` bytes.
+                unsafe { std::ptr::write_bytes(to, 0x55, len / 2) };
+                false
+            },
+            |from, into| {
+                // SAFETY: the test's source, as long as `into`.
+                into.copy_from_slice(unsafe { std::slice::from_raw_parts(from, into.len()) });
+                true
+            },
+        );
+        assert_eq!(how, (true, SystemRead::Faulted));
+        assert_eq!(into, src);
+        // Gone for the kernel too: not readable, counted as faulted.
+        let how = read_system_with(src.as_ptr() as usize, &mut into, true, |_, _, _| false, |_, _| false);
+        assert_eq!(how, (false, SystemRead::Faulted));
+    }
+
+    #[test]
+    fn outside_the_arena_only_the_guarded_reader_reads() {
+        let src = bytes(300);
+        let mut into = vec![0; src.len()];
+        for readable in [true, false] {
+            let how = read_system_with(
+                src.as_ptr() as usize,
+                &mut into,
+                false,
+                |_, _, _| panic!("read in place outside the arena"),
+                |from, into| {
+                    assert_eq!(from, src.as_ptr());
+                    into.copy_from_slice(&src);
+                    readable
+                },
+            );
+            assert_eq!(how, (readable, SystemRead::Guarded));
+        }
+        // No arena in a test process: the real reader goes the same way.
+        into.fill(0);
+        assert_eq!(read_system(src.as_ptr() as usize, &mut into), (true, SystemRead::Guarded));
+        assert_eq!(into, src);
+    }
+
+    /// The real copies on real pages, as the pager leaves them: in place
+    /// while committed; a page decommitted under the copy faults into the
+    /// kernel's read, which fails without a crash; committed again, in
+    /// place again.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn a_decommitted_page_faults_into_the_kernel_and_a_committed_one_reads_in_place() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        let real = |system: usize, into: &mut [u8]| {
+            read_system_with(system, into, true, crate::safecopy::copy_known, crate::host::read_title)
+        };
+        // SAFETY: three pages of our own.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!base.is_null());
+        let src = bytes(3 * PAGE);
+        // SAFETY: the pages just committed.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), base, src.len()) };
+        let mut into = vec![0xAA; 3 * PAGE];
+        assert_eq!(real(base as usize, &mut into), (true, SystemRead::InPlace));
+        assert_eq!(into, src);
+        let mut part = vec![0; PAGE + 99];
+        assert_eq!(real(base as usize + 777, &mut part), (true, SystemRead::InPlace));
+        assert_eq!(part, src[777..777 + PAGE + 99]);
+
+        // The middle page taken back.
+        // SAFETY: a page of our allocation.
+        assert_ne!(unsafe { VirtualFree(base.add(PAGE).cast(), PAGE, MEM_DECOMMIT) }, 0);
+        assert_eq!(real(base as usize, &mut into), (false, SystemRead::Faulted));
+        let mut first = vec![0; PAGE];
+        assert_eq!(real(base as usize, &mut first), (true, SystemRead::InPlace));
+        assert_eq!(first, src[..PAGE]);
+
+        // Committed again (zeros).
+        // SAFETY: the page decommitted above, in our reservation.
+        assert!(!unsafe { VirtualAlloc(base.add(PAGE).cast(), PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        assert_eq!(real(base as usize, &mut into), (true, SystemRead::InPlace));
+        assert_eq!(into[..PAGE], src[..PAGE]);
+        assert!(into[PAGE..2 * PAGE].iter().all(|&b| b == 0));
+        assert_eq!(into[2 * PAGE..], src[2 * PAGE..]);
+        // SAFETY: our whole allocation, released once.
+        assert_ne!(unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) }, 0);
     }
 }

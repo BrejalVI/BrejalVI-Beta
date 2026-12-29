@@ -1,7 +1,6 @@
 //! DLSS Frame Generation and Reflex through NVIDIA Streamline: the second
-//! frame generation backend, ported from Darner (`darner-gpu::streamline`,
-//! its Linux/NVIDIA fork "ultimate"), where it is the path that shows
-//! generated frames under Proton.
+//! frame generation backend, the path that shows generated frames under
+//! Proton.
 //!
 //! `CLANCY_FG_BACKEND` picks the backend of DLSS frame generation:
 //!
@@ -100,9 +99,17 @@ static PREFERRED: AtomicBool = AtomicBool::new(false);
 /// when MFG Unlocker is asked for, the variable is not set and
 /// [`find_runtime`] found Streamline (the unlocker lets DLSS frame
 /// generation through only after Streamline's start). Call before the host
-/// device is made; later it changes nothing.
-pub fn prefer() {
+/// device is made; later it changes nothing. Not picked where Intel's XeSS
+/// frame generation is asked for (`CLANCY_XESS_FG`, `crate::xefg`): the swap
+/// chain is one of the two's, and the player's choice is Intel's. Whether it
+/// was picked.
+pub fn prefer() -> bool {
+    if crate::xefg::on() {
+        tracing::info!("frame generation: XeSS is asked for (CLANCY_XESS_FG), so the Streamline backend is not picked");
+        return false;
+    }
     PREFERRED.store(true, Release);
+    true
 }
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);

@@ -49,9 +49,12 @@ fn failure_line(what: &str, nv_heap_default: bool) -> String {
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     super::gameinput::shutdown();
-    clancy_loader::log_crash(&failure_line(what, NV_HEAP_DEFAULT.load(std::sync::atomic::Ordering::Relaxed)));
-    clancy_core::logging::close();
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
+    clancy_loader::log_fatal(
+        &failure_line(what, NV_HEAP_DEFAULT.load(std::sync::atomic::Ordering::Relaxed)),
+        DXGI_ERROR_DEVICE_REMOVED,
+    );
+    clancy_core::logging::close();
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
     unreachable!("the process has ended")
@@ -123,5 +126,6 @@ pub(crate) fn module() -> HleModule {
 
 /// Computes the experimental title-side HUD dimensions selected in settings.
 pub use clancy_gpu::hud_layout::{
-    enable_live, selected_edges, selected_virtual_size, set_active_virtual_size, virtual_hud,
+    enable_live, selected_edges, selected_virtual_size, set_active_virtual_size, set_wide_stage, virtual_hud,
+    wide_menus_asked, wide_menus_left_out, wide_menus_stage, wide_stage,
 };

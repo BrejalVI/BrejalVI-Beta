@@ -30,9 +30,13 @@ macro_rules! eprintln {
 
 mod advisor;
 mod agility;
+mod bench;
+mod capabilities;
 mod census;
 mod constant_heap;
 mod copyback;
+mod dead_ends;
+mod entry_type;
 #[cfg(windows)]
 mod fetch;
 mod fgtools;
@@ -43,21 +47,46 @@ mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod job_contexts;
 mod mips;
 mod mods;
+mod near_detail;
 #[cfg(windows)]
 mod nvprofile;
+// Only in the instrumented build of `tools/pgo.ps1`.
+#[cfg(clancy_pgo_gen)]
+mod pgo;
 mod phase_order;
+mod phase_room;
 mod photodump;
+mod picture_fixes;
 mod pieces;
+mod queue_put;
+mod pool_empty;
+mod record_pool;
+mod record_set;
+mod report_bundle;
 mod run;
+mod save_import;
+mod scene_queue;
+mod script_host;
+mod segment_heap;
 mod shader;
 mod shader_manifest;
+mod slot_pools;
 mod subrender;
+mod tablewriters;
 #[cfg(windows)]
 mod tdr_cmd;
+#[cfg(test)]
+mod title_exe;
+mod title_cpu;
+mod title_spin;
+mod title_stops;
 mod translate;
 mod ultrawide;
+mod uw_menus;
+mod vehicle_pool;
 mod ziplogs;
 
 use std::path::PathBuf;
@@ -88,32 +117,56 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// ms, p99 48.0 against 47.2), and the system heap 0.7 to 1.0 GB less
 /// committed memory and 0.1 to 0.2 GB less working set. Commit is what ran
 /// short on a 16 GB PC (issue #6).
+///
+/// `CLANCY_ALLOCATOR=segment` is a segment heap of the layer's own where
+/// Windows has one ([`segment_heap`], which says why). Not the default: two
+/// runs of each on the standard script, the first 120 s in the world, gave the
+/// same frame times (median 21.8 and 24.0 against 22.2 and 23.1 ms) and memory;
+/// that scene streams little, and a drive through the city is not measured yet.
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
 static HEAP: Heap = Heap;
 
-/// The global allocator: the system heap, or mimalloc with
-/// `CLANCY_ALLOCATOR=mimalloc`. The choice is read once, at the first
+/// The global allocator: the process's own heap, a segment heap with
+/// `CLANCY_ALLOCATOR=segment` where the system gives one, or mimalloc with
+/// `=mimalloc`. The choice is read once, at the first
 /// allocation, before any other thread runs, without allocating
-/// ([`system_heap`]), and never changes after: every block is freed by the
+/// ([`allocator`]), and never changes after: every block is freed by the
 /// allocator that gave it.
 struct Heap;
 
-/// 0 not read yet, 1 mimalloc, 2 the system heap.
+/// 0 not read yet, else an [`Allocator`].
 static HEAP_CHOICE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// Whether the system heap is the allocator: unless `CLANCY_ALLOCATOR` is
-/// `mimalloc` (any case).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Allocator {
+    Mimalloc = 1,
+    /// The process's default heap.
+    System = 2,
+    Segment = 3,
+}
+
+/// The allocator of the process's life: as asked, the process's own heap unless
+/// asked otherwise, and where Windows gives no segment heap.
 #[inline]
-pub(crate) fn system_heap() -> bool {
+pub(crate) fn allocator() -> Allocator {
     use std::sync::atomic::Ordering;
-    match HEAP_CHOICE.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
+    match HEAP_CHOICE.load(Ordering::Acquire) {
+        1 => Allocator::Mimalloc,
+        2 => Allocator::System,
+        3 => Allocator::Segment,
         _ => {
-            let system = allocator_asked_is_system();
-            HEAP_CHOICE.store(if system { 2 } else { 1 }, Ordering::Relaxed);
-            system
+            let chosen = match allocator_asked() {
+                Allocator::Segment if !segment_heap::begin() => Allocator::System,
+                asked => asked,
+            };
+            // The first thread's choice is every thread's.
+            match HEAP_CHOICE.compare_exchange(0, chosen as u8, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => chosen,
+                Err(1) => Allocator::Mimalloc,
+                Err(2) => Allocator::System,
+                Err(_) => Allocator::Segment,
+            }
         }
     }
 }
@@ -121,7 +174,7 @@ pub(crate) fn system_heap() -> bool {
 /// `CLANCY_ALLOCATOR` read into a buffer on the stack (no allocation: this
 /// runs inside the allocator).
 #[cold]
-fn allocator_asked_is_system() -> bool {
+pub(crate) fn allocator_asked() -> Allocator {
     const NAME: [u16; 17] = {
         let bytes = b"CLANCY_ALLOCATOR\0";
         let mut name = [0u16; 17];
@@ -141,25 +194,38 @@ fn allocator_asked_is_system() -> bool {
             value.len() as u32,
         )
     } as usize;
-    !is_mimalloc_word(value.get(..len).unwrap_or(&[]))
+    allocator_of_word(value.get(..len).unwrap_or(&[]))
 }
 
-/// Whether a UTF-16 value is `mimalloc` (any case, spaces around ignored).
-fn is_mimalloc_word(value: &[u16]) -> bool {
+/// The allocator a UTF-16 value names (any case, spaces around ignored); another word is none asked.
+fn allocator_of_word(value: &[u16]) -> Allocator {
     let space = |c: &u16| *c == u16::from(b' ') || *c == u16::from(b'\t');
     let start = value.iter().position(|c| !space(c)).unwrap_or(value.len());
     let end = value.iter().rposition(|c| !space(c)).map_or(start, |e| e + 1);
     let word = &value[start..end.max(start)];
-    word.len() == 8 && word.iter().zip(b"mimalloc").all(|(&c, &w)| c < 128 && (c as u8).to_ascii_lowercase() == w)
+    let is = |name: &[u8]| word.len() == name.len() && word.iter().zip(name).all(|(&c, &w)| c < 128 && (c as u8).to_ascii_lowercase() == w);
+    if is(b"mimalloc") {
+        Allocator::Mimalloc
+    } else if is(b"segment") {
+        Allocator::Segment
+    } else {
+        Allocator::System
+    }
 }
 
 // SAFETY: each call goes whole to one allocator, the same for the process's
-// life ([`system_heap`]), which upholds `GlobalAlloc`'s contract itself.
+// life ([`allocator`]), which upholds `GlobalAlloc`'s contract itself.
 unsafe impl std::alloc::GlobalAlloc for Heap {
     #[inline]
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: as the caller's.
-        let at = unsafe { if system_heap() { std::alloc::System.alloc(layout) } else { mimalloc::MiMalloc.alloc(layout) } };
+        let at = unsafe {
+            match allocator() {
+                Allocator::Segment => segment_heap::alloc(layout, false),
+                Allocator::System => std::alloc::System.alloc(layout),
+                Allocator::Mimalloc => mimalloc::MiMalloc.alloc(layout),
+            }
+        };
         refused_if_null(at, layout.size())
     }
 
@@ -167,10 +233,10 @@ unsafe impl std::alloc::GlobalAlloc for Heap {
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: as the caller's.
         let at = unsafe {
-            if system_heap() {
-                std::alloc::System.alloc_zeroed(layout)
-            } else {
-                mimalloc::MiMalloc.alloc_zeroed(layout)
+            match allocator() {
+                Allocator::Segment => segment_heap::alloc(layout, true),
+                Allocator::System => std::alloc::System.alloc_zeroed(layout),
+                Allocator::Mimalloc => mimalloc::MiMalloc.alloc_zeroed(layout),
             }
         };
         refused_if_null(at, layout.size())
@@ -180,10 +246,10 @@ unsafe impl std::alloc::GlobalAlloc for Heap {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
         // SAFETY: as the caller's; given by the same allocator.
         unsafe {
-            if system_heap() {
-                std::alloc::System.dealloc(ptr, layout);
-            } else {
-                mimalloc::MiMalloc.dealloc(ptr, layout);
+            match allocator() {
+                Allocator::Segment => segment_heap::dealloc(ptr, layout),
+                Allocator::System => std::alloc::System.dealloc(ptr, layout),
+                Allocator::Mimalloc => mimalloc::MiMalloc.dealloc(ptr, layout),
             }
         }
     }
@@ -192,10 +258,10 @@ unsafe impl std::alloc::GlobalAlloc for Heap {
     unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
         // SAFETY: as the caller's; given by the same allocator.
         let at = unsafe {
-            if system_heap() {
-                std::alloc::System.realloc(ptr, layout, new_size)
-            } else {
-                mimalloc::MiMalloc.realloc(ptr, layout, new_size)
+            match allocator() {
+                Allocator::Segment => segment_heap::realloc(ptr, layout, new_size),
+                Allocator::System => std::alloc::System.realloc(ptr, layout, new_size),
+                Allocator::Mimalloc => mimalloc::MiMalloc.realloc(ptr, layout, new_size),
             }
         };
         refused_if_null(at, new_size)
@@ -221,7 +287,7 @@ fn refused(size: usize) {
 
 #[cfg(test)]
 mod heap_tests {
-    use super::is_mimalloc_word;
+    use super::{Allocator, allocator_of_word};
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
@@ -241,18 +307,21 @@ mod heap_tests {
     }
 
     #[test]
-    fn only_the_word_mimalloc_picks_mimalloc() {
-        for v in ["mimalloc", "MiMalloc", " MIMALLOC ", "\tmimalloc"] {
-            assert!(is_mimalloc_word(&wide(v)), "{v:?}");
-        }
-        for v in ["", "system", "mimallocs", "mi", "1", "  "] {
-            assert!(!is_mimalloc_word(&wide(v)), "{v:?}");
+    fn a_word_picks_its_allocator_and_any_other_the_default() {
+        for (allocator, words) in [
+            (Allocator::Mimalloc, &["mimalloc", "MiMalloc", " MIMALLOC ", "\tmimalloc"][..]),
+            (Allocator::Segment, &["segment", " Segment "]),
+            (Allocator::System, &["", "system", "mimallocs", "mi", "1", "  "]),
+        ] {
+            for v in words {
+                assert_eq!(allocator_of_word(&wide(v)), allocator, "{v:?}");
+            }
         }
     }
 }
 
 /// In diagnostics builds every block of ours is counted on its way to
-/// mimalloc (`clancy_gpu` `copystat`'s memory lines). Only this binary's own
+/// its allocator (`clancy_gpu` `copystat`'s memory lines). Only this binary's own
 /// `diagnostics` feature selects it: other binaries and the tests, and a
 /// build that turns on just `clancy-gpu/diagnostics` (feature unification
 /// included), leave their allocator uncounted and those counters at zero.
@@ -351,6 +420,10 @@ enum Command {
         /// Translate each profile twice and stop if any program comes out otherwise.
         #[arg(long)]
         check: bool,
+        /// Translate with the translator switches of the environment, to see which programs one
+        /// changes: against the digests a run without it left in a copy of the folder (`--dir`).
+        #[arg(long)]
+        switches: bool,
         /// Only the first N containers by hash (to try the tool: the manifest then covers
         /// only those).
         #[arg(long, value_name = "N")]
@@ -367,6 +440,129 @@ enum Command {
     /// that keeps each one, its values and its name in the display language (`--lang`). For
     /// the launcher.
     SettingsCatalog,
+    /// Print what this executable can do, a line each: the feature's name and
+    /// its version, separated by a tab. For the launcher.
+    Capabilities,
+    /// Run the game for a short measured stretch on a copy of the data folder (the saves are
+    /// never touched; with `--scene`, the scene's save in their place), end it, and write the result (`key<TAB>value` lines: the build, the
+    /// card, the settings, the frame rates, the card's time and a code to share). With the
+    /// game's environment, as the launcher starts it; after `--`, `clancy run`'s arguments.
+    #[cfg(windows)]
+    Benchmark {
+        /// The measured stretch, in seconds.
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(10..=600))]
+        seconds: u32,
+        /// From the world on screen to the measured stretch, in seconds.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(0..=300))]
+        warmup: u32,
+        /// What the pad does: orbit (the camera turns in place), walk, still, or an input
+        /// script's file.
+        #[arg(long, default_value = "orbit")]
+        route: String,
+        /// The result's file (default: the title's data folder, `benchmarks\bench-<time>.txt`).
+        /// The game's log and the frames' CSV go beside it (`.log`, `.csv`).
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+        /// The longest wait for the world on screen, in seconds from the start (the pipelines
+        /// made at a first start can take long).
+        #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u32).range(60..=7200))]
+        timeout: u32,
+        /// A setting for this run only, as `key=value` of the settings file (repeatable).
+        #[arg(long = "set", value_name = "KEY=VALUE")]
+        set: Vec<String>,
+        /// Keep the copy of the data folder and the run's files (their folder is printed).
+        #[arg(long)]
+        keep_data: bool,
+        /// The benchmark's scene (a zip or a folder holding a `saves` folder): its save is the
+        /// one the run starts from, in place of the player's, which stay out of the copy.
+        #[arg(long, value_name = "ZIP|FOLDER")]
+        scene: Option<PathBuf>,
+        /// Print the fields of a share code and stop.
+        #[arg(long, value_name = "CODE", conflicts_with_all = ["seconds", "warmup", "route", "out", "timeout", "set", "keep_data", "scene"])]
+        decode: Option<String>,
+        /// `clancy run`'s arguments (the title's executable first), after `--`.
+        #[arg(last = true)]
+        run_args: Vec<String>,
+    },
+    /// Propose the settings that reach a frame rate from a benchmark's result and the options'
+    /// costs, without writing them (`key<TAB>value` lines, a `set` line a change).
+    Autoconfig {
+        /// The frame rate to reach (the title's own frames; frame generation never counts).
+        /// Without it: the frame-rate cap the run had (60 where it was left at default).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(10..=240))]
+        target_fps: Option<u32>,
+        /// The benchmark's result file.
+        #[arg(long, value_name = "FILE")]
+        from: PathBuf,
+        /// How low the upscaler's mode may go: quality (no lower than the quality mode),
+        /// balanced (performance) or performance (ultra performance, a clearly softer picture).
+        #[arg(long, value_enum, default_value_t = bench::autoconfig::Prefer::Quality)]
+        prefer: bench::autoconfig::Prefer,
+        /// Only steps whose own cost the table has a number for; none by estimate.
+        #[arg(long)]
+        measured_only: bool,
+        /// The upscalers that run on this PC (dlss, fsr, dittosr; default: the card maker's).
+        #[arg(long, value_delimiter = ',', value_name = "LIST")]
+        upscalers: Option<Vec<String>>,
+    },
+    /// Print how many pipelines a preload run (`CLANCY_PRELOAD=1`) makes and how many of them
+    /// have no compiled blob for this card, its driver and this executable yet (`total`,
+    /// `pending`, a line each with a tab), from the cache's files alone: no game, no device.
+    /// For the launcher.
+    PreloadStatus {
+        /// The data folder the game runs with (its settings name the pipelines' folder), in
+        /// place of `CLANCY_DATA_DIR`.
+        #[arg(long, value_name = "DIR")]
+        data: Option<PathBuf>,
+        /// The cache folder the game runs with, in place of `CLANCY_CACHE_DIR`.
+        #[arg(long, value_name = "DIR")]
+        cache: Option<PathBuf>,
+    },
+    /// Print the keys of the layer's mouse & keyboard (`controls.ini`): its profiles, its
+    /// actions by section with their keys (built in, by profile and now), the key names
+    /// it takes and the keys two actions share, in the display language (`--lang`). For the
+    /// launcher.
+    ControlsCatalog {
+        #[command(flatten)]
+        place: ControlsPlace,
+    },
+    /// Set keys of `controls.ini` as F10 → Controls does: each `<action>=<keys>` (key names
+    /// apart by commas, `none` to unbind) makes the profile Custom; `profile=classic|modern`
+    /// first replaces every key with the profile's, `profile=custom` only names it. All are
+    /// checked first: with any wrong, nothing is written (one `error` line each).
+    ControlsSet {
+        #[command(flatten)]
+        place: ControlsPlace,
+        #[arg(required = true, value_name = "ACTION=KEYS")]
+        values: Vec<String>,
+    },
+    /// Put one action of `controls.ini` (or `all`) back to the keys of the current profile
+    /// (under Custom, the Classic profile's, as F10's Reset to defaults); the profile stays.
+    ControlsReset {
+        #[command(flatten)]
+        place: ControlsPlace,
+        #[arg(value_name = "ACTION|all")]
+        action: String,
+    },
+    /// Install a story save from a PlayStation 5 save tool (its zip or folder: the decrypted
+    /// file that starts with `JSAV`) or from the Xbox (a data blob that starts with `ASAV`, or a
+    /// folder of containers) as a new slot of the title's saves, after a backup of them. Nothing
+    /// is overwritten. Prints `key<TAB>value` lines; `error<TAB>code<TAB>reason` and exit code 1
+    /// on failure. For the launcher.
+    SaveImport {
+        /// The zip, folder or file to import from (only read).
+        source: PathBuf,
+        /// The data folder the game runs with, in place of `CLANCY_DATA_DIR`.
+        #[arg(long, value_name = "DIR")]
+        data: Option<PathBuf>,
+        /// Where the backup of the saves goes (`saves-<stamp>` in it), in place of `backups`
+        /// beside the data folder.
+        #[arg(long, value_name = "DIR")]
+        backups: Option<PathBuf>,
+        /// Say what would be installed where, and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -404,6 +600,35 @@ enum Command {
     Config,
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
+    /// A crash's report in one zip, its personal data taken out: the run's logs, the crash
+    /// dump, the settings and the hardware; prints `key<TAB>value` lines with the zip's path,
+    /// an issue's title and body, and the query of the address of a new issue. Sends
+    /// nothing. For the launcher.
+    ReportBundle {
+        /// The newest crash (the default).
+        #[arg(long, conflicts_with_all = ["crash", "list"])]
+        last: bool,
+        /// The crash to report, by its id (`<unix time>-<process>`, as `--list` prints).
+        #[arg(long, value_name = "ID", conflicts_with = "list")]
+        crash: Option<String>,
+        /// Print the crashes there are, newest first (`crash<TAB>id<TAB>build<TAB>line`).
+        #[arg(long)]
+        list: bool,
+        /// The zip to write; a file that is already there is left alone, and the command
+        /// fails. Default: `clancy-crash-<id>.zip` in the logs folder, or the next free name.
+        #[arg(long, value_name = "ZIP", conflicts_with = "list")]
+        out: Option<PathBuf>,
+        /// Put the crash dump in the zip too: every thread's stack and the modules' paths, which
+        /// can hold pieces of text from memory. Without this it is left out.
+        #[arg(long, conflicts_with = "list")]
+        with_dump: bool,
+        /// The data folder with the titles' `crashes.log` (default: as `zip-logs` finds it).
+        #[arg(long, value_name = "DIR")]
+        data: Option<PathBuf>,
+        /// The logs folder with `play.log` (default: `logs` beside `bin`).
+        #[arg(long, value_name = "DIR")]
+        logs: Option<PathBuf>,
+    },
     /// Download an https address to a file (for the launcher's updates and install-deps).
     #[cfg(windows)]
     Fetch {
@@ -454,6 +679,75 @@ enum Command {
     },
 }
 
+/// Which `controls.ini` the `controls-*` commands use.
+#[derive(clap::Args)]
+struct ControlsPlace {
+    /// This file, in place of the one the game reads.
+    #[arg(long, value_name = "INI")]
+    file: Option<PathBuf>,
+    /// The data folder the game runs with, in place of `CLANCY_DATA_DIR`.
+    #[arg(long, value_name = "DIR", conflicts_with = "file")]
+    data: Option<PathBuf>,
+}
+
+impl ControlsPlace {
+    /// The file given, else the one the game reads with this data folder (its places
+    /// in order, the title's own folder in the data folder last), else where it writes
+    /// one first.
+    fn path(self) -> Result<PathBuf> {
+        if let Some(file) = self.file {
+            return Ok(file);
+        }
+        let data = match self.data {
+            Some(data) => data,
+            None => clancy_core::Config::load()?.data_dir,
+        };
+        let settings = data.join(format!("{:08X}", title_id())).join("settings.ini");
+        Ok(clancy_hle::controls::resolve(None, &settings))
+    }
+}
+
+/// The title's id, which names its folder in the data folder: the game folder's manifest
+/// (`CLANCY_GAME_DIR`) says it, else the title's.
+fn title_id() -> u32 {
+    std::env::var_os("CLANCY_GAME_DIR")
+        .and_then(|game| std::fs::read_to_string(PathBuf::from(game).join("MicrosoftGame.config")).ok())
+        .map(|manifest| clancy_hle::runtime::Title::from_manifest(&manifest).id)
+        .filter(|&id| id != 0)
+        .unwrap_or(0x7952_987A)
+}
+
+/// The `controls-*` commands' failures: an `error → <action> → <code> → <why>` line
+/// each, then exit code 1.
+fn controls_failed(failures: Vec<clancy_hle::controls::Failure>) -> ! {
+    let clean = |text: &str| text.replace(['\t', '\r', '\n'], " ");
+    for f in failures {
+        println!("error\t{}\t{}\t{}", clean(&f.key), f.code, clean(&f.reason));
+    }
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    clancy_core::logging::flush();
+    std::process::exit(1)
+}
+
+/// What `controls-set` and `controls-reset` print: the file and its profile, or
+/// their failures ([`controls_failed`]).
+fn controls_outcome(done: Result<clancy_hle::controls::Done, Vec<clancy_hle::controls::Failure>>) -> Result<()> {
+    match done {
+        Ok(done) => {
+            println!("file\t{}", done.path.display());
+            println!("current_profile\t{}", done.profile);
+            Ok(())
+        }
+        Err(failures) => controls_failed(failures),
+    }
+}
+
+/// The `controls.ini` for the `controls-*` commands, or its failure as theirs.
+fn controls_path(place: ControlsPlace) -> Result<PathBuf, Vec<clancy_hle::controls::Failure>> {
+    use clancy_hle::controls::{Failure, codes};
+    place.path().map_err(|e| vec![Failure::new("-", codes::CONFIG, format!("{e:#}"))])
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Unimplemented {
     Trap,
@@ -490,7 +784,7 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 /// mimalloc's own variable, wins when set. Nothing with the system heap.
 /// What it was set to, for the start-up line ([`purge_delay_set`]).
 fn tune_mimalloc() -> Option<i64> {
-    if system_heap() || std::env::var_os("MIMALLOC_PURGE_DELAY").is_some() {
+    if allocator() != Allocator::Mimalloc || std::env::var_os("MIMALLOC_PURGE_DELAY").is_some() {
         return None;
     }
     let ms = purge_delay_asked(std::env::var("CLANCY_MIMALLOC_PURGE_DELAY").ok().as_deref())?;
@@ -520,6 +814,16 @@ static PURGE_DELAY_SET: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::
 
 pub(crate) fn purge_delay_set() -> Option<i64> {
     PURGE_DELAY_SET.get().copied().flatten()
+}
+
+/// The training run of a profile-guided build (`pgo.rs`): its counters written on a
+/// timer. Empty in every other build. A call that stays in both (never inlined), so
+/// that `main` has the same shape in the training build and in the final one and
+/// keeps its counts.
+#[inline(never)]
+fn pgo_start() {
+    #[cfg(clancy_pgo_gen)]
+    pgo::start();
 }
 
 fn main() -> Result<()> {
@@ -577,9 +881,10 @@ fn main() -> Result<()> {
             dir,
             profiles,
             check,
+            switches,
             limit,
             jobs,
-        } => shader_manifest::run(paths, dir, profiles, check, limit, jobs.map(std::num::NonZeroUsize::get)),
+        } => shader_manifest::run(paths, dir, profiles, check, switches, limit, jobs.map(std::num::NonZeroUsize::get)),
         Command::ShaderKey => {
             shader_manifest::print_key();
             Ok(())
@@ -588,6 +893,58 @@ fn main() -> Result<()> {
             print!("{}", clancy_hle::settings::catalogue());
             Ok(())
         }
+        Command::Capabilities => capabilities::run(),
+        #[cfg(windows)]
+        Command::Benchmark { decode: Some(code), .. } => {
+            for (key, value) in bench::result::decode(&code).map_err(anyhow::Error::msg)? {
+                println!("{key}\t{value}");
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        Command::Benchmark { seconds, warmup, route, out, timeout, set, keep_data, scene, decode: None, run_args } => {
+            match bench::run(bench::Options { seconds, warmup, route, out, timeout, set, keep_data, scene, run_args }) {
+                // A refusal before the run: `error <code> <why>` and its own exit code.
+                Err(e) if e.is::<bench::Refused>() => {
+                    let refused = e.downcast::<bench::Refused>().expect("checked");
+                    println!("error\t{}\t{}", refused.code, refused.why.replace(['\t', '\n'], " "));
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    clancy_core::logging::flush();
+                    std::process::exit(refused.exit)
+                }
+                done => done,
+            }
+        }
+        Command::Autoconfig { target_fps, from, prefer, measured_only, upscalers } => {
+            use anyhow::Context;
+            let text = std::fs::read_to_string(&from).with_context(|| format!("reading {}", from.display()))?;
+            let result = bench::result::BenchResult::parse(&text).map_err(anyhow::Error::msg)?;
+            let ask = bench::autoconfig::Ask { target_fps: bench::autoconfig::target_for(&result, target_fps), prefer, measured_only, upscalers };
+            let proposal = bench::autoconfig::propose(&result, &ask).map_err(anyhow::Error::msg)?;
+            print!("{}", bench::autoconfig::text(&proposal));
+            Ok(())
+        }
+        Command::PreloadStatus { data, cache } => {
+            let dir = preload_pipelines_dir(data, cache)?;
+            let status = clancy_gpu::pipeline::prepare::status(&dir)
+                .map_err(|e| anyhow::anyhow!("the pipeline list in {} cannot be read: {e}", dir.display()))?;
+            print!("{}", clancy_gpu::pipeline::prepare::status_text(&status));
+            Ok(())
+        }
+        Command::ControlsCatalog { place } => {
+            match controls_path(place).and_then(|path| clancy_hle::controls::catalog(&path)) {
+                Ok(text) => print!("{text}"),
+                Err(failures) => controls_failed(failures),
+            }
+            Ok(())
+        }
+        Command::ControlsSet { place, values } => {
+            controls_outcome(controls_path(place).and_then(|path| clancy_hle::controls::set(&path, &values)))
+        }
+        Command::ControlsReset { place, action } => {
+            controls_outcome(controls_path(place).and_then(|path| clancy_hle::controls::reset(&path, &action)))
+        }
+        Command::SaveImport { source, data, backups, dry_run } => save_import::run(source, data, backups, dry_run, title_id()),
         Command::Run {
             exe,
             unimplemented,
@@ -600,6 +957,8 @@ fn main() -> Result<()> {
         } => {
             // The log's first lines: which clancy this is and what it runs on.
             header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
+            // The training run of a profile-guided build writes its counters on a timer.
+            pgo_start();
             // Save the real executable path, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside clancy.exe as its own dependency.
@@ -614,6 +973,9 @@ fn main() -> Result<()> {
             // 32-bit pools, and a 32-bit allocation refused stops the game at its first
             // frame, out of memory.
             if execute {
+                // The mark a benchmark looks for before it starts another game.
+                #[cfg(windows)]
+                bench::mark_game_running();
                 clancy_hle::modules::xmem::reserve_low4g_cushion();
             }
             #[cfg(windows)]
@@ -646,6 +1008,9 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
+        Command::ReportBundle { last: _, crash, list, out, with_dump, data, logs } => {
+            report_bundle::run(report_bundle::Args { crash, list, out, with_dump, data, logs })
+        }
         #[cfg(windows)]
         Command::Fetch { url, out, location, size } => fetch::run(&url, out.as_deref(), location, size),
         #[cfg(windows)]
@@ -709,7 +1074,8 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe_game_dir, parse_budget_mb, Cli};
+    use super::{describe_game_dir, parse_budget_mb, preload_pipelines_dir, Cli};
+    use std::path::PathBuf;
     use clap::Parser;
 
     #[test]
@@ -741,6 +1107,83 @@ mod tests {
         .is_ok());
     }
 
+    #[test]
+    fn report_bundle_takes_a_crash_or_the_last_one() {
+        for args in [
+            &["clancy", "report-bundle"][..],
+            &["clancy", "report-bundle", "--last", "--with-dump", "--out", "r.zip"],
+            &["clancy", "report-bundle", "--crash", "1797521609-8028", "--out", "r.zip", "--data", "d", "--logs", "l"],
+            &["clancy", "report-bundle", "--list"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
+        }
+        for args in [
+            &["clancy", "report-bundle", "--last", "--crash", "1-2"][..],
+            &["clancy", "report-bundle", "--list", "--out", "r.zip"],
+            &["clancy", "report-bundle", "extra"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn preload_status_takes_its_two_folders() {
+        assert!(Cli::try_parse_from(["clancy", "preload-status"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "preload-status", "--data", r"D:\c\data", "--cache", r"D:\c\cache"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "preload-status", "extra"]).is_err());
+    }
+
+    #[test]
+    fn preload_status_looks_in_the_cache_s_pipelines_by_default() {
+        let dir = preload_pipelines_dir(Some(PathBuf::from(r"Z:\none\data")), Some(PathBuf::from(r"Z:\none\cache"))).unwrap();
+        if std::env::var_os("CLANCY_PIPELINE_CACHE_DIR").is_none() {
+            assert_eq!(dir, PathBuf::from(r"Z:\none\cache").join("pipelines"));
+        }
+    }
+
+    #[test]
+    fn capabilities_takes_no_arguments() {
+        assert!(Cli::try_parse_from(["clancy", "capabilities"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "capabilities", "extra"]).is_err());
+    }
+
+    #[test]
+    fn autoconfig_aims_at_the_players_cap_unless_told() {
+        let Ok(Cli { command: super::Command::Autoconfig { target_fps, measured_only, prefer, .. }, .. }) =
+            Cli::try_parse_from(["clancy", "autoconfig", "--from", "r.txt"])
+        else {
+            panic!("autoconfig with a result only");
+        };
+        // No target asked: the result's cap decides (`bench::autoconfig::target_for`).
+        assert_eq!((target_fps, measured_only, prefer), (None, false, super::bench::autoconfig::Prefer::Quality));
+        let asked = Cli::try_parse_from(["clancy", "autoconfig", "--from", "r.txt", "--target-fps", "60"]);
+        assert!(matches!(asked, Ok(Cli { command: super::Command::Autoconfig { target_fps: Some(60), .. }, .. })));
+        let parsed = Cli::try_parse_from(["clancy", "autoconfig", "--from", "r.txt", "--target-fps", "60", "--prefer", "quality", "--upscalers", "dlss,fsr"]);
+        assert!(parsed.is_ok());
+        assert!(Cli::try_parse_from(["clancy", "autoconfig", "--target-fps", "60"]).is_err(), "a result is needed");
+        assert!(Cli::try_parse_from(["clancy", "autoconfig", "--from", "r.txt", "--target-fps", "5"]).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn benchmark_takes_its_options_and_clancy_runs_after_two_dashes() {
+        let parsed = Cli::try_parse_from(["clancy", "benchmark", "--seconds", "30", "--route", "walk", "--out", "b.txt", "--set", "upscaler_mode=quality", "--", "G:\\g\\game_scarlett_master.exe", "--console", "series-x"]);
+        let Ok(Cli { command: super::Command::Benchmark { seconds, warmup, route, run_args, set, .. }, .. }) = parsed else {
+            panic!("benchmark's options");
+        };
+        assert_eq!((seconds, warmup, route.as_str(), set.len()), (30, 20, "walk", 1));
+        assert_eq!(run_args, ["G:\\g\\game_scarlett_master.exe", "--console", "series-x"]);
+        assert!(Cli::try_parse_from(["clancy", "benchmark", "--seconds", "5"]).is_err());
+        assert!(Cli::try_parse_from(["clancy", "benchmark", "--decode", "CLB1-x"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "benchmark", "--decode", "CLB1-x", "--seconds", "30"]).is_err());
+        let parsed = Cli::try_parse_from(["clancy", "benchmark", "--scene", "C:\\l\\bench\\scene\\s.zip", "--", "g.exe"]);
+        let Ok(Cli { command: super::Command::Benchmark { scene: Some(scene), .. }, .. }) = parsed else {
+            panic!("benchmark's scene");
+        };
+        assert_eq!(scene, PathBuf::from("C:\\l\\bench\\scene\\s.zip"));
+        assert!(Cli::try_parse_from(["clancy", "benchmark", "--decode", "CLB1-x", "--scene", "s.zip"]).is_err());
+    }
+
     #[cfg(windows)]
     #[test]
     fn nv_profile_remove_rejects_install_and_executable_arguments() {
@@ -756,6 +1199,26 @@ mod tests {
             Cli::try_parse_from(["clancy", "nv-profile", "--mb", "1024", "--exe", "other.exe"])
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn controls_commands_take_a_file_or_a_data_folder_and_their_values() {
+        assert!(Cli::try_parse_from(["clancy", "controls-catalog"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "--lang", "pt-BR", "controls-catalog", "--data", "D:/data"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "controls-catalog", "--lang", "de"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "controls-set", "--file", "c.ini", "jump=E", "profile=custom"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "controls-set", "--file", "c.ini"]).is_err());
+        assert!(Cli::try_parse_from(["clancy", "controls-set", "--file", "c.ini", "--data", "D:/data", "jump=E"]).is_err());
+        assert!(Cli::try_parse_from(["clancy", "controls-reset", "all"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "controls-reset", "--data", "D:/data", "jump"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "controls-reset"]).is_err());
+        assert!(Cli::try_parse_from(["clancy", "save-import", "save.zip"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "save-import", "D:/ps5", "--data", "D:/data", "--backups", "D:/b", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "save-import"]).is_err());
+        assert!(Cli::try_parse_from(["clancy", "save-import", "a", "b"]).is_err());
+        // The file given wins.
+        let place = super::ControlsPlace { file: Some("c.ini".into()), data: None };
+        assert_eq!(place.path().unwrap(), std::path::PathBuf::from("c.ini"));
     }
 
     #[test]
@@ -824,6 +1287,29 @@ fn describe_game_dir(path: Option<&std::path::Path>) -> String {
         Some(p) => format!("{}  (does not exist)", p.display()),
         None => "(not set)".to_owned(),
     }
+}
+
+/// The pipelines' folder a run with the data folder `data` and the cache folder `cache` (each
+/// else the environment's) uses, as `run::pipelines_dir` picks it, without making it: for
+/// `preload-status`.
+fn preload_pipelines_dir(data: Option<PathBuf>, cache: Option<PathBuf>) -> Result<PathBuf> {
+    let (data, cache) = match (data, cache) {
+        (Some(data), Some(cache)) => (data, cache),
+        (data, cache) => {
+            let cfg = clancy_core::Config::load()?;
+            (data.unwrap_or(cfg.data_dir), cache.unwrap_or(cfg.cache_dir))
+        }
+    };
+    // The title's id names its settings' folder: the game folder's manifest says it, else the title's.
+    let id = std::env::var_os("CLANCY_GAME_DIR")
+        .and_then(|game| std::fs::read_to_string(PathBuf::from(game).join("MicrosoftGame.config")).ok())
+        .map(|manifest| clancy_hle::runtime::Title::from_manifest(&manifest).id)
+        .filter(|&id| id != 0)
+        .unwrap_or(0x7952_987A);
+    let settings = data.join(format!("{id:08X}")).join("settings.ini");
+    let setting = clancy_hle::settings::layer_value(&settings, "pipeline_cache_dir");
+    let env = std::env::var_os("CLANCY_PIPELINE_CACHE_DIR");
+    Ok(pipelines_shown(&cache, env.as_deref(), setting.as_deref(), Some(&settings)).0)
 }
 
 fn show_config() -> Result<()> {

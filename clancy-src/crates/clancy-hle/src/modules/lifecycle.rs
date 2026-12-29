@@ -25,7 +25,7 @@ use crate::{HleModule, hle_export};
 
 type Routine = extern "system" fn(quiesced: u8, context: *mut c_void);
 
-// Port of VIctory's constrained-before-quiesced delivery. A desktop host
+// Constrained before quiesced delivery. A desktop host
 // does not deliver the constrained notification on a title window close.
 type Registration = (usize, Routine, usize);
 struct Subscribers {
@@ -305,6 +305,10 @@ extern "system" fn window_proc(
     let close_target = is_close_request(message, wparam) && clancy_gpu::is_title_window(hwnd);
     if let Some(why) = close_request(message, wparam, close_target) {
         end_title(why, Box::new(|| {}));
+        return 0;
+    }
+    // A preload run's window, kept minimized: opened by the player alone.
+    if clancy_gpu::preloadwindow::message(hwnd, message, wparam) {
         return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu

@@ -1,8 +1,8 @@
 //! Panels of text the layer draws over the frame it presents: the settings
 //! menu (`clancy_hle::settings`) in the middle, the performance panel
 //! ([`perf`]) in the top left corner, and the pipelines' progress
-//! (`crate::pipeline`) in the middle of the top, each shown and hidden on
-//! its own.
+//! (`crate::pipeline`) in the middle of the top, and the performance
+//! warnings ([`warnings`]) under it, each shown and hidden on its own.
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
@@ -19,6 +19,14 @@ pub mod perf;
 mod sensors;
 mod painted;
 pub mod panels;
+pub mod warnings;
+
+/// The settings menu (F10) as a painted card at the right of the output, with the mouse
+/// (`painted/menu.rs`); and whether the menu and the pipelines' progress are painted cards.
+pub use painted::menu as card;
+/// The HDR calibration (F10): its test patterns over the output and its card at the foot.
+pub use painted::hdrcal;
+pub(crate) use painted::notice;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -145,15 +153,18 @@ impl Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// ([`show_in_corner`]), the middle of its top ([`show_at_top`]) and under
+/// that (a performance warning, [`show_ready_warning`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Warning = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+/// In the order they are drawn: the top's before the warning's, which goes under it.
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Warning];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -167,14 +178,190 @@ struct Slot {
 /// solid each pixel is over the frame), or none if it does not fit.
 pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8; 4]>)> + Send + Sync>;
 
-/// What a place shows: a panel of text, or a picture painted by its owner.
+/// What a place shows: a panel of text, a picture painted by its owner at each present that
+/// needs it, or a picture made ready by its owner's thread ([`Ready`]); and where a picture goes.
 #[derive(Clone)]
 enum Content {
     Panel(Panel),
-    Painted(Painter),
+    Painted(Painter, Anchor),
+    Ready(std::sync::Arc<Ready>, Anchor),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+/// A picture painted on its owner's thread and made ready there for an output: squeezed for the
+/// window's stretch ([`squeeze_of`]), as straight RGBA, and copied into an upload buffer. The
+/// present only copies it once into the card's memory, which the blend pass reads at each
+/// present (`copy::record`).
+pub(crate) struct Ready {
+    /// The output and the squeeze it was made for.
+    output: (u32, u32),
+    squeeze: (u32, u32),
+    /// Its size, and its size as painted (before the squeeze).
+    size: (u32, u32),
+    painted: (u32, u32),
+    /// Its rows, `size.0 * 4` bytes each, in an upload buffer (none without the host: tests).
+    upload: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    /// Its pixels, for a back buffer the blend pass cannot draw on.
+    rgba: Vec<[u8; 4]>,
+    /// Called once if the picture is asked for on another output or squeeze: its owner paints
+    /// it again.
+    stale: Option<Box<dyn Fn() + Send + Sync>>,
+    stale_said: AtomicBool,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the rest is plain data.
+unsafe impl Send for Ready {}
+// SAFETY: as above; nothing in it changes but an atomic.
+unsafe impl Sync for Ready {}
+
+/// `px` (straight RGBA, `w` by `h`) painted for `output`, made ready on this thread: squeezed as
+/// the window's stretch asks, and copied into an upload buffer. `stale` is called once if the
+/// output or the stretch changed before it was shown.
+pub(crate) fn ready(w: u32, h: u32, px: Vec<[u8; 4]>, output: (u32, u32), stale: Option<Box<dyn Fn() + Send + Sync>>) -> std::sync::Arc<Ready> {
+    let squeeze = squeeze_of(output.0, output.1);
+    let (nw, nh, rgba) = squeeze_rgba(px, (w, h), (squeeze.0 as f32 / 4096.0, squeeze.1 as f32 / 4096.0));
+    let upload = crate::host::host_if_initialized().and_then(|host| {
+        let bytes = u64::from(nw) * u64::from(nh) * 4;
+        let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+        // SAFETY: the new buffer, mapped, holds the picture's rows; nothing reads it yet.
+        unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), data, rgba.len() * 4) };
+        Some(resource)
+    });
+    std::sync::Arc::new(Ready { output, squeeze, size: (nw, nh), painted: (w, h), upload, rgba, stale, stale_said: AtomicBool::new(false) })
+}
+
+/// A light over the picture in the middle where the pointer is (the menu's card): a rounded
+/// rectangle of white at `alpha`, in the picture's pixels as painted. Drawn by the blend pass,
+/// so that a move of the pointer paints nothing again.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Light {
+    pub rect: (f32, f32, f32, f32),
+    pub radius: f32,
+    pub alpha: f32,
+}
+
+static LIGHT: Mutex<Option<Light>> = Mutex::new(None);
+
+/// The light over the picture in the middle from the next present on (none: off).
+pub(crate) fn light(light: Option<Light>) {
+    *LIGHT.lock().unwrap_or_else(|e| e.into_inner()) = light;
+}
+
+/// `light` (in the pixels of a picture `painted` large) as the blend pass takes it for the
+/// picture shown `shown` large: its corners, radius and alpha.
+fn lit(light: Option<Light>, painted: (u32, u32), shown: (u32, u32)) -> Option<[f32; 6]> {
+    let l = light.filter(|l| l.alpha > 0.0 && painted.0 > 0 && painted.1 > 0)?;
+    let (kx, ky) = (shown.0 as f32 / painted.0 as f32, shown.1 as f32 / painted.1 as f32);
+    let (x, y, w, h) = l.rect;
+    Some([x * kx, y * ky, (x + w) * kx, (y + h) * ky, l.radius * kx.min(ky), l.alpha])
+}
+
+/// Where a painted picture is put on the output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Anchor {
+    /// In the middle.
+    Centre,
+    /// Against the right edge, a margin from it, in the middle of the height (the menu's card).
+    Right,
+    /// In the middle of the top, a margin below it (the pipelines' progress card).
+    Top,
+    /// In the corner the panels' menu chose (the performance panels).
+    Corner,
+    /// In the middle of the top, under the picture at the top while one shows (a performance
+    /// warning, under the pipelines' progress).
+    BelowTop,
+    /// In the middle of the bottom, a margin above it (the HDR calibration's card).
+    Bottom,
+}
+
+/// The margin a painted card keeps from the output's edges: 14 pixels of a screen 941 high.
+fn card_margin(height: u32) -> u32 {
+    (14 * height).div_ceil(941)
+}
+
+/// Where a picture `(w, h)` goes on an output `(width, height)` as `anchor` says.
+fn anchored(anchor: Anchor, (w, h): (u32, u32), (width, height): (u32, u32)) -> (u32, u32) {
+    let margin = card_margin(height);
+    let (room_x, room_y) = (width.saturating_sub(w), height.saturating_sub(h));
+    match anchor {
+        Anchor::Centre => (room_x / 2, room_y / 2),
+        Anchor::Right => (room_x.saturating_sub(margin), room_y / 2),
+        Anchor::Top => (room_x / 2, margin.min(room_y)),
+        Anchor::Corner => panels::place((w, h), (width, height), margin),
+        Anchor::BelowTop => (room_x / 2, below_top(TOP_BOTTOM.load(Ordering::Relaxed), height).min(room_y)),
+        Anchor::Bottom => (room_x / 2, room_y.saturating_sub(margin)),
+    }
+}
+
+/// How far down the output the picture at the top ends at the present that drew it last, 0 while
+/// none shows: the warning goes under it.
+static TOP_BOTTOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Where a picture under the top's goes down an output `height` high, the top's ending at
+/// `top_bottom` (0: none shows): a margin below it, or the top's own margin.
+fn below_top(top_bottom: u32, height: u32) -> u32 {
+    let margin = card_margin(height);
+    if top_bottom == 0 { margin } else { top_bottom + margin / 2 }
+}
+
+/// The output's size at the last present that drew a panel, as `width << 32 | height` (0: none).
+static OUTPUT: AtomicU64 = AtomicU64::new(0);
+
+/// The output's size the panels were last drawn on, if any were.
+pub fn output() -> Option<(u32, u32)> {
+    match OUTPUT.load(Ordering::Relaxed) {
+        0 => None,
+        v => Some(((v >> 32) as u32, v as u32)),
+    }
+}
+
+/// Where the picture in the middle was last put: the output's size, its corner and its size there
+/// (after the window's squeeze), for the mouse over the menu's card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placed {
+    pub output: (u32, u32),
+    pub at: (u32, u32),
+    pub size: (u32, u32),
+}
+
+static PLACED: Mutex<Option<Placed>> = Mutex::new(None);
+/// Where the warning was last put ([`Placed`]), for a click on it.
+static WARNING_PLACED: Mutex<Option<Placed>> = Mutex::new(None);
+
+/// Where the warning was last put, while one shows.
+pub(crate) fn warning_placed() -> Option<Placed> {
+    if !SLOTS[Place::Warning as usize].shown.load(Ordering::Acquire) {
+        return None;
+    }
+    *WARNING_PLACED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Where the picture in the middle was last put, while one shows.
+pub fn placed() -> Option<Placed> {
+    if !SLOTS[Place::Middle as usize].shown.load(Ordering::Acquire) {
+        return None;
+    }
+    *PLACED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the settings menu and the pipelines' progress are the painted cards of 2.0
+/// (`CLANCY_MENU_CARD`, on unless `0`, `off` or `false`): the menu at the right of the output with
+/// the mouse, the progress a card at the top. Off, both are as in 1.x.
+pub fn cards() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = cards_from(std::env::var("CLANCY_MENU_CARD").ok().as_deref());
+        if !on {
+            tracing::info!("overlay: the 1.x settings menu and pipelines' progress (CLANCY_MENU_CARD=0)");
+        }
+        on
+    });
+    *ON
+}
+
+fn cards_from(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -189,16 +376,28 @@ fn put(place: Place, panel: Panel) {
 fn put_content(place: Place, panel: Content) {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+    // (The HDR calibration's card is the one picture at the bottom.)
+    let calibration = matches!(panel, Content::Ready(_, Anchor::Bottom));
     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
-    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
-    slot.shown.store(true, Ordering::Release);
-    SHOWN.store(true, Ordering::Release);
+    {
+        let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+        slot.shown.store(true, Ordering::Release);
+        SHOWN.store(true, Ordering::Release);
+    }
+    if place == Place::Middle && !calibration {
+        painted::hdrcal::middle_taken();
+    }
 }
 
 fn take_away(place: Place) {
-    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
-    SLOTS[place as usize].shown.store(false, Ordering::Release);
-    SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
+    {
+        let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+        SLOTS[place as usize].shown.store(false, Ordering::Release);
+        SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
+    }
+    if place == Place::Middle {
+        painted::hdrcal::middle_taken();
+    }
 }
 
 /// Shows `panel` in the middle from the next present on, in place of the
@@ -210,7 +409,35 @@ pub fn show(panel: Panel) {
 /// Shows in the middle, from the next present on, the picture `painter`
 /// paints for the output (called again on each show and output change).
 pub fn show_painted(painter: Painter) {
-    put_content(Place::Middle, Content::Painted(painter));
+    put_content(Place::Middle, Content::Painted(painter, Anchor::Centre));
+}
+
+/// Shows in the middle of the right edge, from the next present on, the picture `ready` (the
+/// menu's card).
+pub(crate) fn show_ready_right(ready: std::sync::Arc<Ready>) {
+    put_content(Place::Middle, Content::Ready(ready, Anchor::Right));
+}
+
+/// Shows in the middle of the bottom, from the next present on, the picture `ready` in place of
+/// the one in the middle (the HDR calibration's card).
+pub(crate) fn show_ready_bottom(ready: std::sync::Arc<Ready>) {
+    put_content(Place::Middle, Content::Ready(ready, Anchor::Bottom));
+}
+
+/// Shows in the middle of the top, from the next present on, the picture `ready` (the pipelines'
+/// progress card).
+pub(crate) fn show_ready_at_top(ready: std::sync::Arc<Ready>) {
+    put_content(Place::Top, Content::Ready(ready, Anchor::Top));
+}
+
+/// Shows under the top, from the next present on, the picture `ready` (a performance warning).
+pub(crate) fn show_ready_warning(ready: std::sync::Arc<Ready>) {
+    put_content(Place::Warning, Content::Ready(ready, Anchor::BelowTop));
+}
+
+/// Shows no warning from the next present on.
+pub(crate) fn hide_warning() {
+    take_away(Place::Warning);
 }
 
 /// Shows no panel in the middle from the next present on.
@@ -218,9 +445,9 @@ pub fn hide() {
     take_away(Place::Middle);
 }
 
-/// Shows in the corner, from the next present on, the picture `painter` paints.
-pub(crate) fn show_painted_in_corner(painter: Painter) {
-    put_content(Place::Corner, Content::Painted(painter));
+/// Shows in the corner, from the next present on, the picture `ready` (a performance panel).
+pub(crate) fn show_ready_in_corner(ready: std::sync::Arc<Ready>) {
+    put_content(Place::Corner, Content::Ready(ready, Anchor::Corner));
 }
 
 /// Shows `panel` in the top left corner from the next present on, in place
@@ -243,6 +470,7 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+    TOP_BOTTOM.store(0, Ordering::Relaxed);
 }
 
 /// Whether a panel is to be drawn.
@@ -634,7 +862,7 @@ fn picture(
     output: (u32, u32),
     squeeze_by: (f32, f32),
     draw: impl FnOnce(&Panel) -> Option<(Picture, u32)>,
-) -> Option<(u64, Picture, u32)> {
+) -> Option<(u64, Got)> {
     let (number, panel) = {
         let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
         let (number, panel) = panel.as_ref()?;
@@ -646,18 +874,43 @@ fn picture(
     match panel {
         Content::Panel(panel) => {
             let (picture, inset) = draw(&panel)?;
-            Some((number, picture, inset))
+            Some((number, Got::Picture(picture, inset, None)))
         }
-        Content::Painted(paint) => {
+        Content::Ready(ready, anchor) => {
+            let squeeze = ((squeeze_by.0 * 4096.0).round() as u32, (squeeze_by.1 * 4096.0).round() as u32);
+            if ready.output != output || ready.squeeze != squeeze || ready.size.0 == 0 || ready.size.1 == 0 {
+                if !ready.stale_said.swap(true, Ordering::Relaxed)
+                    && let Some(stale) = &ready.stale
+                {
+                    stale();
+                }
+                return None;
+            }
+            Some((number, Got::Ready(ready, anchor)))
+        }
+        Content::Painted(paint, anchor) => {
             let (width, height, pixels) = paint(output.0, output.1)?;
             if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
                 return None;
             }
             let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
             let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+            Some((number, Got::Picture(squeeze(picture, squeeze_by.0, squeeze_by.1), 0, Some(anchor))))
         }
     }
+}
+
+/// What [`picture`] gives: a picture drawn now (its inset from the edges, and where it goes if it
+/// was painted), or one made ready by its owner.
+enum Got {
+    Picture(Picture, u32, Option<Anchor>),
+    Ready(std::sync::Arc<Ready>, Anchor),
+}
+
+/// `px` (`w` by `h`, straight RGBA) made `fx` as wide and `fy` as high, as [`squeeze`] does.
+fn squeeze_rgba(px: Vec<[u8; 4]>, (w, h): (u32, u32), (fx, fy): (f32, f32)) -> (u32, u32, Vec<[u8; 4]>) {
+    let picture = squeeze(Picture { width: w, height: h, pixels: Vec::new(), rgba: Some(px) }, fx, fy);
+    (picture.width, picture.height, picture.rgba.unwrap_or_default())
 }
 
 /// `picture` made `fx` as wide and `fy` as high, each pixel the mean of what it covers:
@@ -717,9 +970,11 @@ fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
         pixels
     }
     let rgba = picture.rgba.as_deref().map(|p| resample(p, (w, h), (nw, nh)));
-    let pixels = match &rgba {
-        Some(rgba) => rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect(),
-        None => resample(&picture.pixels, (w, h), (nw, nh)),
+    // (A painted picture's colours are its RGBA's: none kept twice.)
+    let pixels = match (&rgba, picture.pixels.is_empty()) {
+        (Some(_), true) => Vec::new(),
+        (Some(rgba), false) => rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect(),
+        (None, _) => resample(&picture.pixels, (w, h), (nw, nh)),
     };
     Picture { width: nw as u32, height: nh as u32, pixels, rgba }
 }
@@ -741,7 +996,7 @@ pub(crate) use copy::record;
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from an upload
-/// buffer (after Darner's see-through pass, host/overlay.rs).
+/// buffer.
 mod blend {
     use std::sync::{Mutex, OnceLock};
 
@@ -753,8 +1008,13 @@ mod blend {
     use crate::host::{Host, transition};
 
     const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0)"
-cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; };
+#define RS "RootConstants(num32BitConstants=14, b0), SRV(t0)"
+cbuffer Set : register(b0) {
+    uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white;
+    // A light over the picture: a rounded rectangle (its corners, in the picture's pixels, its
+    // corners' radius) of white at `light_alpha` (0: none).
+    float4 light; float light_radius; float light_alpha;
+};
 ByteAddressBuffer picture : register(t0);
 static const float PQ_M1 = 0.1593017578125, PQ_M2 = 78.84375;
 static const float PQ_C1 = 0.8359375, PQ_C2 = 18.8515625, PQ_C3 = 18.6875;
@@ -774,6 +1034,16 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     uint2 p = uint2(clamp(int2(at.xy) - int2(left, top), int2(0, 0), int2(wide, high) - 1));
     uint word = picture.Load(p.y * pitch + p.x * 4);
     float4 c = float4(word & 255, (word >> 8) & 255, (word >> 16) & 255, word >> 24) / 255.0;
+    if (light_alpha > 0) {
+        float2 q = float2(p) + 0.5;
+        float2 half_size = (light.zw - light.xy) * 0.5;
+        float2 d = abs(q - (light.xy + half_size)) - (half_size - light_radius);
+        float dist = length(max(d, 0)) + min(max(d.x, d.y), 0) - light_radius;
+        float h = saturate(0.5 - dist) * light_alpha;
+        float a = h + c.a * (1 - h);
+        c.rgb = a > 0 ? (h + c.rgb * c.a * (1 - h)) / a : c.rgb;
+        c.a = a;
+    }
     if (linear_light != 0) {
         float3 lo = c.rgb / 12.92;
         float3 hi = pow((c.rgb + 0.055) / 1.055, 2.4);
@@ -873,7 +1143,8 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     }
 
     /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
-    /// blended over `back` (a copy destination, left so) at `at`.
+    /// blended over `back` (a copy destination, left so) at `at`, its colours at `paper_white` nits
+    /// in HDR10.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         host: &Host,
@@ -885,6 +1156,8 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         pitch: u32,
         at: (u32, u32),
         size: (u32, u32),
+        light: Option<[f32; 6]>,
+        paper_white: f32,
     ) -> bool {
         if !takes(format) || at.0 >= width || at.1 >= height {
             return false;
@@ -894,7 +1167,23 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         let rtv = host.rtv(0, Some(back), None);
         let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
         let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
-        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits()];
+        let l = light.unwrap_or([0.0; 6]);
+        let words = [
+            at.0,
+            at.1,
+            pitch,
+            linear,
+            size.0.max(1),
+            size.1.max(1),
+            pq,
+            paper_white.to_bits(),
+            l[0].to_bits(),
+            l[1].to_bits(),
+            l[2].to_bits(),
+            l[3].to_bits(),
+            l[4].to_bits(),
+            l[5].to_bits(),
+        ];
         let rect = RECT {
             left: at.0 as i32,
             top: at.1 as i32,
@@ -933,7 +1222,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
+    use super::{Anchor, Got, Look, PLACES, Panel, Picture, Place, SLOTS, Texel, anchored, encode, picture, raster, scale, size, squeeze, squeeze_of};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -948,6 +1237,15 @@ mod copy {
         inset: u32,
         /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
+        /// Where a painted picture goes (none: a panel of text, at its place's own).
+        anchor: Option<Anchor>,
+        /// A painted picture's size as painted (the light over it is in its pixels).
+        painted: (u32, u32),
+        /// The upload buffer a picture was just copied from into the card's memory, and the
+        /// thread whose list holds that copy: until that thread records again (its list with the
+        /// copy then submitted), a list recorded on another thread (frame generation's pacer)
+        /// reads the upload buffer, which the copy might not have reached yet on the queue.
+        staging: Option<(ID3D12Resource, std::thread::ThreadId)>,
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -966,7 +1264,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -992,11 +1290,24 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
-        let buffers: Vec<ID3D12Resource> = PLACES
-            .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
-            .collect();
+        super::OUTPUT.store((u64::from(width) << 32) | u64::from(height), std::sync::atomic::Ordering::Relaxed);
+        let mut buffers = Vec::new();
+        // The HDR calibration's patterns over all of the frame, under its card (in the middle);
+        // the other panels are left out meanwhile, so nothing lights the patterns.
+        let calibrating = super::painted::hdrcal::pattern_on();
+        if calibrating {
+            super::painted::hdrcal::record(host, list, back, format, (width, height));
+        }
+        for &place in &PLACES {
+            if calibrating && place != Place::Middle {
+                continue;
+            }
+            if SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire) {
+                record_one(host, list, back, format, texel, width, height, place, &mut buffers);
+            } else if place == Place::Top {
+                super::TOP_BOTTOM.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         (!buffers.is_empty()).then_some(buffers)
     }
 
@@ -1011,6 +1322,25 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
+        kept: &mut Vec<ID3D12Resource>,
+    ) {
+        if let Some(buffer) = record_one_kept(host, list, back, format, texel, width, height, place, kept) {
+            kept.push(buffer);
+        }
+    }
+
+    /// [`record_one`]: the buffer the list reads, and into `kept` any other it uses.
+    #[allow(clippy::too_many_arguments)]
+    fn record_one_kept(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        texel: Texel,
+        width: u32,
+        height: u32,
+        place: Place,
+        kept: &mut Vec<ID3D12Resource>,
     ) -> Option<ID3D12Resource> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
@@ -1018,7 +1348,11 @@ mod copy {
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
+        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false, anchor: None, painted: (0, 0), staging: None });
+        // The thread that copied records again: its list with the copy was submitted before.
+        if d.staging.as_ref().is_some_and(|(_, on)| *on == std::thread::current().id()) {
+            d.staging = None;
+        }
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
@@ -1027,7 +1361,7 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Corner | Place::Top | Place::Warning => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1036,7 +1370,84 @@ mod copy {
             };
             Some((squeeze(picture, fx, fy), inset))
         };
-        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
+        let got = picture(place, d.number, (width, height), (fx, fy), draw);
+        // A picture made ready by its owner: copied once into the card's memory, which the blend
+        // pass reads at each present (the upload buffer is read over the bus once, not at each).
+        let got = match got {
+            Some((number, Got::Ready(ready, anchor))) if super::blend::ready(host, format) => {
+                let (w, h) = ready.size;
+                let bytes = u64::from(w) * u64::from(h) * 4;
+                let upload = match &ready.upload {
+                    Some(upload) => upload.clone(),
+                    None => {
+                        let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+                        // SAFETY: the new buffer, mapped, holds the picture's rows; nothing reads it yet.
+                        unsafe { std::ptr::copy_nonoverlapping(ready.rgba.as_ptr().cast::<u8>(), data, ready.rgba.len() * 4) };
+                        resource
+                    }
+                };
+                let card = crate::heaps::buffer(
+                    &host.device,
+                    crate::heaps::Kind::Card,
+                    crate::hostmem::Pool::Diagnostics,
+                    bytes,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_FLAG_NONE,
+                );
+                let read = match card {
+                    Some(card) => {
+                        // SAFETY: an open list; both buffers live and `bytes` long; the caller
+                        // keeps the upload buffer until the list has run.
+                        unsafe {
+                            list.CopyBufferRegion(&card, 0, &upload, 0, bytes);
+                            list.ResourceBarrier(&[crate::host::transition(
+                                &card,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            )]);
+                        }
+                        // (Both kept until the list has run, whether or not the blend draws.)
+                        kept.push(card.clone());
+                        kept.push(upload.clone());
+                        d.staging = Some((upload, std::thread::current().id()));
+                        card
+                    }
+                    // (No room in the card's memory: read from the upload buffer, as before.)
+                    None => {
+                        d.staging = None;
+                        upload
+                    }
+                };
+                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: w,
+                        Height: h,
+                        Depth: 1,
+                        RowPitch: w * 4,
+                    },
+                };
+                d.buffer = Some((read, footprint));
+                d.number = number;
+                d.inset = 0;
+                d.blend = true;
+                d.anchor = Some(anchor);
+                d.painted = ready.painted;
+                return blended(host, list, back, format, width, height, d, place);
+            }
+            // A back buffer the blend pass cannot draw on: the picture copied, as a panel is.
+            Some((number, Got::Ready(ready, anchor))) => {
+                let rgb = ready.rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+                let picture = Picture { width: ready.size.0, height: ready.size.1, pixels: rgb, rgba: None };
+                Some((number, picture, 0, Some(anchor)))
+            }
+            Some((number, Got::Picture(picture, inset, anchor))) => Some((number, picture, inset, anchor)),
+            None => None,
+        };
+        if let Some((number, picture, inset, anchor)) = got {
+            d.anchor = anchor;
+            d.painted = (picture.width, picture.height);
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
                 let pitch = u64::from(picture.width) * 4;
                 let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
@@ -1088,11 +1499,14 @@ mod copy {
         if f.Width + inset > width || f.Height + inset > height {
             return None;
         }
-        let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
-            Place::Top => ((width - f.Width) / 2, inset),
+        let (x, y) = match (place, d.anchor) {
+            (_, Some(anchor)) => anchored(anchor, (f.Width, f.Height), (width, height)),
+            (Place::Middle, None) => ((width - f.Width) / 2, (height - f.Height) / 2),
+            (Place::Corner, None) => super::panels::place((f.Width, f.Height), (width, height), inset),
+            (Place::Top, None) => ((width - f.Width) / 2, inset),
+            (Place::Warning, None) => ((width - f.Width) / 2, super::below_top(0, height)),
         };
+        placed(place, (width, height), (x, y), (f.Width, f.Height));
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
@@ -1125,16 +1539,42 @@ mod copy {
         place: Place,
     ) -> Option<ID3D12Resource> {
         let (buffer, footprint) = d.buffer.as_ref()?;
+        // On another thread than the one whose list copies it, while that list may not be
+        // submitted yet: the upload buffer, which holds the same picture.
+        let buffer = match &d.staging {
+            Some((upload, on)) if *on != std::thread::current().id() => upload,
+            _ => buffer,
+        };
         let f = footprint.Footprint;
         if f.Width > width || f.Height > height {
             return None;
         }
-        let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
-            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+        let anchor = d.anchor.unwrap_or(if place == Place::Corner { Anchor::Corner } else { Anchor::Centre });
+        let at = anchored(anchor, (f.Width, f.Height), (width, height));
+        let mut light = None;
+        placed(place, (width, height), at, (f.Width, f.Height));
+        if place == Place::Middle {
+            light = super::lit(*super::LIGHT.lock().unwrap_or_else(|e| e.into_inner()), d.painted, (f.Width, f.Height));
+        }
+        // The HDR calibration's card: no dimmer than its floor in the peak and black steps.
+        let white = match anchor {
+            Anchor::Bottom => super::painted::hdrcal::card_white(crate::hdr::paper_white()),
+            _ => crate::hdr::paper_white(),
         };
-        super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
+        super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height), light, white)
             .then(|| buffer.clone())
+    }
+
+    /// The picture at `place` was put at `at` of an output `output` large, `size` large there:
+    /// kept for the mouse over the menu and the warning, and the top's bottom for the warning.
+    fn placed(place: Place, output: (u32, u32), at: (u32, u32), size: (u32, u32)) {
+        let p = Some(super::Placed { output, at, size });
+        match place {
+            Place::Middle => *super::PLACED.lock().unwrap_or_else(|e| e.into_inner()) = p,
+            Place::Warning => *super::WARNING_PLACED.lock().unwrap_or_else(|e| e.into_inner()) = p,
+            Place::Top => super::TOP_BOTTOM.store(at.1 + size.1, std::sync::atomic::Ordering::Relaxed),
+            Place::Corner => {}
+        }
     }
 
 }
@@ -1194,6 +1634,16 @@ mod tests {
                 assert_eq!(*pixel, small.pixels[y / 3 * small.width as usize + x / 3], "at {x}, {y}");
             }
         }
+    }
+
+    /// The light over the menu's card follows the picture's squeeze; none without alpha.
+    #[test]
+    fn the_light_follows_the_squeeze() {
+        let l = super::Light { rect: (100.0, 50.0, 40.0, 20.0), radius: 6.0, alpha: 0.1 };
+        assert_eq!(super::lit(Some(l), (400, 1000), (400, 1000)), Some([100.0, 50.0, 140.0, 70.0, 6.0, 0.1]));
+        assert_eq!(super::lit(Some(l), (400, 1000), (300, 1000)), Some([75.0, 50.0, 105.0, 70.0, 4.5, 0.1]));
+        assert_eq!(super::lit(Some(super::Light { alpha: 0.0, ..l }), (400, 1000), (400, 1000)), None);
+        assert_eq!(super::lit(None, (400, 1000), (400, 1000)), None);
     }
 
     #[test]

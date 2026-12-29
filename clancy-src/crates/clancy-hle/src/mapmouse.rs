@@ -2,11 +2,6 @@
 //! preferred base `0x140000000`), with mouse and keyboard on (not
 //! `CLANCY_CONTROLS=pad`; `CLANCY_MAP_MOUSE=0` turns this part off).
 //!
-//! Ported from Darner (`crates/darner-hle/src/mousehook.rs` and
-//! `modules/gameinput.rs`, GPL-3.0, TrustNo1, git.gtahub.st/trustno1/Darner,
-//! release v2026.12.04.01): the map hooks and the map's share of its UI mouse
-//! state.
-//!
 //! While the map is open the mouse is let go (`gameinput::mouse` releases
 //! its capture and takes it back when the map closes), unless a pad is what
 //! the player used last: then no cursor shows until the mouse is moved on
@@ -310,7 +305,7 @@ unsafe extern "C" fn ui_bind_float_before(regs: *mut Regs) {
 /// # Safety
 /// As [`install`].
 unsafe fn install_virtual_hud_reticle(base: usize) -> bool {
-    if !clancy_gpu::hud_layout::virtual_hud() || clancy_core::NATIVE_OUTPUT.get().is_none() {
+    if !clancy_gpu::hud_layout::stage_redirected() || clancy_core::NATIVE_OUTPUT.get().is_none() {
         return false;
     }
     if !bytes_match(base, MAP_SET_CURSOR_NORM, &MAP_SET_CURSOR_NORM_TO_X)
@@ -973,7 +968,7 @@ fn window_areas(hwnd: HWND) -> Option<([u32; 2], Area, Area)> {
     }
     let client = [w as u32, h as u32];
     let native = clancy_core::NATIVE_OUTPUT.get().map(|&output| {
-        let virtual_stage = clancy_gpu::hud_layout::virtual_hud()
+        let virtual_stage = clancy_gpu::hud_layout::stage_redirected()
             .then(|| {
                 clancy_gpu::hud_layout::active_virtual_size()
                     .or_else(|| clancy_gpu::hud_layout::selected_virtual_size(output))

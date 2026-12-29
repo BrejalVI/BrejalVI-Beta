@@ -12,6 +12,11 @@
 //! `shaders/replace`, fails the build. The sources of `shaders/replace-unguarded`
 //! (each named as one of `shaders/replace`, its includes taken from there) are
 //! compiled into the output's `unguarded/` folder, for `CLANCY_RT_HIT_GUARD=0`.
+//! A source with a form for host waves of any width (`#ifdef CLANCY_WAVE_ANY`)
+//! is compiled again with that defined into the output's `wave-any/` folder,
+//! for an Intel card (`CLANCY_ARC_WAVE_ANY`). A source that includes
+//! `shadow_atlas.hlsli` is compiled again with `CLANCY_ATLAS_CONSOLE` defined
+//! into the output's `atlas-console/` folder, for `CLANCY_SHADOW_ATLAS=0`.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
@@ -64,22 +69,28 @@ fn source_commit() {
 
 #[path = "build_support/shader_sources.rs"]
 mod shader_sources;
-use shader_sources::source_files;
+use shader_sources::{source_files, uses_shadow_atlas, uses_wave_any};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     source_commit();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
-        println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        println!("cargo:rustc-link-arg-bin=clancy=/EXPORT:D3D12SDKVersion,DATA");
+        println!("cargo:rustc-link-arg-bin=clancy=/EXPORT:D3D12SDKPath,DATA");
         // A `winmm.dll` proxy beside the program is loaded by `mods::load_all`,
         // not while Windows starts the process: mods that read the host's
         // name then see `CLANCY_HOST_NAME` (`src/host_name.rs`).
-        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winmm.dll");
+        println!("cargo:rustc-link-arg-bin=clancy=/DELAYLOAD:winmm.dll");
         // Windows reads `D3D12SDKVersion` when `d3d12.dll` is loaded: on
         // its first use, after `agility::choose` set it in `main`.
-        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
-        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        println!("cargo:rustc-link-arg-bin=clancy=/DELAYLOAD:d3d12.dll");
+        println!("cargo:rustc-link-arg-bin=clancy=delayimp.lib");
+        // The crash dump's helper (`src/bin/clancy-crash-dump.rs`) imports only Windows' known
+        // DLLs and API sets: no DLL beside it is ever loaded into it, not even a
+        // `vcruntime140.dll`. The C runtime's own part is linked in; the UCRT stays the
+        // system's (an API set).
+        println!("cargo:rustc-link-arg-bin=clancy-crash-dump=/NODEFAULTLIB:vcruntime.lib");
+        println!("cargo:rustc-link-arg-bin=clancy-crash-dump=libvcruntime.lib");
     }
     // The build the command line and `zip-logs` name: the tag the checkout is
     // at, with -dirty for local changes (`git describe`);
@@ -172,7 +183,10 @@ fn dxc() -> PathBuf {
 }
 
 /// One file compiled; written beside the output and renamed, so a reader
-/// never sees half a file, and on failure the old output stays.
+/// never sees half a file, and on failure the old output stays. With
+/// `define`, that name defined: the source's form for host waves of any width
+/// (`CLANCY_WAVE_ANY`) or of the console's atlas layout (`CLANCY_ATLAS_CONSOLE`).
+#[allow(clippy::too_many_arguments)]
 fn compile(
     dxc: &Path,
     from: &Path,
@@ -181,6 +195,7 @@ fn compile(
     heap_size: Option<u32>,
     opt_flag: &str,
     include: Option<&Path>,
+    define: Option<&str>,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -193,6 +208,9 @@ fn compile(
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DCLANCY_VIEW_HEAP_SIZE={size}u"));
+    }
+    if let Some(name) = define {
+        command.arg(format!("-D{name}"));
     }
     let run = command
         .arg(from)
@@ -270,7 +288,8 @@ fn replacements() {
         panic!("{e}; include `shaders/replace-unguarded` (also in sparse checkouts); refusing incomplete build")
     });
     unguarded.sort();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&Path>)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&Path>, Option<&'static str>)> =
+        Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -310,23 +329,58 @@ fn replacements() {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
         });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
-        let variants: Vec<(PathBuf, Option<u32>, &str)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
+        let wave_any = uses_wave_any(&source);
+        let atlas = uses_shadow_atlas(&source);
+        const ANY: Option<&str> = Some("CLANCY_WAVE_ANY");
+        const CONSOLE_ATLAS: Option<&str> = Some("CLANCY_ATLAS_CONSOLE");
+        let variants: Vec<(PathBuf, Option<u32>, &str, Option<&'static str>)> = [
+            (out.clone(), uses_layout.then_some(1_000_000), "-O3", None),
         ]
         .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3")))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od")))
+        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", None)))
+        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", None)))
         .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od")
+            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", None)
+        }))
+        // A source written for host waves of any width as well (`CLANCY_WAVE_ANY`): that build
+        // in `wave-any/`, which the layer takes on an Intel card.
+        .chain(wave_any.then(|| (out.join("wave-any"), uses_layout.then_some(1_000_000), "-O3", ANY)))
+        .chain((wave_any && uses_layout).then(|| (out.join("wave-any").join("heap-2097152"), Some(2_097_152), "-O3", ANY)))
+        // A pass of the local shadows' atlas (`shadow_atlas.hlsli`): its build of the console's
+        // layout in `atlas-console/`, which the layer takes with `CLANCY_SHADOW_ATLAS=0`.
+        .chain(atlas.then(|| (out.join("atlas-console"), uses_layout.then_some(1_000_000), "-O3", CONSOLE_ATLAS)))
+        .chain((atlas && uses_layout).then(|| {
+            (out.join("atlas-console").join("heap-2097152"), Some(2_097_152), "-O3", CONSOLE_ATLAS)
         }))
         .collect();
-        for (dir, heap_size, opt_flag) in variants {
+        for (dir, heap_size, opt_flag, define) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, None));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, None, define));
+        }
+    }
+    // A build for any width (or of the console's atlas layout) whose source no longer has that
+    // form goes: the loader would take it.
+    let forms: [(PathBuf, fn(&str) -> bool); 4] = [
+        (out.join("wave-any"), uses_wave_any),
+        (out.join("wave-any").join("heap-2097152"), uses_wave_any),
+        (out.join("atlas-console"), uses_shadow_atlas),
+        (out.join("atlas-console").join("heap-2097152"), uses_shadow_atlas),
+    ];
+    for (dir, has_form) in forms {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let built = entry.path();
+            let Some(stem) = built.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".dxil")) else {
+                continue;
+            };
+            let source = sources.join(format!("{stem}.hlsl"));
+            let kept = std::fs::read_to_string(&source).is_ok_and(|s| has_form(&s));
+            if !kept && let Err(e) = std::fs::remove_file(&built) {
+                failed.push(format!("{}: {e}", built.display()));
+            }
         }
     }
     for path in &unguarded {
@@ -360,7 +414,7 @@ fn replacements() {
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, "-O3", Some(sources.as_path())));
+            jobs.push((path.as_path(), to, profile, heap_size, "-O3", Some(sources.as_path()), None));
         }
     }
     // An unguarded build whose source left `shaders/replace-unguarded` goes too: the loader
@@ -390,10 +444,11 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag, include)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, include, define)) = jobs.get(index)
+                        else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, include) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, include, define) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }

@@ -49,6 +49,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use super::prepare::Lasts;
+
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
 mod hardware_test;
@@ -78,6 +80,18 @@ pub(crate) struct WindowsIdentity {
     pub(crate) driver: u64,
     pub(crate) pix: bool,
 }
+
+/// The folder, under the pipelines' folder, of the blobs made on native
+/// Windows with `identity`: `blobs-windows-v1-<adapter>-<driver>-<mode>`.
+/// Also what `clancy preload-status` looks for (`super::prepare`).
+pub(crate) fn windows_scope(identity: &WindowsIdentity) -> String {
+    let adapter = blake3::Hash::from_bytes(identity.adapter);
+    let mode = if identity.pix { "pix" } else { "plain" };
+    format!("{WINDOWS_SCOPE_PREFIX}{adapter}-{:016x}-{mode}", identity.driver)
+}
+
+/// The start of every [`windows_scope`] folder's name.
+pub(crate) const WINDOWS_SCOPE_PREFIX: &str = "blobs-windows-v1-";
 
 static WINDOWS_IDENTITY: OnceLock<Option<WindowsIdentity>> = OnceLock::new();
 
@@ -200,7 +214,7 @@ const RETAINED_MB_DEFAULT: u64 = 1024;
 /// The same with the low-RAM mode on (`crate::lowram`): on a PC with 16 GB
 /// the gigabyte is committed memory a long session runs short of, and a
 /// blob dropped is only made again if it is asked for.
-const RETAINED_MB_LOW_RAM: u64 = 128;
+const RETAINED_MB_LOW_RAM: u64 = 256;
 
 /// What the blobs retained in process may take, in bytes
 /// (`CLANCY_PIPELINE_BLOBS_MEMORY_MB`; if unset or not a number,
@@ -251,11 +265,7 @@ fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &
 impl Store {
     fn new(root: &Path, scope: Scope<'_>, retained_cap: u64) -> Self {
         let entries = match scope {
-            Scope::NativeWindows(Some(identity)) => {
-                let adapter = blake3::Hash::from_bytes(identity.adapter);
-                let mode = if identity.pix { "pix" } else { "plain" };
-                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver)))
-            }
+            Scope::NativeWindows(Some(identity)) => Some(root.join(windows_scope(&identity))),
             Scope::NativeWindows(None) => None,
             Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
@@ -630,7 +640,8 @@ fn flush_compile_line(line: &str) {
     }
 }
 
-fn locate_fault_address(address: usize) -> String {
+/// `address` as its module's file name and the offset in it, or as it is.
+pub(crate) fn locate_fault_address(address: usize) -> String {
     use windows_sys::Win32::Foundation::HMODULE;
     use windows_sys::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -1040,7 +1051,7 @@ fn path_of(dir: &Path, name: &str) -> PathBuf {
 /// An entry's header: [`TAG`], the blob's length (u64, little-endian) and
 /// the first 16 bytes of its blake3 hash; the blob follows.
 const TAG: &[u8; 8] = b"VICBLOB1";
-const HEADER: usize = 8 + 8 + 16;
+pub(super) const HEADER: usize = 8 + 8 + 16;
 
 fn header(blob: &[u8]) -> [u8; HEADER] {
     let mut header = [0u8; HEADER];
@@ -1470,7 +1481,9 @@ fn pipeline_in<T>(
         };
         return match made {
             Ok(pso) => {
-                COUNTS.with_blob[kind].add(created.elapsed());
+                let driver = created.elapsed();
+                COUNTS.with_blob[kind].add(driver);
+                super::drivercheck::note_load(created, driver, false);
                 COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                 LOADED.fetch_add(1, Relaxed);
                 Ok(pso)
@@ -1499,6 +1512,7 @@ fn pipeline_in<T>(
                     let driver = created.elapsed();
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
+                    super::drivercheck::note_load(created, driver, IN_PLAY_NOW.with(std::cell::Cell::get));
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -1568,8 +1582,10 @@ fn pipeline_in<T>(
         Ok(blob) if !blob.is_empty() => keep(store, name, blob, replace),
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
+            super::prepare::note_unmade(&pipeline_key_now(), "the driver gave an empty cached blob", Lasts::Yes);
         }
         Err(e) => {
+            super::prepare::note_unmade(&pipeline_key_now(), &format!("the driver gave no cached blob: {e}"), Lasts::No);
             if COUNTS.blob_failed.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(error = %e, "pipeline blobs: the host gave none for a pipeline, it is compiled again by the next run");
             }

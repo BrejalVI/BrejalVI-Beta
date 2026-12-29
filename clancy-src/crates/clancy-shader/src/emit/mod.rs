@@ -103,11 +103,14 @@ mod bitcode;
 mod buffer_tests;
 #[cfg(test)]
 mod gi_reflect_tests;
+#[cfg(test)]
+mod loop_exit_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for, rules_for_versioned};
+pub use by_hash::{code_key, rules_for, rules_for_versioned, shadow_atlas_layout};
 pub mod sites;
 mod container;
 mod counted;
+pub mod f16_check;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 pub mod key;
@@ -266,8 +269,53 @@ fn windows_switch(name: &str) -> bool {
 /// `0` / `1` say otherwise. Part of the translation: the shader cache keys on it
 /// ([`crate::SWITCHES`], and its value as this host takes it). Ported from cool_fox 6becc5fc2.
 pub fn loop_exit() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LOOP_EXIT.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| windows_switch("CLANCY_LOOP_EXIT"))
+}
+
+/// `CLANCY_LOOP_STUCK`: with [`loop_exit`], a lane that a loop of that kind stops at its limit
+/// marks itself in a variable of its own (an internal global, HLSL's `static`), and from then on
+/// every loop of that kind it runs leaves at its next latch. Without it a stuck inner loop goes
+/// on after its limit, the loop around it enters it again with its count back at 0, and it runs
+/// to its limit again on each pass of the outer loop: the limits multiply (up to 4,096 x 4,096
+/// iterations a lane in a compute program), long enough for Windows to reset the card. A loop
+/// whose own branch goes straight back is not covered, as before, nor a loop where the group
+/// meets or that holds a whole-wave section (they keep their own count alone, as before), nor
+/// the lane-pairs form (two console lanes a host thread would share the flag).
+/// Off by default in 2.0: a directional shadow regression (shadows move with the camera) is under
+/// investigation; an on word (`1`, `on`, `true`, `yes`) turns it on. Nothing changes where
+/// [`loop_exit`] is off (Wine). Part of the translation: the shader cache keys on it when set
+/// ([`crate::LATER_SWITCHES`]).
+pub fn loop_stuck() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LOOP_STUCK.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch_said_on(std::env::var("CLANCY_LOOP_STUCK").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`loop_exit`] and [`loop_stuck`], whatever the environment says.
+    pub(crate) static TEST_LOOP_EXIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_LOOP_STUCK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn loop_stuck_is_off_unless_said_on() {
+    for on in ["1", " on ", "TRUE", "yes"] {
+        assert!(switch_said_on(Some(on)), "{on:?}");
+    }
+    for off in [None, Some("0"), Some("off"), Some(""), Some("maybe")] {
+        assert!(!switch_said_on(off), "{off:?}");
+    }
+    assert!(crate::LATER_SWITCHES.contains(&"CLANCY_LOOP_STUCK"));
+    assert!(!crate::SWITCHES.contains(&"CLANCY_LOOP_STUCK"));
 }
 
 /// `CLANCY_JOIN_EDGES`: empty edge blocks are left out of the module
@@ -315,14 +363,15 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("CLANCY_SHADER_OPT").ok().as_deref()))
 }
 
-/// The further clean-up passes, each off unless its own switch turns it on
-/// (`CLANCY_SHADER_<NAME>=1`, [`SHADER_EXTRA_SWITCHES`]); a set of
-/// `bitcode::opt` pass bits outside [`bitcode::opt::ALL`]. They run after the
-/// passes of [`shader_opt`] and only where those run. Each is exact, as those
-/// are; they are off until an A/B shows one is worth it. Part of the
-/// translation: the shader cache keys on each switch only when it is set
-/// ([`crate::LATER_SWITCHES`]), so with all of them unset every key and every
-/// translation is as before.
+/// The further clean-up passes, each turned on by its own switch
+/// (`CLANCY_SHADER_<NAME>=1`, [`SHADER_EXTRA_SWITCHES`]); unset, only those of
+/// [`SHADER_EXTRA_ON_BY_DEFAULT`] run. A set of `bitcode::opt` pass bits
+/// outside [`bitcode::opt::ALL`]. They run after the passes of [`shader_opt`]
+/// and only where those run. Each is exact, as those are; the others are off
+/// until an A/B shows one is worth it. Part of the translation: the shader
+/// cache keys on each switch only when it is set ([`crate::LATER_SWITCHES`]);
+/// what one does unset is in the translator's sources, which the cache keys
+/// on too.
 pub fn shader_extra() -> u32 {
     #[cfg(test)]
     if let Some(passes) = TEST_SHADER_EXTRA.get() {
@@ -332,10 +381,26 @@ pub fn shader_extra() -> u32 {
     *PASSES.get_or_init(|| {
         SHADER_EXTRA_SWITCHES
             .iter()
-            .filter(|(name, _)| switch_said_on(std::env::var(name).ok().as_deref()))
+            .filter(|(name, _)| extra_on(name, std::env::var(name).ok().as_deref()))
             .fold(0, |passes, &(_, bit)| passes | bit)
             & bitcode::opt::EXTRA
     })
+}
+
+/// The further passes on with their switch unset: none. The loop-invariant
+/// code motion (`CLANCY_SHADER_LICM`) is off by default in 2.0: a directional
+/// shadow regression (shadows move with the camera) is under investigation;
+/// `=1` turns it on.
+pub const SHADER_EXTRA_ON_BY_DEFAULT: &[&str] = &[];
+
+/// Whether the further pass of the switch `name` runs for its `value`: an on
+/// word turns it on ([`switch_said_on`]); unset, those of
+/// [`SHADER_EXTRA_ON_BY_DEFAULT`] are on; anything else is off.
+fn extra_on(name: &str, value: Option<&str>) -> bool {
+    match value {
+        None => SHADER_EXTRA_ON_BY_DEFAULT.contains(&name),
+        Some(_) => switch_said_on(value),
+    }
 }
 
 #[cfg(test)]
@@ -365,7 +430,7 @@ fn switch_said_on(value: Option<&str>) -> bool {
 }
 
 #[test]
-fn the_further_passes_are_each_their_own_later_switch_and_off_by_default() {
+fn the_further_passes_are_each_their_own_later_switch_and_off_by_default_but_licm() {
     let mut seen = 0;
     for &(name, bit) in SHADER_EXTRA_SWITCHES {
         assert!(crate::LATER_SWITCHES.contains(&name), "{name} not keyed when set");
@@ -378,6 +443,12 @@ fn the_further_passes_are_each_their_own_later_switch_and_off_by_default() {
     assert_eq!(seen, bitcode::opt::EXTRA);
     assert!(switch_said_on(Some(" On ")) && switch_said_on(Some("1")) && switch_said_on(Some("yes")));
     assert!(!switch_said_on(None) && !switch_said_on(Some("0")) && !switch_said_on(Some("2")));
+    for &(name, _) in SHADER_EXTRA_SWITCHES {
+        assert!(!extra_on(name, None), "{name} unset");
+        assert!(!extra_on(name, Some("0")) && !extra_on(name, Some("off")), "{name} off");
+        assert!(extra_on(name, Some("1")), "{name} on");
+    }
+    assert!(SHADER_EXTRA_ON_BY_DEFAULT.is_empty());
 }
 
 /// `CLANCY_SHADER_LOWER_OPT`: shader lowering optimizations (on by default on NVIDIA hosts
@@ -397,13 +468,35 @@ pub(crate) type NvidiaSwitch = std::sync::OnceLock<Option<bool>>;
 /// [`lower::host_nvidia`]. The host is asked at each call (the release tool stands in for
 /// several hosts in one process), the environment once.
 pub(crate) fn nvidia_switch(asked: &'static NvidiaSwitch, name: &str) -> bool {
-    asked
-        .get_or_init(|| {
-            std::env::var(name)
-                .ok()
-                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-        })
-        .unwrap_or_else(lower::host_nvidia)
+    switch_asked(asked, name).unwrap_or_else(lower::host_nvidia)
+}
+
+/// What the environment asks of the switch `name`: off for `0`, `off`, `false` or `no`, on for
+/// any other value, `None` where it is unset. Read once, into `asked`.
+pub(crate) fn switch_asked(asked: &'static NvidiaSwitch, name: &str) -> Option<bool> {
+    *asked.get_or_init(|| {
+        std::env::var(name)
+            .ok()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// `CLANCY_TABLE_CBV`: whether the programs of `by_hash::TABLE_CBV` read their view tables'
+/// slots through a constant buffer of the stage's lists. NVIDIA hosts only; there on by default
+/// since 2.0, off with `0`, `off`, `false` or `no`. Not among the switches of
+/// [`crate::LATER_SWITCHES`]: it is in the key of those programs alone ([`rules_for`]).
+pub fn table_cbv() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_TABLE_CBV.get() {
+        return on;
+    }
+    static ASKED: NvidiaSwitch = std::sync::OnceLock::new();
+    lower::host_nvidia() && switch_asked(&ASKED, "CLANCY_TABLE_CBV") != Some(false)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_TABLE_CBV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether pixel-shader discard calls are deferred to a unified exit block.
@@ -605,18 +698,66 @@ fn wave32_programs_are_sixteen_hex_digits_by_commas_or_spaces() {
 /// `v_sub_f16`, `v_subrev_f16`, `v_mul_f16`, `v_fma_f16`, `v_fmac_f16`,
 /// `v_cvt_f16_f32`, `v_cvt_f32_f16`, `v_cmp_*_f16`) and packed (`v_pk_*_f16`)
 /// 16-bit float ops. Default ON on NVIDIA (`CLANCY_NATIVE_F16=0` disables; `=1` forces on).
-pub fn native_f16() -> bool {
-    #[cfg(test)]
-    if let Some(on) = TEST_NATIVE_F16.get() {
-        return on;
+///
+/// An AMD host has it off by default, and with `=1` only once the card gave, in [`f16_check`],
+/// the bits of the 32-bit forms ([`set_host_half_checked`]).
+pub fn native_f16() -> NativeF16 {
+    if let Some(form) = NATIVE_F16_AS.get() {
+        return form;
     }
-    static ASKED: NvidiaSwitch = std::sync::OnceLock::new();
-    nvidia_switch(&ASKED, "CLANCY_NATIVE_F16")
+    match (native_f16_asked().unwrap_or_else(lower::host_nvidia), lower::host_is_amd()) {
+        (false, _) => NativeF16::Off,
+        (true, false) => NativeF16::All,
+        (true, true) if HOST_HALF_CHECKED.load(std::sync::atomic::Ordering::Relaxed) => NativeF16::Checked,
+        (true, true) => NativeF16::Off,
+    }
 }
 
-#[cfg(test)]
+/// How much of the console's 16-bit float work a translation gives the host as its own
+/// ([`native_f16`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeF16 {
+    /// None: in 32 bits, narrowed after each operation.
+    Off,
+    /// Every operation there is a form for.
+    All,
+    /// Those whose results are, bit for bit, the 32-bit form's (`lower::HalfOp`); the rest, every
+    /// f32 made an f16 among them, in 32 bits.
+    Checked,
+}
+
+/// What `CLANCY_NATIVE_F16` asks for, if it is set.
+fn native_f16_asked() -> Option<bool> {
+    static ASKED: NvidiaSwitch = std::sync::OnceLock::new();
+    switch_asked(&ASKED, "CLANCY_NATIVE_F16")
+}
+
+/// Whether this host runs [`f16_check`] at its start: an AMD one with `CLANCY_NATIVE_F16` asked
+/// on (`1`). Without the switch, set off, or on any other card, never: no start pays for it.
+/// Asked after the host is told ([`set_host_amd`]).
+pub fn half_check_wanted() -> bool {
+    half_check_wanted_for(lower::host_is_amd(), native_f16_asked())
+}
+
+/// [`half_check_wanted`] for a host that is AMD's or not and a switch asked as `asked`.
+pub fn half_check_wanted_for(amd: bool, asked: Option<bool>) -> bool {
+    amd && asked == Some(true)
+}
+
+static HOST_HALF_CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the card passed [`f16_check`], before anything is translated.
+pub fn set_host_half_checked(passed: bool) {
+    HOST_HALF_CHECKED.store(passed, std::sync::atomic::Ordering::Relaxed);
+}
+
 thread_local! {
-    pub(super) static TEST_NATIVE_F16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static NATIVE_F16_AS: std::cell::Cell<Option<NativeF16>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`native_f16`] as `form` on this thread, whatever the host.
+fn with_native_f16<R>(form: NativeF16, f: impl FnOnce() -> R) -> R {
+    crate::setting::with(&NATIVE_F16_AS, Some(form), f)
 }
 
 /// `CLANCY_NATIVE_BIT_OPS`: SM 6.6 native DXIL bit/minmax/mul_hi intrinsics
@@ -717,12 +858,72 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
     if let Some(q) = sites::substituted(&c, &native, &p) {
-        match translate_built(&c, &native, &q) {
+        match translate_listed(&c, &native, &q) {
             Ok(shader) => return Ok(shader),
             Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
         }
     }
-    translate_built(&c, &native, &p)
+    translate_listed(&c, &native, &p)
+}
+
+/// The bytes of a constant buffer: what a stage that reads its table lists as constants has
+/// them in ([`SLOT_TABLES`]).
+pub const TABLE_WINDOW: u32 = 64 << 10;
+
+/// [`translate_built`], with a program of `by_hash::TABLE_CBV` reading its view tables' slots
+/// through the constant buffer of its lists where every one of them can be: read at a place the
+/// code fixes, named by the title's layout (so within the list whatever the table's size), and
+/// all of them within the 64 KiB a constant buffer has. Else as every other program.
+fn translate_listed(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+    if by_hash::table_cbv_of(by_hash::hash(c))
+        && lists_fit_a_constant_buffer(native)
+        && let Ok(shader) = lower::with_table_cbv(|| translate_built(c, native, p))
+        && !shader.root_srvs.contains(&SLOT_TABLES)
+    {
+        return Ok(shader);
+    }
+    translate_built(c, native, p)
+}
+
+/// Whether the lists of `native`'s view tables, each up to the last entry its layout names and
+/// begun on a row of four, fit [`TABLE_WINDOW`] together ([`table_reads_fit`]).
+fn lists_fit_a_constant_buffer(native: &NativeProgram) -> bool {
+    table_reads_fit(native.used.iter().filter(|u| u.root == RootType::Table).map(|u| (u.slot, u.table_offset_dwords)))
+}
+
+/// [`lists_fit_a_constant_buffer`] of the table reads `(slot, table_offset_dwords)`: each slot's
+/// list up to its last entry read (an entry is 8 dwords of the table, one word of the list), on a
+/// row of four words; a slot read nowhere takes nothing. The runtime counts the same
+/// (`clancy-gpu` `draw` `lists_as_constants`: of each list, the entries up to the last one
+/// named, none of a table nothing is named of), so lists that fit here are never a draw lost
+/// at the window's end there.
+fn table_reads_fit(reads: impl Iterator<Item = (u8, u32)>) -> bool {
+    let mut reach = std::collections::BTreeMap::new();
+    for (slot, offset_dwords) in reads {
+        let entries = offset_dwords / 8 + 1;
+        reach.entry(slot).and_modify(|e: &mut u32| *e = (*e).max(entries)).or_insert(entries);
+    }
+    let words: u64 = reach.values().map(|&n| u64::from(n).next_multiple_of(4)).sum();
+    words * 4 <= u64::from(TABLE_WINDOW)
+}
+
+#[test]
+fn table_reads_fit_a_constant_buffer_up_to_its_last_word() {
+    let fit = |reads: &[(u8, u32)]| table_reads_fit(reads.iter().copied());
+    let entry = |k: u32| k * 8;
+    assert!(fit(&[]));
+    // One list: 16,384 words are the window's 64 KiB, one more is past it.
+    assert!(fit(&[(1, entry(16_383))]));
+    assert!(!fit(&[(1, entry(16_384))]));
+    // Two lists, each on a row of four.
+    assert!(fit(&[(1, entry(8_191)), (2, entry(8_191))]));
+    assert!(!fit(&[(1, entry(8_191)), (2, entry(8_192))]));
+    // A one-entry list takes a row of four words: the other may reach 16,380.
+    assert!(fit(&[(1, entry(0)), (2, entry(16_379))]));
+    assert!(!fit(&[(1, entry(0)), (2, entry(16_380))]));
+    // A list counts to its last entry read, whatever comes before; reads of one slot share it.
+    assert!(fit(&[(3, entry(16_383)), (3, entry(5)), (3, 7)]));
+    assert_eq!(fit(&[(3, entry(10)), (3, entry(16_383))]), fit(&[(3, entry(16_383))]));
 }
 
 /// [`translate`] of a pixel program's container, as the variant that takes the

@@ -1,4 +1,4 @@
-//! The settings menu's new look, as Darner's F1 menu draws it: the whole
+//! The settings menu's new look: the whole
 //! picture in a plum gradient, the tabs along the top, the rows of the tab
 //! on the left and what the row picked does on the right. The rows, their
 //! values and what changing them does are the menu's (`super::menu`); this
@@ -11,12 +11,18 @@
 //! is that of a 1920 x 1080 reference, scaled and kept in a 16:9 area in
 //! the middle. M switches to the classic panel; if the picture cannot be
 //! painted the classic panel is shown instead.
+//!
+//! In 2.0 the same rows are shown as a card at the right of the output, in the
+//! performance panels' look (`clancy_gpu::overlay::card`), and the mouse
+//! picks a row, changes its value, turns the tabs and scrolls the list
+//! ([`on_mouse`]); `CLANCY_MENU_CARD=0` brings back the picture above.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
 use clancy_game::settings::{Page, When};
+use clancy_gpu::overlay::card;
 
 use crate::modules::gameinput::mouse;
 
@@ -38,6 +44,16 @@ pub(super) struct Place {
     pub(super) choosing: Option<usize>,
     /// The last input came from a pad: its buttons are shown at the foot.
     pub(super) pad: bool,
+    /// The card's list's scroll per tab (its reference units), as last asked.
+    card_scroll: Vec<f32>,
+    /// The card keeps the row picked in sight (moved by the keys), or leaves the list where
+    /// the wheel put it.
+    follow: bool,
+    /// The HDR calibration, while it shows over the menu (`super::hdrcal`): it takes the keys,
+    /// the mouse and the middle of the output.
+    pub(super) hdrcal: Option<super::hdrcal::Cal>,
+    /// The reads of the display (`clancy_gpu::hdr::reported_reads`) taken by `super::hdrcal::poll`.
+    pub(super) hdr_reads: u64,
 }
 
 /// A row of a tab: an option (an index into the state's) or the menu's style.
@@ -61,6 +77,8 @@ pub(super) enum Item {
     Restart,
     /// Keyboard driving (takes effect after a restart).
     KeyboardDriving,
+    /// Opens the HDR calibration (`super::hdrcal`); dimmed while HDR10 is not presented.
+    HdrCalibrate,
 }
 
 struct Section {
@@ -79,13 +97,13 @@ pub(super) const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
         &[
-            ("look.section.output", &["*console", "+output", "+display_mode", "resolution", "frame_rate", "vsync", "sync_interval"]),
+            ("look.section.output", &["*console", "+output", "+display_mode", "resolution", "ultrawide_menus", "frame_rate", "vsync", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure"]),
-            ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
+            ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits", "*hdr_calibrate"]),
             ("look.section.effects", &["vignette", "film_grain", "lens_flares", "depth_of_field", "heat_haze"]),
             ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.language", &["language"]),
-            ("look.section.weather", &["weather_fix"]),
+            ("look.section.weather", &["weather_fix", "rain_fix"]),
             ("look.section.population", &["crowd_density", "traffic_density"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
@@ -96,14 +114,14 @@ pub(super) const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
-            ("look.section.vehicle", &["*keyboard_driving"]),
+            ("look.section.vehicle", &["*keyboard_driving", "+flight_mouse"]),
             ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
     ),
     (
         "look.tab.hud",
         &[
-            ("look.section.indicators", &["+advisor"]),
+            ("look.section.indicators", &["+advisor", "+perf_warnings"]),
             (
                 "look.section.panels",
                 &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
@@ -118,8 +136,22 @@ pub(super) const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.upscaling",
         &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "dlss_rr", "title_denoisers", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
+            (
+                "look.section.upscaler",
+                &[
+                    "upscaler",
+                    "scaling_mode",
+                    "upscaler_mode",
+                    "fsr4_model",
+                    "dlss_rr",
+                    "dlss_stabilise",
+                    "fsr_ray_regen",
+                    "neural_rendering",
+                    "title_denoisers",
+                    "upscaler_sharpening",
+                ],
+            ),
+            ("look.section.detail", &["taa", "texture_detail", "gi_after_ultra", "+graphics_preset"]),
         ],
     ),
     (
@@ -194,6 +226,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*keyboard_driving" {
                                 return Some(Item::KeyboardDriving);
                             }
+                            if k == "*hdr_calibrate" {
+                                return Some(Item::HdrCalibrate);
+                            }
                             if let Some(key) = k.strip_prefix('+') {
                                 return super::extra::start(key).map(Item::Start);
                             }
@@ -202,7 +237,8 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture)?;
                             placed[o] = true;
-                            Some(Item::Opt(o))
+                            // Placed (not under "Other"), but left out on this PC.
+                            (!super::hidden(s.opts[o].def)).then_some(Item::Opt(o))
                         })
                         .collect(),
                 })
@@ -244,7 +280,16 @@ fn t(key: &str) -> &str {
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if s.opts[o].env.is_none() => {
+            let def = s.opts[o].def;
+            // A switch: its two sides, off and on, and no default between them.
+            if switch_row(&s.opts[o]) {
+                return Some((2, usize::from(shown_on(&s.opts[o]))));
+            }
+            // Counted among the choices this card is offered (`super::choice_hidden`).
+            let shown = |upto: usize| (0..upto).filter(|&at| !super::index_hidden(def, at)).count();
+            Some((shown(def.choices.len() + 1), shown(menu::index(s.opts[o].wanted))))
+        }
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
@@ -262,7 +307,11 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
 /// The row given its value `to`, an index as [`values_of`] counts.
 fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
+        // A switch's `to` is its side, which is its choice: written out, never the default.
+        Item::Opt(o) if switch_row(&s.opts[o]) => menu::change(s, o, Some(to.min(1))),
         Item::Opt(o) => {
+            // `to` counts the values the list shows, the hidden ones left out.
+            let to = super::raw_index(s.opts[o].def, to);
             if menu::index(s.opts[o].wanted) != to {
                 menu::change(s, o, menu::pick(to));
             }
@@ -292,17 +341,30 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import => {}
+        Item::Restart | Item::Export | Item::Import | Item::HdrCalibrate => {}
     }
 }
 
 /// The new look's share of a press: `act`, the actions pressed or repeating.
 pub(super) fn act_on(s: &mut State, act: u32) {
+    // The HDR calibration over the menu takes every key while it shows.
+    if s.menu.look.hdrcal.is_some() {
+        super::hdrcal::act(s, act);
+        return;
+    }
     let tabs = tabs(s);
     let n = tabs.len();
     s.menu.look.row.resize(n, 0);
     s.menu.look.tab = s.menu.look.tab.min(n - 1);
     let tab = s.menu.look.tab;
+    // The keys keep the row picked in sight, from where the list shows now.
+    s.menu.look.card_scroll.resize(n, 0.0);
+    if !s.menu.look.follow
+        && let Some((now, _)) = card::scroll_of(tab)
+    {
+        s.menu.look.card_scroll[tab] = now;
+    }
+    s.menu.look.follow = true;
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
@@ -326,7 +388,9 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     }
     // Choosing from the row's list: up and down move, Enter takes, back leaves.
     if let Some(k) = s.menu.look.choosing {
-        let Some((n, _)) = list.get(at).and_then(|i| values_of(s, i)) else {
+        // (A row of two values has no list: one that turned into a switch under the list, as
+        // the title's first apply read its value, closes it.)
+        let Some((n, _)) = list.get(at).and_then(|i| values_of(s, i)).filter(|&(n, _)| n > 2) else {
             s.menu.look.choosing = None;
             return;
         };
@@ -370,11 +434,18 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     s.menu.note = Some(super::share::start_import(s));
                 }
             }
+            Some(Item::HdrCalibrate) => {
+                if act & CONFIRM != 0
+                    && let Err(why) = super::hdrcal::open(s)
+                {
+                    s.menu.note = Some(t(why.key()).to_owned());
+                }
+            }
             Some(Item::Restart) => {
                 if act & CONFIRM != 0 {
                     if !armed {
                         s.menu.note = Some(t("look.restart.again").to_owned());
-                    } else if !super::extra::restart() {
+                    } else if !restart() {
                         s.menu.note = Some(t("look.restart.failed").to_owned());
                     }
                 }
@@ -450,10 +521,13 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                 Some(var) => s.menu.note = Some(clancy_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
+                // A switch goes to its other side, either way, as the other off and on rows do.
+                None if switch_row(&s.opts[o]) => turn_over(s, o),
                 None => {
                     let count = s.opts[o].def.choices.len() + 1;
                     let now = menu::index(s.opts[o].wanted);
-                    let next = if back { (now + count - 1) % count } else { (now + 1) % count };
+                    let def = s.opts[o].def;
+                    let next = super::step(count, now, back, |at| super::index_hidden(def, at));
                     menu::change(s, o, menu::pick(next));
                 }
             },
@@ -520,7 +594,6 @@ impl ListLayout {
 struct View {
     chinese: bool,
     title: String,
-    playtime: Option<String>,
     tabs: Vec<String>,
     tab: usize,
     lines: Vec<Line>,
@@ -558,7 +631,7 @@ fn upper(text: &str, chinese: bool) -> String {
     if chinese { text.to_owned() } else { text.to_uppercase() }
 }
 
-/// The sizes of the new look's text: kept value, message key, scale (as Darner's).
+/// The sizes of the new look's text: kept value, message key, scale.
 const TEXTS: [(&str, &str, f32); 4] =
     [("small", "look.text.small", 1.0), ("medium", "look.text.medium", 1.12), ("large", "look.text.large", 1.25), ("xlarge", "look.text.xlarge", 1.4)];
 
@@ -640,6 +713,14 @@ fn view(s: &mut State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::HdrCalibrate => Line::Row {
+                    label: t("look.hdrcal.label").to_owned(),
+                    value: t("look.hdrcal.value").to_owned(),
+                    values: vec![t("look.hdrcal.value").to_owned()],
+                    control: Control::Choice,
+                    dim: super::hdrcal::why_not(s).is_some(),
+                    pending: false,
+                },
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
                     let pending = on != crate::vehicle::keyboard_driving();
@@ -715,35 +796,45 @@ fn view(s: &mut State) -> View {
                 Item::Opt(o) => {
                     let opt = &s.opts[o];
                     let label = menu::setting_label(opt.def).to_owned();
+                    let switch = switch_row(opt);
                     match &opt.env {
-                        Some((text, _)) => Line::Row {
+                        Some((text, number)) => Line::Row {
                             label,
                             value: text.clone(),
                             values: vec![text.clone()],
-                            control: Control::Choice,
+                            // Fixed by a variable: its side, dimmed, and no press moves it.
+                            control: if switch { Control::Switch(*number >= 0.5) } else { Control::Choice },
                             dim: true,
                             pending: false,
                         },
+                        // Off and on: always a switch, on the side the row stands on (the default's
+                        // while it is left at default), never a list with the default among its values.
+                        None if switch => {
+                            let on = shown_on(opt);
+                            // A change that waits for the next start is one that moves the side.
+                            let pending = side(opt, opt.wanted) != side(opt, opt.running) && matches!(opt.when(s.live), When::Start(_));
+                            pending_any |= pending;
+                            let words = [t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()];
+                            Line::Row { label, value: words[usize::from(on)].clone(), values: words.to_vec(), control: Control::Switch(on), dim: unused(s, opt), pending }
+                        }
                         None => {
-                            let values: Vec<String> = std::iter::once(opt.display_text(None))
-                                .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
+                            // The choices this card is offered (`super::choice_hidden`), the default first.
+                            let picks: Vec<Option<usize>> = std::iter::once(None)
+                                .chain((0..opt.def.choices.len()).filter(|&i| !super::index_hidden(opt.def, i + 1)).map(Some))
                                 .collect();
-                            let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
-                            let control = match opt.wanted {
-                                Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
-                                _ => Control::Choice,
-                            };
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
-                            let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
+                            let values: Vec<String> = picks.iter().map(|&p| with_size(s, opt, p, opt.display_text(p))).collect();
                             let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
-                            Line::Row { label, value, values, control, dim: unused(s, opt), pending }
+                            Line::Row { label, value, values, control: Control::Choice, dim: unused(s, opt), pending }
                         }
                     }
                 }
             });
         }
     }
+    // The cost goes last, so that a long one is what the card cuts and not a warning.
+    let mut cost_note = None;
     let (help_title, help_text, options, mut notes) = match list.get(at) {
         Some(Item::Style) => (
             t("look.menu_style.label").to_owned(),
@@ -769,6 +860,12 @@ fn view(s: &mut State) -> View {
             Vec::new(),
             Vec::new(),
         ),
+        Some(Item::HdrCalibrate) => {
+            // Why it is dimmed (a warning), then what Windows says of the display (plain).
+            let mut notes: Vec<String> = super::hdrcal::why_not(s).map(|why| t(why.key()).to_owned()).into_iter().collect();
+            notes.extend(super::hdrcal::windows_line().map(|line| format!("\t{line}")));
+            (t("look.hdrcal.label").to_owned(), t("look.hdrcal.about").to_owned(), Vec::new(), notes)
+        }
         Some(Item::KeyboardDriving) => (
             t("controls.keyboard_driving.label").to_owned(),
             t("controls.about.keyboard_driving").to_owned(),
@@ -808,6 +905,9 @@ fn view(s: &mut State) -> View {
             } else {
                 vec![t("look.console.next").to_owned()]
             };
+            // What the value under the cursor costs (the one chosen while no list is open), after the warnings.
+            let shown = s.menu.look.choosing.unwrap_or(at.index);
+            cost_note = super::cost::note_for(o.key, o.values.get(shown).map(|v| v.0));
             if super::extra::locked(i) {
                 notes.push(clancy_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             } else if super::extra::fixed(i) {
@@ -855,8 +955,16 @@ fn view(s: &mut State) -> View {
                 Some(d) if !d.is_empty() => format!("{whose}: {d}"),
                 _ => whose.to_owned(),
             };
-            let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+            let switch = switch_row(opt);
+            let options: Vec<(String, bool)> = if switch {
+                // The two sides, the one the row stands on marked; the default is told below.
+                let on = shown_on(opt);
+                (0..2).map(|i| (opt.display_text(Some(i)), on == (i == 1))).collect()
+            } else {
+                let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
+                options.extend((0..opt.def.choices.len()).filter(|&i| !super::index_hidden(opt.def, i + 1)).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+                options
+            };
             let mut notes = Vec::new();
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);
@@ -879,11 +987,21 @@ fn view(s: &mut State) -> View {
                     notes.push(format!("{}\t{running}", super::file::when_localized(when)));
                 }
             }
-            if opt.env.is_none() {
+            if opt.env.is_none() && switch {
+                // The default is not a value of the switch (the reset key goes back to it): what it is.
+                let default = match default_on(opt) {
+                    Some(on) => format!("{whose}: {}", t(if on { "menu.choice.on" } else { "menu.choice.off" })),
+                    None => whose.to_owned(),
+                };
+                notes.push(format!("\t{default}"));
+            } else if opt.env.is_none() {
                 // What the first value, the default, is.
                 let key = if opt.def.target.layer_default().is_some() { "look.default.layer" } else { "look.default.title" };
                 notes.push(format!("	{}", t(key)));
             }
+            // What the value under the cursor costs (the one chosen while no list is open), after the warnings.
+            let shown = s.menu.look.choosing.map_or(menu::index(opt.wanted), |k| super::raw_index(opt.def, k));
+            cost_note = super::cost::of_setting(opt.def, shown).map(super::cost::note);
             if s.manager.is_none() && opt.def.target.in_block() {
                 notes.push(t("menu.status.no_hooks").to_owned());
             }
@@ -892,8 +1010,9 @@ fn view(s: &mut State) -> View {
         None => (String::new(), String::new(), Vec::new(), Vec::new()),
     };
     if tabs[tab].sections.iter().any(|s| s.title == "look.section.untested") {
-        notes.push(format!("\t{}", t("menu.page_about.untested")));
+        notes.insert(0, t("menu.page_about.untested").to_owned());
     }
+    notes.extend(cost_note);
     let foot_note = match &s.menu.note {
         Some(note) => Some(note.clone()),
         None if pending_any => Some(t("look.pending_restart").to_owned()),
@@ -905,7 +1024,6 @@ fn view(s: &mut State) -> View {
     View {
         chinese,
         title: t("look.title").to_owned(),
-        playtime: menu::playtime_line(s),
         tabs: tabs.iter().map(|t_| upper(t(t_.name), chinese)).collect(),
         tab,
         lines,
@@ -936,6 +1054,313 @@ fn view(s: &mut State) -> View {
             all: upper(t("look.reset.all"), chinese),
             no: upper(t("look.reset.no"), chinese),
         },
+    }
+}
+
+/// The card for the menu as `v` shows it.
+fn card_of(s: &mut State, v: View) -> card::Menu {
+    let tab = v.tab;
+    s.menu.look.card_scroll.resize(v.tabs.len(), 0.0);
+    let lines = v
+        .lines
+        .into_iter()
+        .map(|l| match l {
+            Line::Heading(title) => card::Line::Heading(title),
+            Line::Row { label, value, values, control, dim, pending } => card::Line::Row {
+                label,
+                value,
+                values,
+                control: match control {
+                    Control::Switch(on) => card::Control::Switch(on),
+                    Control::Choice => card::Control::Choice,
+                },
+                dim,
+                pending,
+            },
+        })
+        .collect();
+    card::Menu {
+        tabs: v.tabs,
+        tab,
+        lines,
+        picked: v.picked,
+        scroll: s.menu.look.card_scroll[tab],
+        follow: s.menu.look.follow,
+        help_title: v.help_title,
+        help_text: v.help_text,
+        notes: v.notes,
+        foot_note: v.foot_note,
+        choosing: v.choosing,
+        pad: v.pad,
+        ask_reset: v.ask_reset,
+        see: v.see,
+        text: v.text,
+        words: card::Words {
+            title: t("look.title_card").to_owned(),
+            buttons: [
+                (t("look.foot.reset_all").to_owned(), 'Y'),
+                (t("look.foot.reset_default").to_owned(), 'X'),
+                (t("look.foot.switch_tab").to_owned(), 'T'),
+                (t("look.foot.select").to_owned(), 'A'),
+                (t("look.foot.back").to_owned(), 'B'),
+            ],
+            reset_title: t("look.reset.title").to_owned(),
+            reset_text: t("look.reset.text").to_owned(),
+            yes: t("look.reset.yes").to_owned(),
+            all: t("look.reset.all").to_owned(),
+            no: t("look.reset.no").to_owned(),
+            on: t("menu.choice.on").to_owned(),
+            off: t("menu.choice.off").to_owned(),
+        },
+    }
+}
+
+/// What the mouse did over the window while the menu shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mouse {
+    /// It moved.
+    Move,
+    /// The left button went down.
+    Click,
+    /// The wheel turned, in its steps of 120 (more than 0: away from the player).
+    Wheel(i32),
+}
+
+/// The actions of the keys at the card's foot, as [`card::Words::buttons`] has them.
+const FOOT_ACTIONS: [u32; 5] = [RESET_ALL, RESET, NEXT_PAGE, CONFIRM, BACK];
+/// The answers to the reset question: the tab, every tab, no.
+const RESET_ACTIONS: [u32; 3] = [CONFIRM, RESET, BACK];
+/// The list scrolls this many rows at a step of the wheel.
+const WHEEL_ROWS: f32 = 3.0;
+
+/// The row (an index into the tab's rows) of the tab's list's line `line`: the list is each
+/// section's heading, then its rows.
+fn row_of_line(s: &State, line: usize) -> Option<usize> {
+    let tabs = tabs(s);
+    let tab = &tabs[s.menu.look.tab.min(tabs.len() - 1)];
+    let mut at = 0;
+    let mut row = 0;
+    for section in &tab.sections {
+        at += 1;
+        for _ in &section.items {
+            if at == line {
+                return Some(row);
+            }
+            at += 1;
+            row += 1;
+        }
+    }
+    None
+}
+
+/// The card's share of what the mouse did, with the pointer over `hit` of the card (none: off
+/// it). True if the menu is to be shown again.
+pub(super) fn on_mouse(s: &mut State, event: Mouse, hit: Option<card::Hit>) -> bool {
+    use card::Hit;
+    let look = &mut s.menu.look;
+    // (A click or the wheel: the foot shows the keyboard's keys. A move does not: a pad player
+    // brushing the mouse keeps the pad's buttons.)
+    if event != Mouse::Move {
+        look.pad = false;
+    }
+    match event {
+        // The pointer's light is the overlay's (`card::hover`): nothing is painted again.
+        Mouse::Move => false,
+        Mouse::Wheel(delta) if delta != 0 => {
+            if look.choosing.is_some() {
+                act_on(s, if delta > 0 { UP } else { DOWN });
+                return true;
+            }
+            if look.ask_reset || hit.is_none() {
+                return false;
+            }
+            let tab = look.tab;
+            look.card_scroll.resize(tab + 1, 0.0);
+            let shown = card::scroll_of(tab);
+            let from = if look.follow { shown.map_or(look.card_scroll[tab], |s| s.0) } else { look.card_scroll[tab] };
+            let most = shown.map_or(f32::MAX, |s| s.1);
+            let to = (from - delta as f32 / 120.0 * WHEEL_ROWS * card::ROW).clamp(0.0, most.max(0.0));
+            look.follow = false;
+            let changed = to != look.card_scroll[tab];
+            look.card_scroll[tab] = to;
+            changed
+        }
+        Mouse::Wheel(_) => false,
+        Mouse::Click => {
+            match hit {
+                Some(Hit::Close) => menu::close(s),
+                Some(Hit::Tab(i)) => {
+                    let n = tabs(s).len();
+                    let look = &mut s.menu.look;
+                    look.choosing = None;
+                    look.tab = i.min(n - 1);
+                    look.follow = true;
+                    s.menu.note = None;
+                }
+                Some(Hit::Row(line)) => {
+                    look.choosing = None;
+                    if let Some(row) = row_of_line(s, line) {
+                        pick_row(s, row);
+                    }
+                }
+                Some(Hit::Arrow(line, right)) => {
+                    s.menu.look.choosing = None;
+                    if let Some(row) = row_of_line(s, line) {
+                        pick_row(s, row);
+                        act_on(s, if right { RIGHT } else { LEFT });
+                    }
+                }
+                Some(Hit::Value(line)) => {
+                    s.menu.look.choosing = None;
+                    if let Some(row) = row_of_line(s, line) {
+                        pick_row(s, row);
+                        click_value(s, row);
+                    }
+                }
+                Some(Hit::Choice(j)) if look.choosing.is_some() => {
+                    look.choosing = Some(j);
+                    act_on(s, CONFIRM);
+                }
+                Some(Hit::Button(i)) => act_on(s, FOOT_ACTIONS[i.min(FOOT_ACTIONS.len() - 1)]),
+                Some(Hit::Reset(i)) if look.ask_reset => act_on(s, RESET_ACTIONS[i.min(RESET_ACTIONS.len() - 1)]),
+                // Off the list of values open under a row: it closes.
+                _ if look.choosing.is_some() => look.choosing = None,
+                _ => return false,
+            }
+            true
+        }
+    }
+}
+
+/// Starts the game again (`super::extra::restart`); under test, counted instead.
+fn restart() -> bool {
+    #[cfg(test)]
+    {
+        tests::RESTARTS.with(|n| n.set(n.get() + 1));
+        false
+    }
+    #[cfg(not(test))]
+    super::extra::restart()
+}
+
+/// The tab's row `row` picked, as the keys would leave it. The line under the menu stays with
+/// the row it is about (the restart's "again" waits for the second click on it).
+fn pick_row(s: &mut State, row: usize) {
+    let tab = s.menu.look.tab;
+    s.menu.look.row.resize(tab + 1, 0);
+    if s.menu.look.row[tab] != row {
+        s.menu.note = None;
+    }
+    s.menu.look.row[tab] = row;
+}
+
+/// Whether the option's values are off and on, in that order: the menu draws it as a switch
+/// ([`switch_row`]), and a press moves the switch to its other side and writes it out. Left at
+/// default it is a switch too, on the side the default is ([`shown_on`]); only the reset key goes
+/// back to the default, and no press passes through it.
+fn is_switch(def: &clancy_game::settings::Setting) -> bool {
+    matches!(def.choices, [off, on] if off.text == "off" && on.text == "on")
+}
+
+/// Whether the option's row is a switch now: it is off and on ([`is_switch`]) and the side it
+/// stands on is known: a variable fixes it, the file has its value, or its default is known
+/// ([`default_on`]). A field of the title's whose value the title has not applied yet
+/// (`Opt::title`) is none of these: it is the list with the default among its values, which says
+/// nothing of the side, and no press writes a side the title may not have.
+fn switch_row(opt: &super::Opt) -> bool {
+    is_switch(opt.def) && (opt.env.is_some() || opt.wanted.is_some() || default_on(opt).is_some())
+}
+
+/// The side of an off/on option a number is: on, off, or none if it is neither of its values.
+fn side_of(def: &clancy_game::settings::Setting, number: f64) -> Option<bool> {
+    let [off, on] = def.choices else { return None };
+    let is = |at: f64| (number - at).abs() < 1e-4;
+    if is(on.value) {
+        Some(true)
+    } else if is(off.value) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The side an off/on option's default is: for one of the layer's own it is what the layer does
+/// left at default (`Target::layer_default`); for a field of the title's it is the title's own
+/// value, read when the title first applied its settings (`Opt::title`). None where it is not
+/// known: such a field before the title applied them.
+fn default_on(opt: &super::Opt) -> Option<bool> {
+    default_side(opt, clancy_gpu::hdr::default_on())
+}
+
+/// [`default_on`] given whether the `hdr` row left at default is on (`clancy_gpu::hdr::default_on`:
+/// `CLANCY_AUTO_HDR` with the display in HDR mode, the one variable that moves a default of the
+/// layer's).
+fn default_side(opt: &super::Opt, hdr_default: bool) -> Option<bool> {
+    match opt.def.target.layer_default() {
+        Some(_) if opt.def.target == clancy_game::settings::Target::HdrOutput && hdr_default => Some(true),
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        Some(_) => None,
+        None => opt.title.and_then(|number| side_of(opt.def, number)),
+    }
+}
+
+/// The side an off/on option's `pick` stands for: its choice's, or the default's for none.
+fn side(opt: &super::Opt, pick: super::Pick) -> Option<bool> {
+    match pick {
+        Some(i) => Some(i == 1),
+        None => default_on(opt),
+    }
+}
+
+/// The side the row's switch is drawn on: the variable's if one fixes it, else the file's value,
+/// else the default's; off where that is not known (a field of the title's before the title
+/// applied its settings: the one value the menu cannot tell, and does not make up).
+fn shown_on(opt: &super::Opt) -> bool {
+    match &opt.env {
+        Some((_, number)) => *number >= 0.5,
+        None => side(opt, opt.wanted).unwrap_or(false),
+    }
+}
+
+/// The option `o`, a switch, on its other side, written out (the file then says `off` or `on`,
+/// never `default`).
+fn turn_over(s: &mut State, o: usize) {
+    let on = shown_on(&s.opts[o]);
+    menu::change(s, o, Some(usize::from(!on)));
+}
+
+/// Whether the tab's row is drawn as a switch, and on: an option whose values are off and on
+/// (at default too: on the default's side), a start option of off and on, keyboard driving. None
+/// for a row a variable or the command line fixes: it is drawn, dimmed, and does not turn.
+fn switch_of(s: &State, item: Item) -> Option<bool> {
+    match item {
+        Item::Opt(o) if s.opts[o].env.is_none() => switch_row(&s.opts[o]).then(|| shown_on(&s.opts[o])),
+        Item::Start(i) if !super::extra::locked(i) => {
+            let o = &super::extra::STARTS[i];
+            let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
+            off_on.then(|| o.values[super::extra::selection(s, i).index].0 == "1")
+        }
+        Item::KeyboardDriving => Some(mouse::keyboard_driving_wanted()),
+        _ => None,
+    }
+}
+
+/// A click on the value of the tab's row `row` (picked): a switch drawn goes to its other side,
+/// written out; any other value does what Enter does (a list opens, an action runs).
+fn click_value(s: &mut State, row: usize) {
+    let tabs = tabs(s);
+    let Some(&item) = rows(&tabs[s.menu.look.tab.min(tabs.len() - 1)]).get(row) else {
+        return;
+    };
+    match (item, switch_of(s, item)) {
+        (Item::Opt(o), Some(_)) => {
+            s.menu.note = None;
+            s.menu.look.follow = true;
+            turn_over(s, o);
+        }
+        (_, Some(_)) => act_on(s, RIGHT),
+        _ => act_on(s, CONFIRM),
     }
 }
 
@@ -970,6 +1395,12 @@ fn unused(s: &State, opt: &super::Opt) -> bool {
     match opt.def.key {
         "scaling_mode" => upscaler_on(s),
         "upscaler_mode" => !upscaler_on(s),
+        "fsr4_model" => clancy_gpu::fsr::fsr4_model_unused().is_some(),
+        "dlss_stabilise" => clancy_gpu::stabilise::unused(),
+        "fsr_ray_regen" => clancy_gpu::rayregen::dimmed(),
+        "antilag2" => clancy_gpu::antilag::dimmed(),
+        "neural_rendering" => clancy_gpu::nrnet::dimmed(),
+        "hud_placement" | "hud_scale" => clancy_gpu::hud_layout::hud_rows_unused().is_some(),
         _ => false,
     }
 }
@@ -1012,7 +1443,15 @@ pub(super) fn show(s: &mut State) -> bool {
     if s.opts.is_empty() {
         return false;
     }
+    if s.menu.look.hdrcal.is_some() {
+        super::hdrcal::show(s);
+        return true;
+    }
     let v = view(s);
+    if clancy_gpu::overlay::cards() {
+        card::show(card_of(s, v));
+        return true;
+    }
     // A first painting here, small, tells whether GDI paints at all.
     if paint(&v, 320, 180).is_none() {
         return false;
@@ -1487,7 +1926,7 @@ fn draw_control(
             c.text_right(geo.x(855.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, ink);
         }
         Control::Choice => {
-            // As Darner's: the value, its place in the list ("1 / 4"), then both arrows at the right.
+            // The value, its place in the list ("1 / 4"), then both arrows at the right.
             let left = geo.x(arrow_right - 36.0);
             let right = geo.x(arrow_right);
             let at = values.iter().position(|v| v == value);
@@ -1629,12 +2068,7 @@ fn paint_menu(v: &View, w: u32, h: u32, skip_covered: bool) -> Option<(u32, u32,
 
     // The title and the tabs.
     c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
-    if let Some(line) = &v.playtime {
-        let font = (BODY_FACE, geo.px(24.0), 400);
-        let x = geo.x(1884.0) - c.width(line, font);
-        c.text(x, geo.y(45.0), line, font, WHITE);
-    }
-    // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
+    // The tab bar: a narrow strip over the list's width, each tab a light see-through
     // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
     // is in sight. The keys that turn the tabs at both ends.
@@ -1925,20 +2359,29 @@ pub(super) mod tests {
             assert!(selection(s, sens).selected(one));
             // The first F10 save converts the UTF-16 fixture to UTF-8.
             assert!(std::fs::read_to_string(path).unwrap().starts_with(untouched));
-            for key in ["invert_y", "wheel_invert", "vehicle_auto_center"] {
+            for key in ["invert_y", "wheel_invert", "vehicle_auto_center", "flight_mouse"] {
                 assert!(selection(s, start(key).unwrap()).selected(0), "{key} from controls.ini");
             }
-            for (key, value) in [("sensitivity", "2"), ("invert_y", "1"), ("wheel_invert", "1"), ("vehicle_auto_center", "auto")] {
+            for (key, value) in [("sensitivity", "2"), ("invert_y", "1"), ("wheel_invert", "1"), ("vehicle_auto_center", "auto"), ("flight_mouse", "1")] {
                 let i = start(key).unwrap();
                 let choice = STARTS[i].values.iter().position(|&(v, _)| v == value).unwrap();
                 set_to(s, Item::Start(i), choice);
                 assert!(selection(s, i).selected(choice), "{key}");
             }
+            // The mouse flies at once, not at the next start.
+            assert!(mouse::flight_mouse());
             mouse::rebind_control("jump", b'Q').unwrap();
             let after = std::fs::read_to_string(path).unwrap();
             assert!(after.starts_with(untouched));
-            for line in ["jump = Q", "sensitivity = 2.00", "invert_y = 1", "wheel_invert = 1", "vehicle_auto_center = auto"] {
+            for line in ["jump = Q", "sensitivity = 2.00", "invert_y = 1", "wheel_invert = 1", "vehicle_auto_center = auto", "flight_mouse = 1"] {
                 assert!(after.lines().any(|l| l == line), "{line} missing from {after}");
+            }
+            // Reset to defaults takes the line away, and the row and the mouse follow at once.
+            if std::env::var_os("CLANCY_FLIGHT_MOUSE").is_none() {
+                mouse::reset_defaults().unwrap();
+                assert!(!mouse::flight_mouse());
+                assert!(selection(s, start("flight_mouse").unwrap()).selected(0));
+                assert!(!std::fs::read_to_string(path).unwrap().contains("flight_mouse"));
             }
         });
     }
@@ -1986,13 +2429,21 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_display_tab_has_the_weather_fix_row_and_it_is_an_option() {
+    fn the_display_tab_has_the_weather_rows_and_each_is_an_option() {
         let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
         let section = display.1.iter().find(|(title, _)| *title == "look.section.weather").map(|(_, keys)| *keys);
-        assert_eq!(section, Some(&["weather_fix"][..]));
-        assert!(clancy_game::settings::SETTINGS.iter().any(|s| s.key == "weather_fix"), "weather_fix is no option");
+        assert_eq!(section, Some(&["weather_fix", "rain_fix"][..]));
+        for key in ["weather_fix", "rain_fix"] {
+            assert!(clancy_game::settings::SETTINGS.iter().any(|s| s.key == key), "{key} is no option");
+        }
         // Its strings are in the catalog (every locale has every English key: `clancy_core::i18n`).
-        for key in ["look.section.weather", "setting.weather_fix.label", "setting.weather_fix.about"] {
+        for key in [
+            "look.section.weather",
+            "setting.weather_fix.label",
+            "setting.weather_fix.about",
+            "setting.rain_fix.label",
+            "setting.rain_fix.about",
+        ] {
             assert_ne!(clancy_core::i18n::text(key), key, "{key} has no text");
         }
     }
@@ -2001,7 +2452,8 @@ pub(super) mod tests {
     fn the_display_tab_has_the_hdr_and_screen_effect_rows_and_each_is_an_option() {
         let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
         let section = |title: &str| display.1.iter().find(|(t, _)| *t == title).map(|(_, keys)| *keys);
-        assert_eq!(section("look.section.hdr"), Some(&["hdr", "hdr_paper_white", "hdr_peak_nits"][..]));
+        // (And the calibration's button after the rows it sets.)
+        assert_eq!(section("look.section.hdr"), Some(&["hdr", "hdr_paper_white", "hdr_peak_nits", "*hdr_calibrate"][..]));
         assert_eq!(section("look.section.effects"), Some(&["vignette", "film_grain", "lens_flares", "depth_of_field", "heat_haze"][..]));
         for key in ["hdr", "hdr_paper_white", "hdr_peak_nits", "vignette", "film_grain", "lens_flares", "depth_of_field", "heat_haze", "motion_blur"] {
             assert!(clancy_game::settings::SETTINGS.iter().any(|s| s.key == key), "{key} is no option");
@@ -2026,6 +2478,19 @@ pub(super) mod tests {
         );
     }
 
+    #[test]
+    fn the_vehicle_section_has_the_mouse_flight_row() {
+        let controls = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.controls").expect("controls tab");
+        let vehicle = controls.1.iter().find(|(section, _)| *section == "look.section.vehicle").expect("vehicle section");
+        assert!(vehicle.1.contains(&"+flight_mouse"));
+        let i = super::super::extra::start("flight_mouse").expect("a start option");
+        assert!(super::super::extra::live_now(&super::super::extra::STARTS[i]));
+        // Every catalog has every key (checked in clancy-core); English has these.
+        for key in ["look.start.flight_mouse.label", "look.start.flight_mouse.about", "controls.saved.flight_mouse"] {
+            assert!(clancy_core::i18n::lookup(key).is_some(), "{key}");
+        }
+    }
+
     fn row(label: &str, control: Control) -> Line {
         Line::Row {
             label: label.into(),
@@ -2043,7 +2508,6 @@ pub(super) mod tests {
             layout: ListLayout::new(&lines, 1, 0.0),
             chinese: false,
             title: "CLANCY SETTINGS".into(),
-            playtime: Some("Session 0:15   Total 2:30".into()),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,
             lines,
@@ -2138,9 +2602,11 @@ pub(super) mod tests {
         c.px().copy_from_slice(&bgra);
         assert_eq!(c.finish(), want);
         // One byte off a word: the byte path gives the same.
-        let mut bytes = [0u8; 13];
-        bytes[1..].copy_from_slice(&bgra);
-        let off = &bytes[1..];
+        #[repr(align(4))]
+        struct Word([u8; 13]);
+        let mut bytes = Word([0; 13]);
+        bytes.0[1..].copy_from_slice(&bgra);
+        let off = &bytes.0[1..];
         assert_ne!(off.as_ptr() as usize % 4, 0, "the slice is meant to be off a word");
         assert_eq!(to_rgba(off), want);
     }
@@ -2185,6 +2651,468 @@ pub(super) mod tests {
         assert_eq!((back.picked, back.layout.scroll), (up.picked, up.layout.scroll));
     }
 
+    fn a_state() -> State {
+        use crate::settings::{Opt, SETTINGS, file};
+        State {
+            path: Default::default(),
+            file: file::File::parse(""),
+            opts: SETTINGS.iter().map(|def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None }).collect(),
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    thread_local! {
+        /// The restarts asked for on this thread ([`restart`]).
+        pub(super) static RESTARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The line of the tab's row `item`.
+    fn line_of(s: &State, item: Item) -> usize {
+        let list = rows(&tabs(s)[s.menu.look.tab]);
+        let row = list.iter().position(|&i| i == item).expect("the row");
+        (0..400).find(|&l| row_of_line(s, l) == Some(row)).expect("its line")
+    }
+
+    /// Two clicks on the restart's value restart the game, as two presses of Enter do; a click
+    /// on another row in between starts over.
+    #[test]
+    fn two_clicks_on_restart_restart_the_game() {
+        use card::Hit;
+        let mut s = a_state();
+        let line = line_of(&s, Item::Restart);
+        RESTARTS.with(|n| n.set(0));
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Value(line))));
+        assert_eq!(s.menu.note.as_deref(), Some(t("look.restart.again")));
+        assert_eq!(RESTARTS.with(|n| n.get()), 0);
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Value(line))));
+        assert_eq!(RESTARTS.with(|n| n.get()), 1);
+        // Asked again, then another row picked: the next click asks again.
+        on_mouse(&mut s, Mouse::Click, Some(Hit::Value(line)));
+        on_mouse(&mut s, Mouse::Click, Some(Hit::Row(line - 1)));
+        on_mouse(&mut s, Mouse::Click, Some(Hit::Value(line)));
+        assert_eq!(RESTARTS.with(|n| n.get()), 1);
+        assert_eq!(s.menu.note.as_deref(), Some(t("look.restart.again")));
+    }
+
+    /// Shows every tab once: the first look at the card finds out the host's card, and the rows
+    /// of the card's maker (the FSR 4 model's) come and go with it, moving the rows after them.
+    fn warm(s: &mut State) {
+        let tab = s.menu.look.tab;
+        for t in 0..tabs(s).len() {
+            s.menu.look.tab = t;
+            let _ = view(s);
+        }
+        s.menu.look.tab = tab;
+    }
+
+    /// The cursor on the row of the option `key` (its tab and place), and the option's index.
+    fn go_to(s: &mut State, key: &str) -> usize {
+        warm(s);
+        let o = s.opts.iter().position(|o| o.def.key == key).unwrap_or_else(|| panic!("{key} is no option"));
+        let tabs = tabs(s);
+        let (tab, row) = tabs
+            .iter()
+            .enumerate()
+            .find_map(|(t, tab)| rows(tab).iter().position(|&i| i == Item::Opt(o)).map(|r| (t, r)))
+            .unwrap_or_else(|| panic!("{key} has no row"));
+        s.menu.look.row.resize(tabs.len(), 0);
+        s.menu.look.tab = tab;
+        s.menu.look.row[tab] = row;
+        o
+    }
+
+    /// What the card shows of the row under the cursor: its control and the value it says.
+    fn shown(s: &mut State) -> (Control, String) {
+        let v = view(s);
+        match &v.lines[v.picked] {
+            Line::Row { control, value, .. } => (*control, value.clone()),
+            Line::Heading(h) => panic!("a heading, {h}"),
+        }
+    }
+
+    /// An option that is off and on is a switch from the start, at default too, on the side its
+    /// default is: the layer's own on what the layer does left at default, a field of the title's
+    /// on the title's own value once the title has applied its settings. Before that its side is
+    /// not known, and the row is the list with the default among its values: Enter opens it and
+    /// writes nothing.
+    #[test]
+    fn an_off_on_option_at_default_is_a_switch_on_its_defaults_side() {
+        let mut s = a_state();
+        for (key, on) in [("vignette", true), ("film_grain", true), ("antilag2", true), ("weather_fix", clancy_game::settings::WEATHER_FIX_ON), ("rain_fix", true), ("first_person", false), ("ultrawide_menus", true), ("vsync", false), ("hdr", false)] {
+            let o = go_to(&mut s, key);
+            assert_eq!(s.opts[o].wanted, None, "{key}");
+            let (control, value) = shown(&mut s);
+            assert_eq!(control, Control::Switch(on), "{key} at default");
+            assert_eq!(value, t(if on { "menu.choice.on" } else { "menu.choice.off" }), "{key}");
+            assert_eq!(switch_of(&s, Item::Opt(o)), Some(on), "{key}");
+            assert_eq!(values_of(&s, &Item::Opt(o)), Some((2, usize::from(on))), "{key}: two sides");
+        }
+        // A field of the title's, its value not read yet: no side is told. The list, the default
+        // among its values (as for any option of three), and Enter opens it, writing nothing.
+        let o = go_to(&mut s, "motion_blur");
+        assert_eq!(s.opts[o].title, None);
+        let (control, value) = shown(&mut s);
+        assert_eq!((control, value), (Control::Choice, s.opts[o].display_text(None)), "the title's value not read yet");
+        assert_eq!((switch_of(&s, Item::Opt(o)), values_of(&s, &Item::Opt(o))), (None, Some((3, 0))));
+        act_on(&mut s, CONFIRM);
+        assert_eq!((s.menu.look.choosing, s.opts[o].wanted), (Some(0), None), "the list opens");
+        assert!(s.file.entries().all(|e| e.key != "motion_blur"), "nothing is written");
+        act_on(&mut s, BACK);
+        // The click on its value opens the list too, and does not turn anything.
+        let line = line_of(&s, Item::Opt(o));
+        assert!(on_mouse(&mut s, Mouse::Click, Some(card::Hit::Value(line))));
+        assert_eq!((s.menu.look.choosing, s.opts[o].wanted), (Some(0), None));
+        act_on(&mut s, BACK);
+        // Read: the switch, on the side the title has it.
+        for (title, on) in [(1.0, true), (0.0, false)] {
+            s.opts[o].title = Some(title);
+            assert_eq!(shown(&mut s).0, Control::Switch(on), "the title's {title}");
+            assert_eq!(s.opts[o].wanted, None);
+        }
+        // The file's value wins over the default, either way, and a row with it is a switch
+        // even where the title's value is not known.
+        s.opts[o].wanted = Some(1);
+        assert_eq!(shown(&mut s).0, Control::Switch(true));
+        s.opts[o].title = None;
+        assert_eq!(shown(&mut s).0, Control::Switch(true));
+    }
+
+    /// A list that is open when the title applies its settings (the row turns into a switch under
+    /// it) closes at the next key and writes no side.
+    #[test]
+    fn a_list_open_under_a_row_that_becomes_a_switch_closes() {
+        let mut s = a_state();
+        let o = go_to(&mut s, "motion_blur");
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.look.choosing, Some(0));
+        s.opts[o].title = Some(1.0);
+        act_on(&mut s, DOWN);
+        assert_eq!((s.menu.look.choosing, s.opts[o].wanted), (None, None));
+    }
+
+    /// Where `CLANCY_AUTO_HDR` makes the `hdr` row left at default on (`clancy_gpu::hdr::default_on`:
+    /// the variable, and a display Windows has in HDR) the switch says so; every other layer default
+    /// is what `layer_default` tells.
+    #[test]
+    fn the_hdr_default_is_on_with_auto_hdr() {
+        let s = a_state();
+        let opt = |key: &str| s.opts.iter().find(|o| o.def.key == key).expect(key);
+        assert_eq!((default_side(opt("hdr"), false), default_side(opt("hdr"), true)), (Some(false), Some(true)));
+        for key in ["film_grain", "vsync", "weather_fix"] {
+            assert_eq!(default_side(opt(key), true), default_side(opt(key), false), "{key}");
+        }
+    }
+
+    /// An option of three values or more is a list, as it was: off, on and a third is no switch.
+    #[test]
+    fn an_option_of_three_values_or_more_stays_a_list() {
+        let mut s = a_state();
+        warm(&mut s);
+        for key in ["reflex", "title_denoisers", "frame_generation", "taa", "upscaler_sharpening"] {
+            let o = go_to(&mut s, key);
+            assert!(!is_switch(s.opts[o].def), "{key}");
+            assert_eq!(shown(&mut s).0, Control::Choice, "{key}");
+            assert_eq!(switch_of(&s, Item::Opt(o)), None, "{key}");
+            assert!(values_of(&s, &Item::Opt(o)).is_some_and(|(n, _)| n > 2), "{key}");
+            // Enter opens its list; it does not turn a side.
+            act_on(&mut s, CONFIRM);
+            assert_eq!((s.menu.look.choosing, s.opts[o].wanted), (Some(0), None), "{key}");
+            act_on(&mut s, BACK);
+        }
+        // And every other row of the menu that is no off/on option is a list or an action.
+        for o in 0..s.opts.len() {
+            let def = s.opts[o].def;
+            if is_switch(def) || super::super::hidden(def) {
+                continue;
+            }
+            let tabs = tabs(&s);
+            if let Some((tab, row)) = tabs.iter().enumerate().find_map(|(t, tab)| rows(tab).iter().position(|&i| i == Item::Opt(o)).map(|r| (t, r))) {
+                s.menu.look.row.resize(tabs.len(), 0);
+                (s.menu.look.tab, s.menu.look.row[tab]) = (tab, row);
+                assert_eq!(shown(&mut s).0, Control::Choice, "{} is no switch", def.key);
+            }
+        }
+    }
+
+    /// Every option of the menu that is off and on is drawn as a switch, whatever its default,
+    /// and its default is a side the menu can tell: the layer's says `on` or `off`, or it is a
+    /// field of the title's, whose default is the title's value.
+    #[test]
+    fn every_off_on_option_is_a_switch() {
+        use clancy_game::settings::Target;
+        let mut s = a_state();
+        warm(&mut s);
+        let (mut seen, mut fixed) = (0, 0);
+        for o in 0..s.opts.len() {
+            if !is_switch(s.opts[o].def) {
+                continue;
+            }
+            let def = s.opts[o].def;
+            match def.target.layer_default() {
+                Some(text) => assert!(matches!(text, "on" | "off"), "{}: the default `{text}` is neither side", def.key),
+                None => assert!(matches!(def.target, Target::Field { .. }), "{}: no default told", def.key),
+            }
+            if super::super::hidden(def) {
+                continue;
+            }
+            let tabs = tabs(&s);
+            let Some((tab, row)) = tabs.iter().enumerate().find_map(|(t, tab)| rows(tab).iter().position(|&i| i == Item::Opt(o)).map(|r| (t, r))) else {
+                panic!("{} has no row", def.key);
+            };
+            s.menu.look.row.resize(tabs.len(), 0);
+            (s.menu.look.tab, s.menu.look.row[tab]) = (tab, row);
+            // A field of the title's is a switch once the title's value is read.
+            if def.target.layer_default().is_none() {
+                assert_eq!(shown(&mut s).0, Control::Choice, "{} before the title's value is read", def.key);
+                s.opts[o].title = Some(0.0);
+            }
+            assert!(matches!(shown(&mut s).0, Control::Switch(_)), "{} is not a switch", def.key);
+            // And a variable fixing it (for an option that has one): the switch, dimmed, on the
+            // variable's side; no press turns it.
+            if def.env.is_some() {
+                s.opts[o].env = Some(("on".to_owned(), 1.0));
+                let v = view(&mut s);
+                let Line::Row { control, dim, .. } = &v.lines[v.picked] else { panic!("a heading") };
+                assert_eq!((*control, *dim), (Control::Switch(true), true), "{} fixed by a variable", def.key);
+                for act in [CONFIRM, RIGHT, LEFT, RESET] {
+                    act_on(&mut s, act);
+                    assert_eq!((s.opts[o].wanted, s.menu.look.choosing), (None, None), "{} fixed, act {act}", def.key);
+                }
+                assert_eq!(switch_of(&s, Item::Opt(o)), None, "{}: fixed, so a click is an Enter, which says it is fixed", def.key);
+                s.opts[o].env = None;
+                fixed += 1;
+            }
+            seen += 1;
+        }
+        assert!(seen >= 20, "{seen} off and on options seen");
+        assert!(fixed >= 5, "{fixed} of them with a variable seen");
+    }
+
+    /// A press on a switch goes to its other side and writes it out: the keys that choose, the
+    /// click, the pad's A. It never passes through the default, and no list opens; the reset key
+    /// is what goes back to the default.
+    #[test]
+    fn a_press_on_a_switch_turns_it_over_without_passing_the_default() {
+        use card::Hit;
+        let mut s = a_state();
+        // Off by default: the first press is on, the next off (written out, though it is the
+        // default's side), and so on.
+        let o = go_to(&mut s, "first_person");
+        for act in [CONFIRM, RIGHT, LEFT, CONFIRM, RIGHT, LEFT] {
+            let before = shown(&mut s).0;
+            act_on(&mut s, act);
+            assert_eq!(s.menu.look.choosing, None, "no list opens");
+            let Control::Switch(was) = before else { panic!("a switch") };
+            assert_eq!(s.opts[o].wanted, Some(usize::from(!was)), "act {act} from {was}");
+            assert_eq!(shown(&mut s).0, Control::Switch(!was));
+        }
+        // On by default: the first press is off, written out; the default's side is not left alone.
+        let o = go_to(&mut s, "film_grain");
+        assert_eq!(shown(&mut s).0, Control::Switch(true));
+        act_on(&mut s, CONFIRM);
+        assert_eq!((s.opts[o].wanted, shown(&mut s).0), (Some(0), Control::Switch(false)));
+        act_on(&mut s, CONFIRM);
+        assert_eq!((s.opts[o].wanted, shown(&mut s).0), (Some(1), Control::Switch(true)));
+        // The reset key goes back to the default, and the switch stays on its side.
+        act_on(&mut s, RESET);
+        assert_eq!((s.opts[o].wanted, shown(&mut s).0), (None, Control::Switch(true)));
+        // The click does as the keys do, from the default as from a value written out.
+        let line = line_of(&s, Item::Opt(o));
+        for want in [Some(0), Some(1), Some(0)] {
+            assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Value(line))));
+            assert_eq!((s.menu.look.choosing, s.opts[o].wanted), (None, want));
+        }
+        // A field of the title's, the title's value known: from its side.
+        let o = go_to(&mut s, "motion_blur");
+        s.opts[o].title = Some(1.0);
+        act_on(&mut s, RIGHT);
+        assert_eq!(s.opts[o].wanted, Some(0), "on by the title, so the first press is off");
+        // The file says so: what a restart reads back is the side, not `default`.
+        let in_file = |s: &State| s.file.entries().find(|e| e.key == "motion_blur").map(|e| e.value.to_owned());
+        assert_eq!(in_file(&s).as_deref(), Some("off"));
+        // Resetting the tab (A on the question) takes every switch of it back to the default.
+        act_on(&mut s, RESET_ALL);
+        assert!(s.menu.look.ask_reset);
+        act_on(&mut s, CONFIRM);
+        assert!(!s.menu.look.ask_reset);
+        assert_eq!(s.opts[o].wanted, None);
+    }
+
+    /// A switch that waits for the next start says so only when its side moves: on and back off
+    /// is where it began, though the file now says `off` rather than `default`.
+    #[test]
+    fn a_switch_turned_back_to_where_it_ran_does_not_wait_for_a_restart() {
+        let mut s = a_state();
+        // Off by default, and read at the next start (the weather fix holds at once).
+        let o = go_to(&mut s, "hdr");
+        s.opts[o].running = s.opts[o].wanted;
+        let waits = |s: &mut State| view(s).foot_note.as_deref() == Some(t("look.pending_restart"));
+        assert!(!waits(&mut s));
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.opts[o].wanted, Some(1));
+        assert!(waits(&mut s), "on, to be read at the next start");
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.opts[o].wanted, Some(0));
+        assert!(!waits(&mut s), "off again: what runs");
+    }
+
+    /// The help beside a switch lists its two sides, the one it stands on marked, and says what
+    /// the default is.
+    #[test]
+    fn the_help_beside_a_switch_names_its_sides_and_its_default() {
+        let mut s = a_state();
+        go_to(&mut s, "film_grain");
+        let v = view(&mut s);
+        assert_eq!(v.options, vec![(t("menu.choice.off").to_owned(), false), (t("menu.choice.on").to_owned(), true)]);
+        let told = format!("\t{}: {}", t("look.default.layer_name"), t("menu.choice.on"));
+        assert!(v.notes.contains(&told), "{:?}", v.notes);
+        // A field of the title's: before its value is read the list, with its three values and the
+        // old line about the default; once read, the switch and the default's side.
+        let o = go_to(&mut s, "motion_blur");
+        let v = view(&mut s);
+        assert_eq!(v.options.len(), 3);
+        assert!(v.notes.contains(&format!("\t{}", t("look.default.title"))), "{:?}", v.notes);
+        s.opts[o].title = Some(0.0);
+        let v = view(&mut s);
+        assert_eq!(v.options.len(), 2);
+        let told = format!("\t{}: {}", t("look.default.title_name"), t("menu.choice.off"));
+        assert!(v.notes.contains(&told), "{:?}", v.notes);
+    }
+
+    /// With the menus' wide stage the title lays the HUD out with them: the HUD placement and
+    /// HUD scale rows are dimmed and say why (switch the ultrawide menus off to use them).
+    #[test]
+    fn the_hud_rows_are_dim_and_say_why_with_the_menus_wide_stage() {
+        let s = a_state();
+        clancy_gpu::hud_layout::set_wide_stage((5160, 2160));
+        for key in ["hud_placement", "hud_scale"] {
+            let opt = s.opts.iter().find(|o| o.def.key == key).expect(key);
+            assert!(unused(&s, opt), "{}", opt.def.key);
+            assert_eq!(super::super::ours_status(opt.def.target), t("status.hud_follows_menus"));
+        }
+    }
+
+    /// The HDR calibration's row: in a run that does not present HDR10 (a test's), Enter or a
+    /// click on it opens nothing and says why, and the row is dimmed.
+    #[test]
+    fn the_hdr_calibration_row_says_why_it_cannot_open() {
+        use card::Hit;
+        let mut s = a_state();
+        let line = line_of(&s, Item::HdrCalibrate);
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Value(line))));
+        assert!(s.menu.look.hdrcal.is_none());
+        let why = s.menu.note.clone().expect("why not");
+        assert!(["look.hdrcal.off.windows", "look.hdrcal.off.layer", "look.hdrcal.off.restart"].iter().any(|k| t(k) == why), "{why}");
+        let v = view(&mut s);
+        assert!(matches!(&v.lines[v.picked], Line::Row { dim: true, .. }));
+        assert_eq!(v.help_title, upper(t("look.hdrcal.label"), v.chinese));
+        assert!(v.notes.first().is_some_and(|n| *n == why), "{:?}", v.notes);
+    }
+
+    /// The card in the languages whose letters are not Latin's or are longer, painted by the
+    /// game's code from the menu's own rows, into `CLANCY_OVERLAY_PREVIEW` (nothing without it).
+    #[test]
+    #[ignore = "writes pictures to look at: CLANCY_OVERLAY_PREVIEW=<folder> cargo test -p clancy-hle f10_card_languages_preview -- --ignored"]
+    fn f10_card_languages_preview() {
+        let Some(dir) = std::env::var_os("CLANCY_OVERLAY_PREVIEW") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("the folder");
+        for lang in ["en", "de", "ru", "pl", "zh-CN"] {
+            clancy_core::i18n::set_language(Some(lang));
+            for (tab, output) in [(0, (1920u32, 1080u32)), (0, (1280, 720)), (4, (1920, 1080))] {
+                let mut s = a_state();
+                s.menu.look.tab = tab;
+                act_on(&mut s, DOWN);
+                act_on(&mut s, DOWN);
+                let v = view(&mut s);
+                let m = card_of(&mut s, v);
+                let hover = Some(card::Hit::Row(m.picked + 2));
+                let png = card::preview_png(&m, output, hover);
+                std::fs::write(dir.join(format!("f10-{lang}-tab{tab}-{}x{}.png", output.0, output.1)), png).expect("written");
+            }
+        }
+        clancy_core::i18n::set_language(None);
+    }
+
+    /// The card's line of each row of the tab is that row, as the list has them.
+    #[test]
+    fn a_line_of_the_card_is_the_row_the_keys_would_pick() {
+        let mut s = a_state();
+        for tab in 0..3 {
+            s.menu.look.tab = tab;
+            let v = view(&mut s);
+            let mut n = 0;
+            for (i, line) in v.lines.iter().enumerate() {
+                match line {
+                    Line::Row { .. } => {
+                        assert_eq!(row_of_line(&s, i), Some(n), "tab {tab} line {i}");
+                        n += 1;
+                    }
+                    Line::Heading(_) => assert_eq!(row_of_line(&s, i), None, "tab {tab} line {i}"),
+                }
+            }
+            assert_eq!(row_of_line(&s, v.lines.len()), None);
+        }
+    }
+
+    /// The mouse picks a row, changes its value by an arrow or from its list, turns the tabs and
+    /// scrolls the list; the keys bring the row picked back in sight.
+    #[test]
+    fn the_mouse_picks_changes_turns_and_scrolls() {
+        use card::Hit;
+        let mut s = a_state();
+        let list = rows(&tabs(&s)[0]);
+        // An option of the first tab with more than two values, and its line.
+        let (row, o) = list
+            .iter()
+            .enumerate()
+            .find_map(|(r, i)| match *i {
+                Item::Opt(o) if s.opts[o].def.choices.len() > 2 => Some((r, o)),
+                _ => None,
+            })
+            .expect("an option with a list");
+        let line = (0..200).find(|&l| row_of_line(&s, l) == Some(row)).expect("its line");
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Row(line))));
+        assert_eq!(s.menu.look.row[0], row);
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Arrow(line, true))));
+        assert_eq!(s.opts[o].wanted, Some(0));
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Arrow(line, false))));
+        assert_eq!(s.opts[o].wanted, None);
+        // The value opens the list; a value of it is taken.
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Value(line))));
+        assert_eq!(s.menu.look.choosing, Some(0));
+        assert!(on_mouse(&mut s, Mouse::Wheel(-120), Some(Hit::Card)));
+        assert_eq!(s.menu.look.choosing, Some(1));
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Choice(2))));
+        assert_eq!((s.menu.look.choosing, s.opts[o].wanted), (None, Some(1)));
+        // A click off the list open closes it and changes nothing.
+        on_mouse(&mut s, Mouse::Click, Some(Hit::Value(line)));
+        assert!(on_mouse(&mut s, Mouse::Click, None));
+        assert_eq!((s.menu.look.choosing, s.opts[o].wanted), (None, Some(1)));
+        // The wheel scrolls the list and lets the row picked go out of sight; a key brings it back.
+        assert!(on_mouse(&mut s, Mouse::Wheel(-240), Some(Hit::Card)));
+        assert!(s.menu.look.card_scroll[0] > 0.0 && !s.menu.look.follow);
+        assert!(!on_mouse(&mut s, Mouse::Wheel(-120), None), "the wheel off the card");
+        act_on(&mut s, DOWN);
+        assert!(s.menu.look.follow);
+        // A tab, the hover, the keys at the foot.
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Tab(2))));
+        assert_eq!(s.menu.look.tab, 2);
+        s.menu.look.pad = true;
+        assert!(!on_mouse(&mut s, Mouse::Move, Some(Hit::Tab(1))), "a move paints nothing (the overlay lights it)");
+        assert!(s.menu.look.pad, "a move keeps the pad's buttons at the foot");
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Button(2))));
+        assert_eq!(s.menu.look.tab, 3);
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Button(0))));
+        assert!(s.menu.look.ask_reset);
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Reset(2))));
+        assert!(!s.menu.look.ask_reset);
+        assert!(!s.menu.look.pad);
+    }
+
     #[test]
     fn scrolling_up_keeps_the_heading_with_its_first_row() {
         let mut lines = vec![row("option", Control::Choice); 24];
@@ -2217,7 +3145,7 @@ pub(super) mod tests {
         assert_eq!(px[(80 * w + 84) as usize], [255; 4]);
     }
 
-    /// A picture of the look in `CLANCY_MENU_SHOT` (a .ppm file), to compare with Darner's.
+    /// A picture of the look in `CLANCY_MENU_SHOT` (a .ppm file), to compare by eye.
     #[test]
     #[ignore = "writes a picture; run with CLANCY_MENU_SHOT"]
     fn look_picture() {

@@ -1,10 +1,19 @@
-//! Diagnostics: switches that change while the title runs, so that one run
+//! Measuring aid, in every build (nothing without the variable): switches
+//! that change while the title runs, so that one run
 //! measures both sides in the same scene. `CLANCY_AB=<seconds>,<switch>[,<switch>..]`:
 //! every so many seconds, at a present, the next phase begins; switch number
 //! n is on in the phases whose number has bit n, so that all combinations
 //! come one after another, again and again. Each phase's frame times are
 //! logged at its end (the frames of its first second left out). A switch
-//! named here does not go by its own variable any more.
+//! named here does not go by its own variable any more. A name nothing reads
+//! is taken too: the phases then differ by nothing, and tell how far apart
+//! two sides are by chance alone.
+//!
+//! Those that take it: `CLANCY_SLOT_VIEWS_SKIP`, `CLANCY_GLOBAL_TABLE_LOCKS`,
+//! `CLANCY_RT_LIVE_PAGES`, `CLANCY_BUFOBJ_PAGES` and `CLANCY_SUBMIT_MERGE` (`crate::perf_flags`), and
+//! `CLANCY_TITLE_SPIN` (`apps/clancy` `title_spin`, through [`switch_bit`] and
+//! [`bits_at`]), `CLANCY_TITLE_FAST_SCAN` and `CLANCY_TITLE_PSO_CACHE`
+//! (`apps/clancy` `title_cpu`, through [`switch_bit`] and [`switch_on`]).
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -34,6 +43,11 @@ pub(crate) fn bits() -> u32 {
     BITS.load(Relaxed)
 }
 
+/// Whether any switch changes in this run.
+pub(crate) fn any() -> bool {
+    asked().is_some()
+}
+
 /// Whether `switch` is on now, if it is one of those that change.
 pub(crate) fn pick(switch: &str) -> Option<bool> {
     bit(switch).map(on)
@@ -47,6 +61,23 @@ pub(crate) fn bit(switch: &str) -> Option<u32> {
 /// Whether the switch of that number is on now.
 pub(crate) fn on(bit: u32) -> bool {
     BITS.load(Relaxed) >> bit & 1 != 0
+}
+
+/// The number of `switch` among those that change in this run, for a
+/// switch outside this crate.
+pub fn switch_bit(switch: &str) -> Option<u32> {
+    bit(switch)
+}
+
+/// Whether the switch of that number ([`switch_bit`]) is on now.
+pub fn switch_on(bit: u32) -> bool {
+    on(bit)
+}
+
+/// Where the switches that are on now are kept, a bit each in a `u32`, for
+/// code put in the title's that reads them itself; it never moves.
+pub fn bits_at() -> usize {
+    BITS.as_ptr() as usize
 }
 
 /// What the run has seen of the phase under way.

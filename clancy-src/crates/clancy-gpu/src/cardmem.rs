@@ -408,10 +408,23 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     small_margin();
-    let asked = ASKED.load(Relaxed);
+    static FIRST: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let named = ASKED.load(Relaxed);
+    let asked = named_now(named, *FIRST.get_or_init(Instant::now), named_for());
+    if asked != named {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!("card memory: the named budget of {} MB is lifted (CLANCY_CARD_BUDGET_FOR)", named >> 20);
+        });
+    }
+    // What the card really holds of ours, where the system counts more (`CLANCY_CARD_RESIDENT`,
+    // read on a thread of its own): the budget goes by the lower of the two.
+    crate::cardheld::start();
+    let held = crate::cardheld::room();
     l.figures = host.video_memory().map(|[system, used, ..]| {
         let named = follow_look(asked, system);
-        Figures { budget: if named == 0 { system } else { system.min(named) }, system, used }
+        let budget = if named == 0 { system } else { system.min(named) };
+        Figures { budget: crate::cardheld::budget_with_room(budget, held), system, used }
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
@@ -462,7 +475,7 @@ fn spare_bytes(figures: Option<Figures>, kept: u64, block: u64) -> u64 {
     (room / 2).clamp(least, SPARE_MOST.max(least))
 }
 
-/// `CLANCY_SPILL_GUARD` (default on; `0` turns it off): on a card of 7 to 17 GiB, a
+/// `CLANCY_SPILL_GUARD` (off; `1` turns it on): on a card of 7 to 17 GiB, a
 /// use past the system's budget for [`SPILL_LOOKS`] looks in a row is said
 /// once, and the layer's empty spare card heaps are let go at the host's
 /// next sweep (`crate::heaps::let_go_empty_card_spares`) instead of after
@@ -471,28 +484,15 @@ fn spare_bytes(figures: Option<Figures>, kept: u64, block: u64) -> u64 {
 /// PC's, a slow frame each time. Read once.
 fn spill_guard_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !matches!(
-            std::env::var("CLANCY_SPILL_GUARD").as_deref().map(str::trim),
-            Ok("0" | "off" | "false" | "no")
-        );
-        tracing::info!(
-            on,
-            looks = SPILL_LOOKS,
-            cooldown = SPILL_COOLDOWN,
-            "card memory: spill guard (CLANCY_SPILL_GUARD; on: drops empty spare card heaps quickly when VRAM exceeds budget)"
-        );
-        on
-    })
+    *ON.get_or_init(|| clancy_core::switch::on("CLANCY_SPILL_GUARD"))
 }
 
 /// The cards the spill guard watches, by dedicated memory.
 const SPILL_CARDS: std::ops::RangeInclusive<u64> = (7 << 30)..=(17 << 30);
-/// Looks in a row past the budget before the guard acts (tightened from 12 to 4
-/// for faster reaction on 8 GB cards, inspired by PengVIn's `residency.rs`).
-const SPILL_LOOKS: u32 = 4;
+/// Looks in a row past the budget before the guard acts.
+const SPILL_LOOKS: u32 = 12;
 /// Looks between two trims while the use stays past the budget.
-const SPILL_COOLDOWN: u32 = 20;
+const SPILL_COOLDOWN: u32 = 30;
 
 /// What the spill guard does at a look ([`SpillGuard::observe`]).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1041,6 +1041,30 @@ pub(crate) fn small_card() -> Option<bool> {
     (memory != 0).then_some(memory < SMALL_CARD)
 }
 
+/// `CLANCY_SMALL_CARD_PACK` (on by default since 2.0, `0` turns it off): on a small card
+/// ([`small_card`]) the host copies' freed ranges are placed again (`CLANCY_SLAB_REUSE`) and
+/// streamed geometry gets its card memory in chunks of 2 MB (`CLANCY_GEOMETRY_CHUNK_MB`), each
+/// only where its own variable is not set. Nothing on a larger card; `Some(false)` with it off,
+/// on any card; `None` while the card is not known (a reader then keeps its own default and
+/// asks again).
+pub(crate) fn small_card_pack() -> Option<bool> {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let on = clancy_core::switch::on_by_default("CLANCY_SMALL_CARD_PACK");
+        tracing::info!(
+            on,
+            "card memory: on a small card, freed copy ranges placed again and geometry in 2 MB chunks (CLANCY_SMALL_CARD_PACK)"
+        );
+        on
+    });
+    pack_for(asked, small_card())
+}
+
+/// [`small_card_pack`] for the switch `asked` and the card's [`small_card`] answer `small`.
+fn pack_for(asked: bool, small: Option<bool>) -> Option<bool> {
+    if asked { small } else { Some(false) }
+}
+
 /// The card's memory as a small card is told by: the card's own (`adapter`), or the launch's
 /// budget (`named`, 0 for none) where it is lower or the card's is not known (0).
 fn card_memory_of(adapter: u64, named: u64) -> u64 {
@@ -1066,6 +1090,35 @@ pub(crate) fn small_card_switch(name: &'static str, cell: &std::sync::OnceLock<b
         tracing::info!(on, small_card = small_card(), "{name}");
         on
     })
+}
+
+/// A switch `name` read as [`clancy_core::switch`] reads one, that unset is on on a small card
+/// ([`small_card`]) and off on a larger one; set, it says it for every card. Settled once the
+/// card is known (`false` before, asked again at the next call).
+pub(crate) fn small_card_default(name: &'static str, cell: &std::sync::OnceLock<bool>) -> bool {
+    if let Some(&on) = cell.get() {
+        return on;
+    }
+    let set = std::env::var_os(name).is_some();
+    let Some(on) = small_default_for(set.then(|| clancy_core::switch::on(name)), small_card()) else {
+        return false;
+    };
+    *cell.get_or_init(|| {
+        tracing::info!(on, set, small_card = small_card(), "{name}");
+        on
+    })
+}
+
+/// [`small_card_default`] for the switch as `set` (`None` unset) and the card's [`small_card`]
+/// answer `small`: `None` while unset and the card is not known.
+fn small_default_for(set: Option<bool>, small: Option<bool>) -> Option<bool> {
+    set.or(small)
+}
+
+/// Whether the streaming pressure thins textures on this card ([`pressure_on`]): the performance
+/// warnings' VRAM card waits for it to have thinned all it can.
+pub(crate) fn pressure_thins() -> bool {
+    pressure_on()
 }
 
 /// Whether the streaming pressure may thin far textures past the card's target: on by default on
@@ -1139,6 +1192,8 @@ pub(crate) fn pressure_tick(frame: u64) {
     // (`crate::pager` "The elastic budget"), outside the pressure's lock.
     if let Some(f) = pressure_figures(figures(), clancy_shader::emit::host_is_amd_now()) {
         crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
+        // The Series S pool's room on a larger card (`crate::pager`), by the system's budget.
+        crate::pager::room_tick(f.budget, f.used, texture_heap_room());
     }
 }
 
@@ -1206,6 +1261,18 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         held_for_lists_peak_by_kind_mb = %held_by_kind_text(&peak_by_kind),
         lists_since_oldest_live = lists_behind(serial, oldest),
         system_budget_mb = mb(f.system),
+        // `CLANCY_CARD_RESIDENT`: ours on the card and counted off it at the last reading, and
+        // the room gone by (none: the system's budget).
+        on_card_mb = crate::cardheld::seen().map(|[on, _]| mb(on)),
+        off_card_mb = crate::cardheld::seen().map(|[_, off]| mb(off)),
+        card_room_mb = crate::cardheld::room().map(mb),
+        // `CLANCY_PLACED_UNMAP_RELEASE`: textures made for placed views, in the table and since
+        // the start left it, waiting for their users, and let go.
+        placed_textures = crate::resource::placed_textures(),
+        placed_unmapped = { let [gone, ..] = crate::resource::placed_released(); gone },
+        placed_waiting = { let [_, waiting, _] = crate::resource::placed_released(); waiting },
+        placed_released = { let [.., released] = crate::resource::placed_released(); released },
+        placed_slots_unmade = crate::resource::placed_slots_unmade(),
         "card memory summary"
     );
 }
@@ -1260,6 +1327,13 @@ pub fn storage_request_done(latency: Duration, ok: bool) {
 /// else the title's own.
 pub fn texture_upgrades_setting(value: u32, asked: bool) {
     UPGRADES.store(u64::from(value) | (u64::from(asked) << 32), Relaxed);
+}
+
+/// The title's texture upgrades a frame ([`texture_upgrades_setting`]); `None`
+/// before the first apply.
+pub(crate) fn texture_upgrades() -> Option<u32> {
+    let v = UPGRADES.load(Relaxed);
+    (v != UPGRADES_UNREAD).then_some(v as u32)
 }
 
 /// One minute of streaming, for its line ([`StreamMinute::text`]).
@@ -1399,8 +1473,14 @@ fn pressure_figures(f: Option<Figures>, amd: bool) -> Option<Figures> {
 /// after, in a player's report). What is placed over the grace is counted against
 /// that line from the reset on, so it holds the use the reset left under the
 /// target. `CLANCY_PLACE_AT_RESET=0` keeps the four fifths throughout.
+///
+/// With `CLANCY_MEM_RECOVER` on (the default), an AMD driver's budget of 0
+/// is no figures here too ([`place_figures`]): read as a card past its budget
+/// it sent every copy made then to the PC's memory; and the copies placed
+/// there for want of room go back once the card is calm (`crate::memrecover`).
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
+    let amd = clancy_shader::emit::host_is_amd_now();
+    let Some(f) = place_figures(figures(), amd, crate::memrecover::on()) else { return true };
     if let Some(at_reset) = after_reset() {
         let (used, limit) = grace_line(f, at_reset);
         let may = reserve_placement(&PLACED_SINCE_RESET, used, limit, bytes);
@@ -1410,6 +1490,60 @@ pub(crate) fn may_place(bytes: u64) -> bool {
         return may;
     }
     reserve_placement(&PLACED_SINCE, f.used, f.budget / 10 * 8, bytes)
+}
+
+/// The figures [`may_place`] goes by: as the streaming pressure's
+/// ([`pressure_figures`]) with `recover` (`CLANCY_MEM_RECOVER`), else as the
+/// system gave them.
+fn place_figures(f: Option<Figures>, amd: bool, recover: bool) -> Option<Figures> {
+    if recover { pressure_figures(f, amd) } else { f }
+}
+
+/// The figures the recovery of copies goes by (`crate::memrecover`): as the
+/// streaming pressure's ([`pressure_figures`]).
+pub(crate) fn recover_figures() -> Option<Figures> {
+    pressure_figures(figures(), clancy_shader::emit::host_is_amd_now())
+}
+
+/// Whether a copy of `bytes` let go now would be made again on the card by
+/// [`may_place`]'s rule (four fifths of the budget, with what was placed
+/// since the look), without counting it: no in a frame reset's grace, with no
+/// figures, or with an AMD driver's budget of 0 (the recovery waits for real
+/// figures).
+pub(crate) fn room_to_place(bytes: u64) -> bool {
+    if after_reset().is_some() {
+        return false;
+    }
+    let Some(f) = recover_figures() else { return false };
+    room_under(f, PLACED_SINCE.load(Relaxed), bytes)
+}
+
+/// Whether `bytes` more, with `placed` since the look, keep the use of `f`
+/// under four fifths of its budget.
+fn room_under(f: Figures, placed: u64, bytes: u64) -> bool {
+    stays_under(f.budget / 10 * 8, [f.used, placed, bytes, 0])
+}
+
+/// `CLANCY_CARD_BUDGET_FOR` (a test of the recovery): a number of seconds
+/// after which the budget the launch named (`--card-budget`, [`ask`]) is
+/// lifted, counted from the first look; the system's holds from then on.
+/// Unset or `0`: the named budget holds the whole run. Read once.
+fn named_for() -> Option<Duration> {
+    static FOR: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *FOR.get_or_init(|| {
+        let secs = std::env::var("CLANCY_CARD_BUDGET_FOR").ok()?.trim().parse::<u64>().ok().filter(|&s| s > 0)?;
+        tracing::info!("card memory: a named card budget is lifted {secs} s after the first look (CLANCY_CARD_BUDGET_FOR)");
+        Some(Duration::from_secs(secs))
+    })
+}
+
+/// The named budget `asked` at a look: 0 (the system's) once
+/// [`named_for`]'s seconds have passed since `first`.
+fn named_now(asked: u64, first: Instant, lift: Option<Duration>) -> u64 {
+    match lift {
+        Some(lift) if asked != 0 && first.elapsed() >= lift => 0,
+        _ => asked,
+    }
 }
 
 /// How long [`may_place`] goes by the use at a frame reset ([`frame_reset`]).
@@ -1772,6 +1906,28 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     #[test]
+    fn a_small_card_default_follows_its_variable_else_the_card() {
+        assert_eq!(small_default_for(Some(true), Some(false)), Some(true));
+        assert_eq!(small_default_for(Some(false), Some(true)), Some(false));
+        assert_eq!(small_default_for(Some(true), None), Some(true));
+        assert_eq!(small_default_for(None, Some(true)), Some(true));
+        assert_eq!(small_default_for(None, Some(false)), Some(false));
+        assert_eq!(small_default_for(None, None), None);
+    }
+
+    #[test]
+    fn small_card_pack_is_off_unless_asked_and_waits_for_the_card() {
+        // Off: off on every card, known or not.
+        for small in [None, Some(true), Some(false)] {
+            assert_eq!(pack_for(false, small), Some(false));
+        }
+        // Asked: only on a small card, and not settled before the card is known.
+        assert_eq!(pack_for(true, Some(true)), Some(true));
+        assert_eq!(pack_for(true, Some(false)), Some(false));
+        assert_eq!(pack_for(true, None), None);
+    }
+
+    #[test]
     fn a_look_is_read_with_its_own_room() {
         let word = AtomicU64::new(NO_FIGURES as u64);
         assert_eq!(read_room(&word), (0, None));
@@ -2081,6 +2237,32 @@ mod placement_budget_tests {
         let real = Figures { budget: 3 << 30, system: 3 << 30, ..zero };
         assert!(pressure_figures(Some(real), true).is_some_and(|f| f.used > f.target()));
         assert!(pressure_figures(None, true).is_none());
+    }
+
+    #[test]
+    fn a_zero_budget_places_copies_on_amd_cards_with_the_recovery_on_only() {
+        let zero = Figures { budget: 0, system: 0, used: 4 << 30 };
+        // On: no figures, so the copy may be on the card.
+        assert!(place_figures(Some(zero), true, true).is_none());
+        // Off, or another card: as the system gave them (no room: the PC's memory).
+        let off = place_figures(Some(zero), true, false).unwrap();
+        assert!(!room_under(off, 0, 1));
+        assert!(place_figures(Some(zero), false, true).is_some());
+        let real = Figures { budget: 10 << 30, system: 10 << 30, used: 7 << 30 };
+        assert!(place_figures(Some(real), true, true).is_some_and(|f| room_under(f, 0, 1 << 30)));
+        assert!(!room_under(real, 1 << 20, 1 << 30));
+        assert!(!room_under(real, 0, u64::MAX));
+    }
+
+    #[test]
+    fn a_named_budget_is_lifted_only_after_its_seconds() {
+        let first = Instant::now();
+        let named = 10 << 30;
+        assert_eq!(named_now(named, first, None), named);
+        assert_eq!(named_now(named, first, Some(Duration::from_secs(3600))), named);
+        assert_eq!(named_now(named, first, Some(Duration::ZERO)), 0);
+        // No named budget: nothing to lift.
+        assert_eq!(named_now(0, first, Some(Duration::ZERO)), 0);
     }
 
     #[test]

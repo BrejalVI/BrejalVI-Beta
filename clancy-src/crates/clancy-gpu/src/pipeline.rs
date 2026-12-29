@@ -1106,13 +1106,18 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
     unsafe { &*this.cast::<Pipeline>() }
 }
 
-/// List method: logs each pipeline's shaders the first time a list binds
-/// it, so a run lists the shaders its frames need first.
+/// List method: a pipeline not made yet is asked for ahead of its draws
+/// ([`make::ask_ahead`], `CLANCY_PIPELINE_ASK_AHEAD`), and each pipeline's
+/// shaders are logged the first time a list binds it, so a run lists the
+/// shaders its frames need first.
 pub(crate) fn bound(this: This) {
     if this.is_null() {
         return;
     }
     let p = pipeline(this);
+    if !p.builder {
+        make::ask_ahead(&p.host);
+    }
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
@@ -1520,12 +1525,17 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
-pub(crate) use blobs::{WindowsIdentity, creation_error, device_lost, set_windows_identity};
+pub(crate) use blobs::{WindowsIdentity, creation_error, device_lost, set_windows_identity, windows_scope};
+pub(crate) use blobs::locate_fault_address as module_offset;
+pub(crate) use make::preload_run;
 mod created;
+mod drivercheck;
+pub(crate) mod first_bind;
 pub(crate) mod host;
 mod known;
 mod make;
 mod manifest;
+pub mod prepare;
 
 /// Whether a start with the variable `name` set otherwise keeps the warm
 /// manifest of the starts before it: true for one that reaches no title
@@ -1555,9 +1565,10 @@ pub(crate) fn removed_while_making() {
 
 /// `dump` prints every thread's stack (`clancy_loader::dump_stacks`); the
 /// stall observer calls it once a run, at its second report of a stall
-/// (`crate::stall`).
-pub fn stacks_at_stall(dump: fn()) {
-    crate::stall::stacks_with(dump);
+/// (`crate::stall`). `sample` keeps them or prints the kept ones
+/// (`clancy_loader::sample_stacks`), for a long frame.
+pub fn stacks_at_stall(dump: fn(), sample: fn(Option<String>)) {
+    crate::stall::stacks_with(dump, sample);
 }
 
 /// The title's threads' time at pipelines being made (us) and the host
@@ -1567,7 +1578,16 @@ pub(crate) fn waited_and_made() -> (u64, u64) {
 }
 
 pub use make::configure_graphics_pipeline_residency;
-pub(crate) use make::{CardWaitFeed, SystemCommit, card_stall_feeds_until, card_wait_feeds, total_ram_gib, world_phases_built};
+pub(crate) use make::{
+    CardWaitFeed, SystemCommit, card_stall_feeds_until, card_wait_feeds, shader_threads_limit, total_ram_gib,
+    worker_load, world_phases_built,
+};
+
+/// The folder compiled pipelines are kept in, if any (the performance warnings look at its
+/// drive's free space).
+pub(crate) fn pipeline_cache_dir() -> Option<&'static std::path::PathBuf> {
+    blobs::dir()
+}
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.

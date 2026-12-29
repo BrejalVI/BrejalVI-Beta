@@ -50,6 +50,11 @@
 //! and out of the loading screen) a present can come out of order, and
 //! vkd3d-proton then leaves it without a number.
 //!
+//! While Intel's XeSS frame generation presents, its latency library (XeLL) needs the same things, the
+//! same way, on any card: a wait before the input is read and the same six markers, by the number the
+//! frame is presented under. It is given them here in the driver's place ([`To::Xell`],
+//! `crate::xefg`), and Reflex is off: only one of the two may hold the title.
+//!
 //! The mode is asked for ([`set`]: off, on, or on with boost, which also
 //! holds the card at its highest clock whatever the load) by the layer's
 //! settings, at the start and from its menu while the title runs. What is
@@ -153,6 +158,9 @@ pub fn set(mode: Mode) {
 
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
+    if crate::xefg::carries() {
+        return clancy_core::i18n::text("status.reflex_xell").to_owned();
+    }
     let wanted = wanted_now();
     if GIVEN.load(Relaxed) != wanted {
         return clancy_core::i18n::text("status.reflex_next_frame").to_owned();
@@ -172,6 +180,82 @@ const SLEEP_GUARD_LONG_US: u64 = 250_000;
 const SLEEP_GUARD_LIMIT: u32 = 3;
 static LONG_SLEEP_STREAK: AtomicU32 = AtomicU32::new(0);
 static SLEEP_GUARD_TRIPPED: AtomicBool = AtomicBool::new(false);
+
+/// What a row of long sleeps before the game tick does (`CLANCY_REFLEX_SLEEP_GUARD`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuardMode {
+    /// Unset or on: [`RETRY_LIMIT`] long sleeps in a row and the sleeps alone are given up; the
+    /// low latency mode and the markers go on (frame generation keeps the Reflex it needs), and
+    /// the sleeps get a new chance when the mode asked for or frame generation changes
+    /// ([`SleepGuard`]).
+    Retry,
+    /// `session`: [`SLEEP_GUARD_LIMIT`] long sleeps in a row turn the low latency mode off for the
+    /// rest of the session (but under Streamline frame generation), as before.
+    Session,
+    /// `0`: no guard.
+    Off,
+}
+
+/// [`GuardMode`] from the variable's value.
+fn parse_guard(value: Option<&std::ffi::OsStr>) -> GuardMode {
+    match clancy_core::switch::word_in(
+        "CLANCY_REFLEX_SLEEP_GUARD",
+        value,
+        &["0", "off", "false", "no", "1", "on", "true", "yes", "session"],
+    ) {
+        Some(w) if ["0", "off", "false", "no"].iter().any(|off| off.eq_ignore_ascii_case(w)) => GuardMode::Off,
+        Some("session") => GuardMode::Session,
+        _ => GuardMode::Retry,
+    }
+}
+
+fn guard_mode() -> GuardMode {
+    static MODE: OnceLock<GuardMode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_guard(std::env::var_os("CLANCY_REFLEX_SLEEP_GUARD").as_deref()))
+}
+
+/// [`GuardMode::Retry`]: so many sleeps over [`SLEEP_GUARD_LONG_US`] in a row and the driver is
+/// taken to hang the update thread. One alone, or a few with others between them, also comes of a
+/// loading screen or of the window being moved.
+const RETRY_LIMIT: u32 = 5;
+
+/// [`GuardMode::Retry`]'s state: where the driver's sleep holds the title's update thread for long
+/// again and again, the game is better off without it. (A sleep that never returns cannot be
+/// helped here: its thread is in the driver.)
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SleepGuard {
+    /// Long sleeps since the last that was not.
+    long: u32,
+    /// No sleeps any more, until [`Self::chance`] changes.
+    given_up: bool,
+    /// The mode asked for and whether frame generation is asked for, when the sleeps were last
+    /// asked for: a change of either is a new chance (frame generation's pacing sleeps for reasons
+    /// of its own).
+    chance: Option<(u8, bool)>,
+}
+
+impl SleepGuard {
+    /// A sleep of `us` microseconds is over: whether it is the one that has the sleeps given up.
+    fn slept(&mut self, us: u64) -> bool {
+        self.long = if us > SLEEP_GUARD_LONG_US { self.long + 1 } else { 0 };
+        let give_up = !self.given_up && self.long >= RETRY_LIMIT;
+        self.given_up |= give_up;
+        give_up
+    }
+
+    /// Whether the driver may sleep now, with the mode asked for and frame generation as `chance`.
+    fn may_sleep(&mut self, chance: (u8, bool)) -> bool {
+        if self.chance != Some(chance) {
+            *self = Self { chance: Some(chance), ..Self::default() };
+        }
+        !self.given_up
+    }
+}
+
+fn sleep_guard() -> std::sync::MutexGuard<'static, SleepGuard> {
+    static GUARD: Mutex<SleepGuard> = Mutex::new(SleepGuard { long: 0, given_up: false, chance: None });
+    GUARD.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn sleep_guard_step(streak: u32, us: u64) -> (u32, bool) {
     if us > SLEEP_GUARD_LONG_US {
@@ -208,11 +292,44 @@ fn effective_mode(
 /// The mode asked for; at least on while NVIDIA frame generation (Streamline
 /// or direct NGX DLSS-G) generates frames, which needs Reflex.
 fn wanted_now() -> u8 {
+    if crate::xefg::carries() {
+        return Mode::Off as u8;
+    }
     let is_nvidia = crate::host::host().is_some_and(|h| h.reports_nvidia());
     let streamline_fg = crate::slfg::live() && crate::dlssfg::asked_count() != 0;
     let ngx_fg = is_nvidia && crate::dlssfg::ngx_fg_active();
     let guard_tripped = SLEEP_GUARD_TRIPPED.load(Relaxed);
     effective_mode(WANTED.load(Relaxed), is_nvidia, streamline_fg, ngx_fg, guard_tripped)
+}
+
+/// What is given the wait and the markers.
+#[derive(Clone, Copy)]
+enum To {
+    Driver(&'static Api),
+    /// Intel's XeLL (`crate::xefg`), or its count of the time to the present alone.
+    Xell,
+}
+
+fn to() -> Option<To> {
+    if !crate::xefg::carries() {
+        return api().map(To::Driver);
+    }
+    // On from before Intel's swap chain was made: off now.
+    if ACTIVE.load(Relaxed) {
+        give(Mode::Off as u8);
+    }
+    Some(To::Xell)
+}
+
+/// `frame` begins with no tick of its own, or with one from before XeLL was there: XeLL has its wait and an empty
+/// simulation all the same, or it would not know the number.
+fn begin_late(to: To, frame: u64) {
+    if matches!(to, To::Xell) && !crate::xefg::has_begun(frame) {
+        crate::xefg::sleep_before(frame);
+        crate::xefg::begins(frame, false);
+        mark(to, frame, Kind::SimulationStart);
+        mark(to, frame, Kind::SimulationEnd);
+    }
 }
 
 fn api() -> Option<&'static Api> {
@@ -405,7 +522,11 @@ pub fn handle_window_message(message: u32) -> bool {
     }
 }
 
-fn mark(api: &Api, frame: u64, kind: Kind) {
+fn mark(to: To, frame: u64, kind: Kind) {
+    let api = match to {
+        To::Driver(api) => api,
+        To::Xell => return crate::xefg::marker(frame, kind as u32),
+    };
     if api.streamline {
         if crate::slfg::pcl_marker(frame, kind as u32) != 0 {
             REFUSED.fetch_add(1, Relaxed);
@@ -446,43 +567,101 @@ fn sleep_enabled() -> bool {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
-    let Some(api) = api() else { return };
+    let Some(to) = to() else { return };
     let frame = number();
-    if sleep_enabled() && !SLEEP_GUARD_TRIPPED.load(Relaxed) {
-        let _zone = clancy_tracy::zone!("Reflex: the driver's sleep before the game tick");
-        let before = Instant::now();
-        let refused = if api.streamline {
-            crate::slfg::reflex_sleep(frame) != 0
-        } else {
-            // SAFETY: the host device.
-            unsafe { (api.sleep)(api.device as *mut c_void) != 0 }
-        };
-        if refused {
-            REFUSED.fetch_add(1, Relaxed);
-        }
-        let us = before.elapsed().as_micros() as u64;
-        slept(us);
-        let prev = LONG_SLEEP_STREAK.load(Relaxed);
-        let (next, trip) = sleep_guard_step(prev, us);
-        LONG_SLEEP_STREAK.store(next, Relaxed);
-        if trip && !SLEEP_GUARD_TRIPPED.swap(true, Relaxed) {
-            tracing::warn!(
-                streak = next,
-                last_ms = us / 1000,
-                streamline_fg = crate::slfg::live(),
-                "Reflex: pre-tick sleep exceeded 250 ms 3 times in a row; disabling Reflex sleep for this session"
-            );
+    match to {
+        To::Driver(api) => driver_sleep(api, frame),
+        To::Xell => {
+            let _zone = clancy_tracy::zone!("XeLL's wait before the game tick");
+            if let Some(us) = crate::xefg::sleep_before(frame) {
+                slept(us);
+                // Ticks with no present between them (the window in the background, Alt+Tab) are not XeLL's fault.
+                let presented = crate::xefg::presented_since_tick();
+                if xell_too_long(presented, us) {
+                    let back = crate::xefg::untick();
+                    tracing::warn!(
+                        last_ms = us / 1000,
+                        back_after = back,
+                        "XeLL: its wait before the game tick was over 250 ms 3 times in a row with frames presented; it waits at the present until that many presents have come"
+                    );
+                }
+            }
+            crate::xefg::begins(frame, true);
         }
     }
     TICK.store(frame, Relaxed);
-    mark(api, frame, Kind::SimulationStart);
-    ping(api, frame);
+    mark(to, frame, Kind::SimulationStart);
+    ping(to, frame);
+}
+
+/// [`too_long`] for XeLL's wait: a wait after a tick with no present since the one before leaves the count as it is.
+fn xell_too_long(presented: bool, us: u64) -> bool {
+    presented && too_long(us)
+}
+
+/// The next frames are numbered past `n` (frames numbered by `crate::xefg` itself while XeLL waited at the present).
+pub(crate) fn number_past(n: u64) {
+    LAST.fetch_max(n, Relaxed);
+}
+
+/// Counts a wait of `us` microseconds for the sleep guard: whether it is the one that trips it.
+fn too_long(us: u64) -> bool {
+    let (next, trip) = sleep_guard_step(LONG_SLEEP_STREAK.load(Relaxed), us);
+    LONG_SLEEP_STREAK.store(if trip { 0 } else { next }, Relaxed);
+    trip
+}
+
+/// The driver's sleep before `frame`, unless it is turned off.
+fn driver_sleep(api: &Api, frame: u64) {
+    if !sleep_enabled() || SLEEP_GUARD_TRIPPED.load(Relaxed) {
+        return;
+    }
+    let guard = guard_mode();
+    if guard == GuardMode::Retry
+        && !sleep_guard().may_sleep((WANTED.load(Relaxed), crate::dlssfg::asked_count() != 0))
+    {
+        return;
+    }
+    let _zone = clancy_tracy::zone!("Reflex: the driver's sleep before the game tick");
+    let before = Instant::now();
+    let refused = if api.streamline {
+        crate::slfg::reflex_sleep(frame) != 0
+    } else {
+        // SAFETY: the host device.
+        unsafe { (api.sleep)(api.device as *mut c_void) != 0 }
+    };
+    if refused {
+        REFUSED.fetch_add(1, Relaxed);
+    }
+    let us = before.elapsed().as_micros() as u64;
+    slept(us);
+    if guard == GuardMode::Retry {
+        if sleep_guard().slept(us) {
+            tracing::warn!(
+                streak = RETRY_LIMIT,
+                last_ms = us / 1000,
+                through_streamline = api.streamline,
+                "Reflex: the driver held the update thread over 250 ms 5 times in a row before the game tick; no more \
+                 sleeps until the mode or frame generation changes; the low latency mode and the markers go on \
+                 (CLANCY_REFLEX_SLEEP_GUARD)"
+            );
+        }
+        return;
+    }
+    if guard == GuardMode::Session && too_long(us) && !SLEEP_GUARD_TRIPPED.swap(true, Relaxed) {
+        tracing::warn!(
+            streak = SLEEP_GUARD_LIMIT,
+            last_ms = us / 1000,
+            streamline_fg = crate::slfg::live(),
+            "Reflex: pre-tick sleep exceeded 250 ms 3 times in a row; disabling Reflex sleep for this session"
+        );
+    }
 }
 
 /// Marks a latched `PC_Latency_Stats_Ping` on `frame`, once.
-fn ping(api: &Api, frame: u64) {
-    if PENDING_PING.swap(false, AcqRel) {
-        mark(api, frame, Kind::PcLatencyPing);
+fn ping(to: To, frame: u64) {
+    if matches!(to, To::Driver(_)) && PENDING_PING.swap(false, AcqRel) {
+        mark(to, frame, Kind::PcLatencyPing);
         PINGS.fetch_add(1, Relaxed);
     }
 }
@@ -498,9 +677,9 @@ fn slept(us: u64) {
 pub fn tick_end() {
     let frame = TICK.swap(0, Relaxed);
     if frame != 0
-        && let Some(api) = api()
+        && let Some(to) = to()
     {
-        mark(api, frame, Kind::SimulationEnd);
+        mark(to, frame, Kind::SimulationEnd);
     }
 }
 
@@ -524,7 +703,7 @@ pub fn frame_posted(token: u64) {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
         return;
     }
-    if !ACTIVE.load(Relaxed) {
+    if !ACTIVE.load(Relaxed) && !crate::xefg::carries() {
         return;
     }
     let frame = if built != 0 { (built, true) } else { (number(), false) };
@@ -539,21 +718,22 @@ pub fn frame_posted(token: u64) {
 /// The title's submit thread begins a frame at the origin event: the oldest
 /// posted one, or with none posted one of its own.
 pub(crate) fn submit_begin() {
-    let Some(api) = api() else { return };
+    let Some(to) = to() else { return };
     let frame = {
         let mut submitting = submitting();
         let frame = submitting.posted.pop_front().unwrap_or_else(|| (number(), false));
         submitting.current = Some(frame);
         frame.0
     };
-    mark(api, frame, Kind::SubmitStart);
+    begin_late(to, frame);
+    mark(to, frame, Kind::SubmitStart);
 }
 
 /// Per-present marker state separating submission end (`SubmitEnd`) from the
 /// swap chain call (`PresentStart` / `PresentEnd`).
 ///
 /// Inactive (`frame == 0`) whenever the host is non-NVIDIA or Reflex is off,
-/// keeping non-NVIDIA present paths untouched.
+/// keeping non-NVIDIA present paths untouched, unless XeLL takes the markers.
 pub(crate) struct Present {
     frame: u64,
     submit_ended: bool,
@@ -618,39 +798,39 @@ impl Present {
 
     pub(crate) fn submit_end(&mut self) {
         if let Some(kind) = self.mark_submit_end()
-            && let Some(api) = api()
+            && let Some(to) = to()
         {
-            mark(api, self.frame, kind);
+            mark(to, self.frame, kind);
         }
     }
 
     pub(crate) fn swap_start(&mut self) {
         let (kinds, len) = self.mark_swap_start();
         if len != 0
-            && let Some(api) = api()
+            && let Some(to) = to()
         {
             for kind in kinds[..len].iter().flatten() {
                 if *kind == Kind::PresentStart {
-                    ping(api, self.frame);
+                    ping(to, self.frame);
                 }
-                mark(api, self.frame, *kind);
+                mark(to, self.frame, *kind);
             }
         }
     }
 
     pub(crate) fn swap_end(&mut self) {
         if let Some(kind) = self.mark_swap_end()
-            && let Some(api) = api()
+            && let Some(to) = to()
         {
-            mark(api, self.frame, kind);
+            mark(to, self.frame, kind);
         }
     }
 
     pub(crate) fn finish(mut self) {
         if let Some(kind) = self.finish_markers()
-            && let Some(api) = api()
+            && let Some(to) = to()
         {
-            mark(api, self.frame, kind);
+            mark(to, self.frame, kind);
         }
     }
 }
@@ -659,15 +839,17 @@ impl Present {
 /// [`crate::slfg::before_present`] sees [`presenting`], while deferring
 /// `SubmitEnd` until copy submission and `PresentStart`/`PresentEnd` around
 /// `swap_chain.Present`. Returns [`Present::inactive`] on non-NVIDIA hosts
-/// or when Reflex is off.
+/// or when Reflex is off, unless XeLL takes the markers.
 pub(crate) fn present_begin() -> Present {
-    if !crate::host::host().is_some_and(|h| h.reports_nvidia()) {
+    if !crate::xefg::carries() && !crate::host::host().is_some_and(|h| h.reports_nvidia()) {
         return Present::inactive();
     }
-    if api().is_none() {
-        return Present::inactive();
-    }
+    let Some(to) = to() else { return Present::inactive() };
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
+    if matches!(to, To::Xell) && !crate::xefg::has_begun(frame) {
+        begin_late(to, frame);
+        mark(to, frame, Kind::SubmitStart);
+    }
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
     PRESENTING.store(frame, Relaxed);
     Present {
@@ -679,11 +861,11 @@ pub(crate) fn present_begin() -> Present {
 }
 
 /// The number of the frame being presented (0: none, Reflex inactive), for
-/// Streamline's tags of it (`crate::slfg`).
+/// Streamline's tags of it (`crate::slfg`) and XeSS's (`crate::xefg`).
 static PRESENTING: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn presenting() -> u64 {
-    if ACTIVE.load(Relaxed) { PRESENTING.load(Relaxed) } else { 0 }
+    if ACTIVE.load(Relaxed) || crate::xefg::carries() { PRESENTING.load(Relaxed) } else { 0 }
 }
 
 /// The log's lines of what was counted since the last, while the mode is
@@ -696,6 +878,19 @@ pub(crate) fn line() {
     let sleeps = SLEEPS.swap(0, Relaxed);
     let slept = SLEPT_US.swap(0, Relaxed);
     let longest = LONGEST_US.swap(0, Relaxed);
+    if crate::xefg::carries() {
+        if sleeps != 0 {
+            tracing::info!(
+                "  XeLL: {} waits before a game tick since the last line, {:.1} ms on average, the longest {:.1} ms; presents with a tick's frame number {}, with one of their own {}",
+                sleeps,
+                slept as f64 / 1e3 / sleeps as f64,
+                longest as f64 / 1e3,
+                OF_A_TICK.swap(0, Relaxed),
+                OF_THEIR_OWN.swap(0, Relaxed),
+            );
+        }
+        return;
+    }
     if !ACTIVE.load(Relaxed) {
         return;
     }
@@ -757,7 +952,73 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, Mode, Present, SLEEP_GUARD_LONG_US, effective_mode, parse_sleep_enabled, sleep_guard_step};
+    use super::{
+        GuardMode, Kind, Mode, Present, RETRY_LIMIT, SLEEP_GUARD_LONG_US, SleepGuard, effective_mode, parse_guard,
+        parse_sleep_enabled, sleep_guard_step,
+    };
+
+    #[test]
+    fn the_sleep_guard_retries_by_default_or_as_asked() {
+        let at = |v: &str| parse_guard(Some(std::ffi::OsStr::new(v)));
+        assert_eq!(parse_guard(None), GuardMode::Retry);
+        for retry in ["", "1", "on", " YES ", "what"] {
+            assert_eq!(at(retry), GuardMode::Retry, "{retry:?}");
+        }
+        assert_eq!(at("session"), GuardMode::Session);
+        for off in ["0", " off ", "FALSE", "no"] {
+            assert_eq!(at(off), GuardMode::Off, "{off:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_sleep_that_hangs_again_and_again_is_given_up() {
+        let mut guard = SleepGuard::default();
+        // Pacing, also of generated frames and at a low frame rate, for an hour and more.
+        for i in 0..500_000u64 {
+            assert!(!guard.slept(i % (SLEEP_GUARD_LONG_US + 1)));
+        }
+        assert_eq!(guard, SleepGuard::default());
+        // Single long ones, and rows one short of it.
+        for _ in 0..100 {
+            for _ in 1..RETRY_LIMIT {
+                assert!(!guard.slept(2_000_000));
+            }
+            assert!(!guard.slept(SLEEP_GUARD_LONG_US), "the limit itself is not over it");
+            assert!(!guard.given_up);
+        }
+        // A row of them: given up, and said once.
+        let said: Vec<bool> = (0..RETRY_LIMIT + 2).map(|_| guard.slept(SLEEP_GUARD_LONG_US + 1_000)).collect();
+        assert_eq!(said.iter().position(|&s| s), Some(RETRY_LIMIT as usize - 1));
+        assert_eq!(said.iter().filter(|&&s| s).count(), 1);
+        assert!(guard.given_up);
+        // A short one after it changes nothing.
+        assert!(!guard.slept(0) && guard.given_up);
+    }
+
+    #[test]
+    fn a_change_of_the_mode_or_of_frame_generation_is_a_new_chance() {
+        let (on, boost) = (Mode::On as u8, Mode::Boost as u8);
+        let mut guard = SleepGuard::default();
+        let hang = |guard: &mut SleepGuard, chance| {
+            for _ in 0..RETRY_LIMIT {
+                assert!(guard.may_sleep(chance));
+                guard.slept(1_000_000);
+            }
+            assert!(!guard.may_sleep(chance) && !guard.may_sleep(chance), "for as long as nothing changes");
+        };
+        hang(&mut guard, (on, false));
+        assert!(guard.may_sleep((boost, false)), "another mode");
+        hang(&mut guard, (boost, false));
+        assert!(guard.may_sleep((boost, true)), "frame generation on");
+        hang(&mut guard, (boost, true));
+        assert!(guard.may_sleep((boost, false)), "and off again");
+        // The row of long ones begins anew with it.
+        for _ in 1..RETRY_LIMIT {
+            assert!(!guard.slept(1_000_000));
+        }
+        assert!(guard.may_sleep((boost, false)));
+        assert!(guard.slept(1_000_000) && guard.given_up, "the fifth in a row");
+    }
 
     #[test]
     fn reflex_sleep_defaults_on_and_honors_disable_values() {
@@ -842,6 +1103,99 @@ mod tests {
         };
         assert_eq!(early.finish_markers(), Some(Kind::SubmitEnd));
         assert_eq!(early.finish_markers(), None);
+    }
+
+    /// Two frames on their way at once, as in the title: the second's tick runs while the first is submitted and
+    /// presented. XeLL gets for each number its wait first, then the six markers in order, and the present is made
+    /// under the number of its own tick.
+    #[test]
+    fn xell_gets_its_wait_and_markers_where_the_frame_is() {
+        use super::{frame_built, frame_posted, present_begin, presenting, submit_begin, tick_begin, tick_end};
+        let xell = crate::xefg::testing::Taking::new();
+        let present = || {
+            let mut p = present_begin();
+            assert!(p.is_active());
+            let id = presenting() as u32;
+            p.submit_end();
+            p.swap_start();
+            p.swap_end();
+            p.finish();
+            id
+        };
+        let first = || -> u32 { xell.taken()[0].0 };
+
+        // Frame a: its tick alone.
+        tick_begin();
+        frame_built();
+        let taken = xell.taken();
+        let a = taken[0].0;
+        assert_eq!(taken, [(a, None), (a, Some(0))]);
+        tick_end();
+        assert_eq!(xell.taken(), [(a, Some(1))]);
+        // The render thread takes a; b's tick begins before a is submitted.
+        frame_posted(0);
+        tick_begin();
+        frame_built();
+        let b = first();
+        assert!(b > a);
+        submit_begin();
+        assert_eq!(xell.taken(), [(a, Some(2))]);
+        tick_end();
+        frame_posted(0);
+        assert_eq!(xell.taken(), [(b, Some(1))]);
+        assert_eq!(present(), a);
+        assert_eq!(xell.taken(), [(a, Some(3)), (a, Some(4)), (a, Some(5))]);
+        submit_begin();
+        assert_eq!(present(), b);
+        assert_eq!(xell.taken(), [2, 3, 4, 5].map(|k| (b, Some(k))));
+
+        // A frame no tick built (a loading screen): the wait and an empty simulation where it is submitted.
+        frame_posted(0);
+        submit_begin();
+        let c = present();
+        assert!(c > b);
+        let all = [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)];
+        assert_eq!(xell.taken(), all.map(|k| (c, k)));
+        // And one presented again with no submission.
+        let d = present();
+        assert!(d > c);
+        assert_eq!(xell.taken(), all.map(|k| (d, k)));
+
+        // Given up on: nothing more goes to XeLL here, and the frames are still told apart.
+        let back = crate::xefg::untick();
+        tick_begin();
+        tick_end();
+        let e = present();
+        assert!(e > d);
+        assert_eq!(xell.taken(), []);
+        // Until the presents have come back for a while: then XeLL waits at the tick again, its numbers past ours.
+        for _ in 2..back {
+            present();
+        }
+        xell.taken();
+        assert!(!crate::xefg::ticked());
+        present();
+        assert!(crate::xefg::ticked());
+        xell.taken();
+        tick_begin();
+        let taken = xell.taken();
+        assert!(taken[0].0 > e && taken[0].1.is_none(), "{taken:?}");
+    }
+
+    /// Ticks with no present between them (Alt+Tab) never give up on XeLL's wait at the tick; three long ones with
+    /// presents do.
+    #[test]
+    fn long_waits_without_presents_are_not_counted() {
+        use super::{LONG_SLEEP_STREAK, xell_too_long};
+        LONG_SLEEP_STREAK.store(0, super::Relaxed);
+        for _ in 0..10 {
+            assert!(!xell_too_long(false, 900_000));
+        }
+        assert!(!xell_too_long(true, 900_000));
+        assert!(!xell_too_long(false, 900_000));
+        assert!(!xell_too_long(true, 900_000));
+        assert!(xell_too_long(true, 900_000));
+        assert!(!xell_too_long(true, 1_000));
     }
 
     #[test]

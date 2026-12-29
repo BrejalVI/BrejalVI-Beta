@@ -123,6 +123,10 @@ fn newest_in(text: &str, build: &str) -> Option<Crash> {
             if let Some(read) = entry.iter().find_map(|l| l.trim().strip_prefix("the read that failed: ")) {
                 what.push_str(&format!(" ({read})"));
             }
+            // Windows had no memory left to promise (the native engine's report says it on a line of its own).
+            if !what.contains("commit limit was reached") && entry.iter().any(|l| l.contains("the PC's commit limit was reached")) {
+                what.push_str(" (the PC's commit limit was reached)");
+            }
             let field = |name: &str| {
                 fields.split(',').find_map(|f| f.trim().strip_prefix(name)).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
             };
@@ -214,6 +218,21 @@ pub struct LogVersions {
     pub fsr: Option<String>,
     pub fsr_frame_generation: Option<String>,
     pub xess_frame_generation: Option<String>,
+    /// The multiplier Intel's was last said to run at, which may be under the one asked for (turned
+    /// off from the menu, the log does not say).
+    pub xess_multiplier: Option<String>,
+    /// Intel's upscaler, where the run asked for it.
+    pub xess: Option<XessSeen>,
+}
+
+/// What a run's `play.log` says of Intel's upscaler.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum XessSeen {
+    /// A context made (`XeSS: a context made`): the render and output sizes.
+    Ran { version: Option<String>, render: String, output: String },
+    /// Not run, and why (`Intel XeSS refused this card or driver (code ...)`, or its library not
+    /// loaded): the game upscaled with another.
+    Not(String),
 }
 
 /// The value of the field `name` (`name="x"` or `name=x`) in a log line; none for `?` and `none`.
@@ -244,11 +263,63 @@ fn plain(line: &str) -> String {
     out
 }
 
-/// [`LogVersions`] from a `play.log`'s text.
+/// Why Intel's upscaler did not run, from a log line `XeSS: <why>; <what upscales instead>` (its
+/// second part names another upscaler: "the title's upscaler goes to another", "the card's maker's
+/// upscaler answers ..."); not from a line of a call that failed in a run that goes on.
+fn xess_not_run(line: &str) -> Option<String> {
+    let rest = &line[line.find("XeSS: ")? + 6..];
+    let (why, then) = rest.split_once("; ")?;
+    let why = why.trim();
+    (then.contains("upscaler") && !why.starts_with("a call failed") && !why.starts_with("a context made") && !why.is_empty()).then(|| why.to_owned())
+}
+
+/// `[1704, 960]` in a line of the native engine's as `1704x960`, and what is behind it.
+fn size_of(text: &str) -> Option<(String, &str)> {
+    let (size, rest) = text.trim_start().strip_prefix('[')?.split_once(']')?;
+    let (w, h) = size.split_once(", ")?;
+    Some((format!("{}x{}", w.parse::<u32>().ok()?, h.parse::<u32>().ok()?), rest))
+}
+
+/// What a line of the native engine's log (`logs\native.log`) says of the same; whether it was one of those.
+fn native_versions(line: &str, found: &mut LogVersions) -> bool {
+    // (`marks 0x29: 4.1.2`, with more behind a comma.)
+    let version = |rest: &str| {
+        let v = rest.split_once("marks 0x")?.1.split_once(": ")?.1.split(',').next()?.trim();
+        v.starts_with(|c: char| c.is_ascii_digit()).then(|| v.to_owned())
+    };
+    if let Some((_, rest)) = line.split_once(" FSR: made for at most ") {
+        found.fsr = version(rest).or(found.fsr.take());
+    } else if let Some((_, rest)) = line.split_once(" frame generation: FSR's is made for ") {
+        found.fsr_frame_generation = version(rest).or(found.fsr_frame_generation.take());
+    } else if let Some((_, rest)) = line.split_once(" frame generation: XeSS ")
+        && let Some((v, _)) = rest.split_once(", with XeLL ")
+    {
+        found.xess_frame_generation = Some(v.to_owned());
+    } else if let Some((_, rest)) = line.split_once(" frame generation: the first pictures by XeSS: ") {
+        let made = rest.split_whitespace().next().and_then(|n| n.parse::<u32>().ok());
+        found.xess_multiplier = made.map(|n| (n + 1).to_string()).or(found.xess_multiplier.take());
+    } else if let Some((_, rest)) = line.split_once(" XeSS: made for ")
+        && let Some((render, rest)) = size_of(rest)
+        && let Some((output, rest)) = rest.strip_prefix(" to ").and_then(size_of)
+    {
+        let version = rest.rsplit_once(": XeSS ").map(|(_, v)| v.trim().to_owned());
+        found.xess = Some(XessSeen::Ran { version, render, output });
+    } else if let Some((_, why)) = line.split_once(" XeSS: not to be had: ") {
+        found.xess = Some(XessSeen::Not(why.trim().to_owned()));
+    } else {
+        return false;
+    }
+    true
+}
+
+/// [`LogVersions`] from the text of a `play.log`, or of the native engine's log.
 pub fn log_versions(log: &str) -> LogVersions {
     let mut found = LogVersions::default();
     for line in log.lines() {
-        if !(line.contains("upscaler context made") || line.contains("frame generation")) {
+        if (line.contains("clancy_native") || line.contains("FSR: made for")) && native_versions(&plain(line), &mut found) {
+            continue;
+        }
+        if !(line.contains("upscaler context made") || line.contains("frame generation") || line.contains("XeSS: ")) {
             continue;
         }
         let line = plain(line);
@@ -258,17 +329,34 @@ pub fn log_versions(log: &str) -> LogVersions {
             found.fsr_frame_generation = field(&line, "version").or(found.fsr_frame_generation);
         } else if line.contains("XeSS frame generation: its swap chain presents") {
             found.xess_frame_generation = field(&line, "version").or(found.xess_frame_generation);
+            found.xess_multiplier = field(&line, "multiplier").or(found.xess_multiplier);
+        } else if line.contains("XeSS frame generation: another multiplier from the menu") {
+            found.xess_multiplier = field(&line, "multiplier").or(found.xess_multiplier);
+        } else if line.contains("XeSS: a context made")
+            && let (Some(render), Some(output)) = (field(&line, "render"), field(&line, "output"))
+        {
+            found.xess = Some(XessSeen::Ran { version: field(&line, "version"), render, output });
+        } else if let Some(why) = xess_not_run(&line) {
+            found.xess = Some(XessSeen::Not(why));
         }
     }
     found
 }
 
-/// The start of the last game's `play.log` (a log of tens of MB is not read whole: the lines of
+/// The last game's log: the native engine's, or `play.log`, whichever was written last.
+pub fn last_log(layer: &Layer) -> std::path::PathBuf {
+    let logs = layer.home.join("logs");
+    let [play, native] = ["play.log", crate::engine::LOG].map(|name| logs.join(name));
+    let when = |log: &Path| std::fs::metadata(log).and_then(|m| m.modified()).ok();
+    if when(&native) > when(&play) { native } else { play }
+}
+
+/// The start of the last game's log, [`last_log`] (a log of tens of MB is not read whole: the lines of
 /// versions come when the upscaler and the frame generation are made).
 pub fn play_log(layer: &Layer) -> String {
     use std::io::Read;
     const MOST: u64 = 24 << 20;
-    let Ok(file) = std::fs::File::open(layer.home.join("logs").join("play.log")) else { return String::new() };
+    let Ok(file) = std::fs::File::open(last_log(layer)) else { return String::new() };
     let mut bytes = Vec::new();
     let _ = file.take(MOST).read_to_end(&mut bytes);
     String::from_utf8_lossy(&bytes).into_owned()
@@ -302,12 +390,13 @@ pub fn report_url(crash: &Crash, gpu: &str, vram_gb: f64, ram_gb: f64, stack: &S
 /// The logs' zip (`clancy.exe zip-logs`), the newest in `logs`; shown in Explorer.
 pub fn log_zip(layer: &Layer) -> Option<PathBuf> {
     use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new(&layer.exe)
-        .arg("zip-logs")
-        .current_dir(&layer.home)
-        .env("CLANCY_DATA_DIR", &layer.data)
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
+    let _ = crate::paths::helper_status(
+        std::process::Command::new(&layer.exe)
+            .arg("zip-logs")
+            .current_dir(&layer.home)
+            .env("CLANCY_DATA_DIR", &layer.data)
+            .creation_flags(CREATE_NO_WINDOW),
+    );
     let zip = std::fs::read_dir(layer.home.join("logs"))
         .ok()?
         .flatten()
@@ -406,7 +495,7 @@ pub fn clear_cache(dir: &Path) {
 /// driver's, where no profile sets it); `None` where it cannot be asked.
 pub fn nv_heap_mb(layer: &Layer) -> Option<u32> {
     use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new(&layer.exe).arg("nv-profile").creation_flags(CREATE_NO_WINDOW).output().ok()?;
+    let out = crate::paths::helper_output(std::process::Command::new(&layer.exe).arg("nv-profile").creation_flags(CREATE_NO_WINDOW)).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -567,12 +656,70 @@ clancy: host GPU failure: a host command list did not close (0x8007000E)\n";
             2026-12-17T15:47:30.000Z  INFO clancy_gpu::xefg: XeSS frame generation: 60.0 presents a second, 60.0 pictures shown\n";
         assert_eq!(
             log_versions(log),
-            LogVersions { fsr: Some("4.1.2".into()), fsr_frame_generation: Some("3.1.6".into()), xess_frame_generation: Some("1.3.1".into()) }
+            LogVersions { fsr: Some("4.1.2".into()), fsr_frame_generation: Some("3.1.6".into()), xess_frame_generation: Some("1.3.1".into()), xess_multiplier: Some("2".into()), xess: None }
         );
         // A version the line does not know ("?") is none; nothing in the log, nothing.
         let unknown = "FSR: the title's upscaler context made flags=0x29 headers=\"none\" runs=\"?\"\n";
         assert_eq!(log_versions(unknown), LogVersions::default());
         assert_eq!(log_versions(""), LogVersions::default());
+    }
+
+    #[test]
+    fn the_versions_the_native_engines_log_says() {
+        let log = "2026-12-28T02:53:15.778098Z  INFO clancy_native_pc::render::fsr: FSR: ready (C:\\x\\loader.dll; versions: 4.1.2, 3.1.6, 2.3.4; of frame generation: 3.1.6)\n\
+            2026-12-28T02:53:16.126740Z  INFO clancy_native_pc::render::xess: frame generation: XeSS 1.3.1, with XeLL 1.3.0, from C:\\x\n\
+            2026-12-28T02:53:18.126740Z  INFO clancy_native_pc::render::fsr: FSR: made for at most [1704, 960] to [2560, 1440], marks 0x29: 4.1.2\n\
+            2026-12-28T02:53:19.126740Z  INFO clancy_native_pc::render::fsr_generated: frame generation: FSR's is made for For { a: 1 }, marks 0x8: 3.1.6, 95 MB of the card's memory\n\
+            2026-12-28T02:53:20.126740Z  INFO clancy_native_pc::render::xess: frame generation: the first pictures by XeSS: 1 to a frame\n";
+        assert_eq!(
+            log_versions(log),
+            LogVersions { fsr: Some("4.1.2".into()), fsr_frame_generation: Some("3.1.6".into()), xess_frame_generation: Some("1.3.1".into()), xess_multiplier: Some("2".into()), xess: None }
+        );
+        let ran = "2026-12-28T02:53:18.1Z  INFO clancy_native_pc::render::xess::upscale: XeSS: made for [1704, 960] to [2560, 1440] (quality), marks 0x2: XeSS 2.0.2\n";
+        assert_eq!(log_versions(ran).xess, Some(XessSeen::Ran { version: Some("2.0.2".into()), render: "1704x960".into(), output: "2560x1440".into() }));
+        let not = "2026-12-28T02:53:18.1Z  WARN clancy_native_pc::render::xess::upscale: XeSS: not to be had: libxess.dll is not there. Looked in C:\\x\n";
+        assert_eq!(log_versions(not).xess, Some(XessSeen::Not("libxess.dll is not there. Looked in C:\\x".into())));
+    }
+
+    #[test]
+    fn the_last_log_is_the_one_written_last() {
+        let home = std::env::temp_dir().join(format!("clancy-last-log-{}", std::process::id()));
+        let logs = home.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let layer = Layer { exe: home.join("clancy.exe"), bin: home.join("bin"), replace: None, home: home.clone(), data: home.join("data") };
+        assert_eq!(last_log(&layer), logs.join("play.log"));
+        let write = |name: &str, age: u64| {
+            let file = std::fs::File::create(logs.join(name)).unwrap();
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age)).unwrap();
+        };
+        write(crate::engine::LOG, 100);
+        assert_eq!(last_log(&layer), logs.join(crate::engine::LOG));
+        write("play.log", 10);
+        assert_eq!(last_log(&layer), logs.join("play.log"));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn what_the_play_log_says_of_intels_upscaler() {
+        let ran = "2026-12-21T22:00:00.000Z  INFO clancy_gpu::xess: XeSS: Intel's library loaded version=\"2.0.2\"\n\
+            2026-12-21T22:00:01.000Z  INFO clancy_gpu::xess: XeSS: a context made version=\"2.0.2\" quality=\"ultra performance\" render=864x480 takes=640x360 to 2560x1440 output=2560x1440 flags=0x2\n";
+        assert_eq!(
+            log_versions(ran).xess,
+            Some(XessSeen::Ran { version: Some("2.0.2".into()), render: "864x480".into(), output: "2560x1440".into() })
+        );
+        let refused = "2026-12-21T22:00:00.000Z  WARN clancy_gpu::xess: XeSS: Intel XeSS refused this card or driver (code -3); the title's upscaler goes to another\n";
+        assert_eq!(log_versions(refused).xess, Some(XessSeen::Not("Intel XeSS refused this card or driver (code -3)".into())));
+        let missing = "WARN clancy_gpu::xess: XeSS: libxess.dll not found in C:\\x; the title's upscaler goes to another\n";
+        assert_eq!(log_versions(missing).xess, Some(XessSeen::Not("libxess.dll not found in C:\\x".into())));
+        // The runtime's words since: the card maker's upscaler answers.
+        let now = "WARN clancy_gpu::xess: XeSS: Intel XeSS refused this card or driver (code -3); the card's maker's upscaler answers from the title's next frame reset\n";
+        assert_eq!(log_versions(now).xess, Some(XessSeen::Not("Intel XeSS refused this card or driver (code -3)".into())));
+        // A call that failed in a run that goes on is not a refusal.
+        let call = "WARN clancy_gpu::xess: XeSS: a call failed; the output keeps what it had\n";
+        assert_eq!(log_versions(call).xess, None);
+        // Intel's frame generation's lines are not the upscaler's.
+        let fg = "INFO clancy_gpu::xefg: XeSS frame generation: its swap chain presents version=\"1.3.1\" asked=2\n";
+        assert_eq!(log_versions(fg).xess, None);
     }
 }
 
@@ -589,6 +736,8 @@ mod hint_tests {
         assert_eq!(crash_hint("clancy: unhandled exception 0x80000003 at clancy-image-b99f876b74d4a77f.dll+0x2237178"), "hint_rpf_mount");
         assert_eq!(crash_hint("clancy: unhandled exception 0xc0000005 at clancy-image-b99f876b74d4a77f.dll+0x1ce6e13"), "hint_game_file");
         assert_eq!(crash_hint("allocation failed: E_OUTOFMEMORY"), "hint_memory");
+        let log = "unix time 1798434241, process 14384\nclancy: unhandled exception 0xc00000fd at D3D12Core.dll+0x2c553b\n  rax 0x0\n  title said: (Clancy) Windows refused memory: the PC's commit limit was reached\n";
+        assert_eq!(crash_hint(&super::newest_in(log, "v3.1.0").expect("a crash").what), "hint_commit_limit");
         assert_eq!(
             crash_hint("clancy: out of memory: an allocation of 116736 bytes was refused; the PC's commit limit was reached (commit in use 23900 MB of a limit of 23960 MB, RAM and page file together; this process 9693 MB)"),
             "hint_commit_limit"

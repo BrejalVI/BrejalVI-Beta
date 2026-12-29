@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
-use clancy_game::hooks::{Function, HeapEvents, ViewItems};
+use clancy_game::hooks::{Function, HeapEvents, RecordPool, ViewItems};
 use clancy_hle::heapfeed::{self, Event};
 
 /// The build's table and the image's base, set before the first detour is
@@ -175,27 +175,48 @@ impl Marks {
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark. Then the function, unless the heap is still fed after the
+/// announcement and `CLANCY_SKIP_TITLE_CLWB` is on
+/// ([`heapfeed::skip_title_clwb`]): then what the function returns
+/// ([`writeback_result`]) without its loop. Before the table is set, the
+/// function as it was.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
     if !heapfeed::on() {
         return original(address, len);
     }
-    if let Some((t, image)) = TABLE.get() {
-        if len > 0 {
-            heapfeed::written(address, len, Event::WriteBack);
-        }
-        let f = &t.frame_heaps;
-        for (i, &heap) in f.written_back.iter().enumerate() {
-            // SAFETY: the title's global, eight bytes per heap.
-            let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
-            if base != 0 && base == address {
-                MARKS.job_wrote(i, base, address + len);
-            }
+    let Some((t, image)) = TABLE.get() else {
+        return original(address, len);
+    };
+    if len > 0 {
+        heapfeed::written(address, len, Event::WriteBack);
+    }
+    let f = &t.frame_heaps;
+    for (i, &heap) in f.written_back.iter().enumerate() {
+        // SAFETY: the title's global, eight bytes per heap.
+        let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
+        if base != 0 && base == address {
+            MARKS.job_wrote(i, base, address + len);
         }
     }
+    // Asked again after the announcement: one that found the heap cannot
+    // be fed turns the feed off for good, and the loop runs from then on.
+    if heapfeed::skip_title_clwb() && heapfeed::on() {
+        return writeback_result(address, len);
+    }
     original(address, len)
+}
+
+/// What `xmem_cache_writeback_range(address, len)` leaves in `rax`. Its
+/// entry, checked before the detour is placed (`clancy_game::hooks`
+/// `HeapEvents::writeback`, bytes `48 8D 44 0A FF`), is
+/// `lea rax, [rdx + rcx - 1]`, and the loop after it (each 64-byte line
+/// from the address rounded down, `clwb`, up to `rax`) does not write
+/// `rax`: the address of the range's last byte, wrapped as the `lea`
+/// wraps it.
+const fn writeback_result(address: usize, len: usize) -> u64 {
+    address.wrapping_add(len).wrapping_sub(1) as u64
 }
 
 /// In place of `frameheap_flip()`: before the function, the bottom-up
@@ -306,7 +327,7 @@ fn print_seen() {
         "heap events: since the start: page walks stopped at the pool's length {}, pages or cursors outside the \
          pool {}, marks of a page's earlier lifetime {}; bytes below the trimmed cursor at the nested enqueue: \
          kicks {}, ends of phase {}; transient bytes allocated inside an async kick {}; material binds ended while a \
-         material setter ran {}, waiting for a setter of the bound material {}",
+         material setter ran {}, waiting for a setter of the bound material {}; record pool writes to scratch {}",
         n(WALK_STOPPED),
         n(OUTSIDE),
         n(STALE_MARK),
@@ -315,6 +336,7 @@ fn print_seen() {
         n(ASYNC_KICK_ALLOCATED),
         n(BIND_WHILE_SETTING),
         n(BIND_WAITED),
+        crate::record_pool::refused(),
     );
 }
 
@@ -366,7 +388,18 @@ unsafe fn walk_pages(
                 return;
             }
             let mut record: usize = load(entry + head_at);
+            // A chain another thread changes meanwhile may lead back into itself: a page seen
+            // before (kept at every doubling of the count) ends its walk.
+            let (mut seen_before, mut on_chain) = (0, 0usize);
             while record != 0 {
+                if record == seen_before {
+                    seen(WALK_STOPPED, 1);
+                    break;
+                }
+                on_chain += 1;
+                if on_chain.is_power_of_two() {
+                    seen_before = record;
+                }
                 pages += 1;
                 if pages > most {
                     seen(WALK_STOPPED, 1);
@@ -404,6 +437,38 @@ struct Held {
 /// keep-enqueue of the graphics queue and its cursor there, which is that
 /// page's mark until the page is released.
 static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
+
+/// `CLANCY_COMPUTE_PAGES` (read once), on unless turned off: a compute batch's enqueue sends the
+/// pages its context retired and still holds too, as the graphics queue's does
+/// ([`enqueue_pages`]); off: only the freed ones.
+fn compute_pages() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| clancy_core::switch::on_by_default("CLANCY_COMPUTE_PAGES"))
+}
+
+/// The page the context at `cmdbuf` kept at its kick before, with its cursor there, if it has
+/// left that page since. What it keeps now (`now`, the same two) takes its place.
+fn left_since(cmdbuf: usize, now: Option<(usize, usize)>) -> Option<(usize, usize)> {
+    let mut last = LAST_KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let before = match now {
+        Some(now) => last.insert(cmdbuf, now),
+        None => last.remove(&cmdbuf),
+    };
+    before.filter(|b| now.is_none_or(|n| n.0 != b.0))
+}
+
+/// What a context wrote after a kick in a page it has left since (`left`: the page's memory and
+/// the cursor at that kick): the bytes below that cursor, if the page is not released (its mark
+/// is still that cursor).
+fn send_left(t: &HeapEvents, image: usize, left: Option<(usize, usize)>) {
+    if let Some((memory, cursor)) = left
+        && cursor > memory
+        && let Some(mark) = MARKS.pool(t, image).and_then(|p| p.mark(memory))
+        && mark.load(Ordering::Acquire) == cursor
+    {
+        heapfeed::written(memory, cursor - memory, Event::TransientRetired);
+    }
+}
 
 /// The pages a batch of the graphics queue names, at its enqueue. Its freed
 /// pages are final ([`release_freed`]). So are the pages its context
@@ -446,13 +511,7 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
     }
     // The page kept at the keep-enqueue before, left since and not released
     // with this batch (its mark is still that cursor).
-    if let Some((memory, cursor)) = held.left
-        && cursor > memory
-        && let Some(mark) = MARKS.pool(t, image).and_then(|p| p.mark(memory))
-        && mark.load(Ordering::Acquire) == cursor
-    {
-        heapfeed::written(memory, cursor - memory, Event::TransientRetired);
-    }
+    send_left(t, image, held.left);
 }
 
 /// One released page at `memory`, `page` bytes.
@@ -645,7 +704,12 @@ extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
 }
 
 /// In place of `frame_gpuqueue_enqueue_batch(queue, batch, ...)`: the
-/// batch's freed pages are final; then the function.
+/// batch's freed pages are final, and so are the pages its context retired
+/// and still holds: an async kick releases none of them, and the batch's
+/// lists read their constants there (a loop count of the page's earlier
+/// lifetime can hold the card for seconds). The page the context keeps is
+/// among them and goes up whole: what it writes there later goes up at its
+/// next kick or release. Then the function.
 extern "system" fn enqueueing_batch(queue: usize, batch: usize, c: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(ENQUEUE_BATCH) };
@@ -654,7 +718,13 @@ extern "system" fn enqueueing_batch(queue: usize, batch: usize, c: usize) -> u64
     }
     if let Some((t, image)) = TABLE.get() {
         // SAFETY: the batch the title passed, alive for this call.
-        unsafe { release_freed(t, *image, batch) };
+        unsafe {
+            if compute_pages() {
+                enqueue_pages(t, *image, batch, Held::default());
+            } else {
+                release_freed(t, *image, batch);
+            }
+        }
     }
     original(queue, batch, c)
 }
@@ -719,7 +789,9 @@ extern "system" fn phase_submitting(ctx: usize) -> u64 {
 
 /// In place of `cctx_kick_async_q(cmdbuf, &token, cctx)`: the kept page
 /// from its cursor at entry is final (the batch may be enqueued on another
-/// thread before the function returns); then the function, and if the
+/// thread before the function returns), and so is what the context wrote in
+/// the page it kept at its kick before, if it has left it since (that page
+/// is on no chain of this batch); then the function, and if the
 /// cursor fell beyond the trim meanwhile on the same page, those bytes too,
 /// counted, with the mark lowered to the cursor.
 extern "system" fn kicking_async(cmdbuf: usize, token: usize, cctx: usize) -> u64 {
@@ -734,6 +806,9 @@ extern "system" fn kicking_async(cmdbuf: usize, token: usize, cctx: usize) -> u6
     // SAFETY: the context's page state the title passed, alive for this
     // call and after it (its context's).
     let entry = unsafe { kept(t, *image, cmdbuf) };
+    if compute_pages() {
+        send_left(t, *image, left_since(cmdbuf, entry.map(|e| (e.memory, e.cursor))));
+    }
     let result = original(cmdbuf, token, cctx);
     if let Some(entry) = entry {
         // SAFETY: as above.
@@ -743,6 +818,9 @@ extern "system" fn kicking_async(cmdbuf: usize, token: usize, cctx: usize) -> u6
             heapfeed::written(now.cursor, entry.cursor - now.cursor, Event::TransientKick);
             if let Some(mark) = MARKS.pool(t, *image).and_then(|p| p.mark(entry.memory)) {
                 mark.store(now.cursor, Ordering::Release);
+            }
+            if compute_pages() {
+                left_since(cmdbuf, Some((entry.memory, now.cursor)));
             }
             seen(ASYNC_KICK_ALLOCATED, (expected - now.cursor) as u64);
         }
@@ -1171,6 +1249,12 @@ extern "system" fn hit_record_built(geometry: usize, record: usize, a3: usize, a
 /// Rebuilds the 48-byte record pool could not give a record to ([`record_rebuilt`]).
 static RECORDS_KEPT: AtomicU64 = AtomicU64::new(0);
 
+/// The rebuilds held back so far because the record pool was empty (the
+/// record pool's watch says how many a minute).
+pub(crate) fn records_waited() -> u64 {
+    RECORDS_KEPT.load(Ordering::Relaxed)
+}
+
 /// In the record pool's descriptor: the word whose low 17 bits are the head
 /// of its free list (`0x1FFFF`: the end mark, no free record).
 const RECORD_POOL_HEAD_AT: usize = 0x18;
@@ -1194,12 +1278,30 @@ unsafe fn record_pool_empty(pool: usize) -> bool {
     }
 }
 
+/// The address of the record a rebuild's `result` names, inside the
+/// records' `bytes` from `records`: none for the "no record" index (the
+/// record the title keeps for sets with none, unchanged: a taker that found
+/// the pool empty wrote to a scratch instead) or past the records.
+fn record_address(r: &RecordPool, result: u64, none: u32, records: usize, stride: usize, bytes: usize) -> Option<usize> {
+    let index = result & r.index_mask;
+    if index == u64::from(none) & r.index_mask || records == 0 || stride < r.record {
+        return None;
+    }
+    let offset = (index as usize).checked_mul(stride)?;
+    if offset.checked_add(r.record)? > bytes {
+        return None;
+    }
+    let address = records.checked_add(offset)?;
+    address.checked_add(r.record)?;
+    Some(address)
+}
+
 /// In place of `gpupool_record48_rebuild_q(set)`: whether it writes a
 /// record is read at entry; then the function, and the record it wrote, by
 /// the index it returns (passed back).
 ///
 /// When the 48-byte record pool is empty, the title's allocator returns 0
-/// and the function writes the new record at address 0 (larp#6419). Then
+/// and the function writes the new record at address 0. Then
 /// the set keeps its record for now: its rebuild word stays negative, so a
 /// later call rebuilds it once a record is freed.
 extern "system" fn record_rebuilt(set: usize) -> u64 {
@@ -1216,7 +1318,7 @@ extern "system" fn record_rebuilt(set: usize) -> u64 {
         let kept = RECORDS_KEPT.fetch_add(1, Ordering::Relaxed);
         if kept == 0 || kept.is_power_of_two() {
             tracing::warn!(
-                "graphics records: the title's 48-byte record pool is empty; a rebuild waits for a freed record instead of a write at address 0 (larp#6419; {} so far)",
+                "graphics records: the title's 48-byte record pool is empty; a rebuild waits for a freed record instead of a write at address 0 ({} so far)",
                 kept + 1
             );
         }
@@ -1228,16 +1330,18 @@ extern "system" fn record_rebuilt(set: usize) -> u64 {
     }
     let result = original(set);
     if writes {
-        // SAFETY: the title's global, the pool's descriptor (read only when
-        // not 0): its records' base and stride.
+        // SAFETY: the records' size and the "no record" index are set
+        // before rebuilds start; the pool's descriptor (read only when not
+        // 0) gives the records' base and stride.
         unsafe {
             let pool: usize = global(image + r.pool);
             if pool != 0 {
                 let records: usize = load(pool + r.records_at);
                 let stride = load::<u32>(pool + r.stride_at) as usize;
-                let index = (result & r.index_mask) as usize;
-                if records != 0 {
-                    heapfeed::written(records + index * stride, r.record, Event::RecordPool);
+                let bytes = global::<u32>(image + r.bytes) as usize;
+                let none = global::<u32>(image + r.none);
+                if let Some(address) = record_address(r, result, none, records, stride, bytes) {
+                    heapfeed::written(address, r.record, Event::RecordPool);
                 }
             }
         }
@@ -1613,6 +1717,8 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     }
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+    // Read now, so the log says it with the hooks.
+    let _ = heapfeed::skip_title_clwb();
 }
 
 #[cfg(test)]
@@ -1620,10 +1726,57 @@ mod record_pool_tests {
     use super::record_pool_head_empty;
 
     #[test]
+    fn record_writes_stay_inside_the_records_and_skip_the_no_record_index() {
+        let r = clancy_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.heap_events)
+            .expect("1.0.2.1 heap events")
+            .record_pool;
+        let address = |index, bytes| super::record_address(&r, index, 77, 0x1000, 48, bytes);
+        assert_eq!(address(19_999, 960_000), Some(0x1000 + 959_952));
+        assert_eq!(address(20_000, 960_000), None);
+        assert_eq!(address(0x8000_0000 | 39_999, 1_920_000), Some(0x1000 + 1_919_952));
+        assert_eq!(address(40_000, 1_920_000), None);
+        assert_eq!(address(0x8000_0000 | 77, 1_920_000), None);
+        assert_eq!(address(0x1_FFFF, 1_920_000), None);
+        assert_eq!(super::record_address(&r, 1, 77, usize::MAX - 60, 48, 960_000), None);
+    }
+
+    #[test]
     fn record_pool_head_marks_the_end_of_its_free_list() {
         assert!(record_pool_head_empty(0x1_FFFF));
         assert!(record_pool_head_empty(0xABC0_0000_0001_FFFF));
         assert!(!record_pool_head_empty(0));
         assert!(!record_pool_head_empty(0x1_FFFE));
+    }
+}
+
+#[cfg(test)]
+mod writeback_tests {
+    use super::writeback_result;
+
+    /// The title's function (1.0.2.1, `+0x4E4B670`, read from its image):
+    /// `lea rax, [rdx + rcx - 1]`; `and rcx, -64`; a 7-byte `nop`;
+    /// `clwb [rcx]`; `add rcx, 64`; `cmp rcx, rax`; `jbe` back to the
+    /// `clwb`; `ret`. Nothing after the `lea` writes `rax`.
+    #[test]
+    fn a_skipped_write_back_returns_what_the_lea_leaves_in_rax() {
+        assert_eq!(writeback_result(0x2_4000_0000, 0x1000), 0x2_4000_0fff);
+        assert_eq!(writeback_result(0x2_4000_003f, 2), 0x2_4000_0040);
+        assert_eq!(writeback_result(0x2_4000_0000, 0x0AE0_0000), 0x2_4ADF_FFFF);
+        // A length of 0 (the loop still writes one line back): the byte
+        // before the address.
+        assert_eq!(writeback_result(0x2_4000_0040, 0), 0x2_4000_003f);
+        // Wrapped as the `lea` wraps, never a panic on a title thread.
+        assert_eq!(writeback_result(0, 0), u64::MAX);
+        assert_eq!(writeback_result(usize::MAX, 2), 0);
+    }
+
+    /// The entry the detour checks is the `lea` whose result is returned.
+    #[test]
+    fn the_checked_entry_is_the_lea_of_the_result() {
+        let e = clancy_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.heap_events)
+            .expect("1.0.2.1 heap events");
+        assert_eq!(e.writeback.entry, &[0x48, 0x8D, 0x44, 0x0A, 0xFF]);
     }
 }

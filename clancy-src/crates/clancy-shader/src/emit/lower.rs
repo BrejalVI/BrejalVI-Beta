@@ -42,6 +42,8 @@ mod bit_native;
 /// SM 6.6 native `half` lowering (`CLANCY_NATIVE_F16`).
 #[path = "lower/f16_native.rs"]
 mod f16_native;
+pub(super) use f16_native::{HalfOp, checked_half_op};
+use f16_native::half_op_native;
 /// Coalescing consecutive one-half LDS accesses (`CLANCY_LDS_BATCH`).
 #[path = "lower/lds_batch.rs"]
 pub(crate) mod lds_batch;
@@ -88,6 +90,10 @@ pub(crate) struct Lowered {
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
     pub(super) user_rows: Vec<(i64, Option<V>)>,
+    /// For tests: each thread's own variable of the lowered IR (the loop limit's stopped-lane
+    /// flag, [`Lower::stuck`]), before clean-up, as (loads, stores) that name it.
+    #[cfg(test)]
+    pub(super) private_globals: Vec<(usize, usize)>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -304,6 +310,14 @@ fn buffer_format(format: u8) -> Option<(&'static [u32], Numeric)> {
 fn half_shift(width: u32) -> u32 {
     debug_assert!(matches!(width, 10 | 11 | 16), "{width}-bit float");
     if width == 16 { 0 } else { 15 - width }
+}
+
+/// The DXIL resource kind of image access `name` of the console's 2D array dimension: a 2D
+/// array (7), or a cube array (9) for a sample in a program of `by_hash::CUBE_ARRAYS`. The
+/// console has one dimension for both, and names a cube array's texel by the face coordinates
+/// and the face plus 8 times the cube (`Lower::cube_direction`).
+fn array_kind(name: &str) -> u8 {
+    if name.starts_with("image_sample") && super::by_hash::current_lowering().cube_arrays { 9 } else { 7 }
 }
 
 /// Who reads each value of a program, and which descriptors each load's dwords make; built once
@@ -860,6 +874,12 @@ struct Lower<'a> {
     /// counted header) whose one predecessor counted the iteration and folded the limit into
     /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
     latch_next: HashMap<usize, V>,
+    /// `CLANCY_LOOP_STUCK` ([`super::loop_stuck`]): the thread's own variable (i32, 0 at the
+    /// start) that says a folded loop ([`Self::folded_latch`]) stopped the lane at its iteration
+    /// limit. From then on every folded loop leaves at its next latch, so the work after a limit
+    /// stays bounded: a stuck inner loop no longer starts over, to its limit again, on each pass
+    /// of the loop around it (limit x limit per lane, up to 4,096 x 4,096 in a compute program).
+    stuck: Option<V>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -1649,6 +1669,18 @@ pub(super) fn with_split_joins<T>(f: impl FnOnce() -> T) -> T {
 /// (its "... where not every lane runs" refusals), which it forgets.
 pub(super) fn take_needs() -> Vec<usize> {
     NEEDS.take()
+}
+
+thread_local! {
+    /// [`with_table_cbv`].
+    static TABLE_CBV: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with a view table's slot, where the code reads it at a fixed place the layout names,
+/// read through the constant buffer of the stage's lists (`b<SLOT_TABLES>`) and not their raw
+/// view ([`Lower::constant_slot`]).
+pub(super) fn with_table_cbv<T>(f: impl FnOnce() -> T) -> T {
+    crate::setting::with(&TABLE_CBV, true, f)
 }
 
 thread_local! {
@@ -2836,6 +2868,44 @@ thread_local! {
     pub(super) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`legacy_mul_one_compare`] as given.
+    pub(super) static TEST_LEGACY_MUL_MIN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the legacy multiply (`0 x anything = 0`, [`Lower::legacy_mul`]) asks whether either of
+/// two factors the program computes is zero with one compare, `min(|a|, |b|) == 0`, in place of
+/// `a == 0 || b == 0`: only on an AMD host and where `CLANCY_AMD_LEGACY_MUL_MIN` asks for it. Off
+/// by default in 2.0: a directional shadow regression (shadows move with the camera) is under
+/// investigation; `=1` turns it on.
+///
+/// The same answer for every pair of bits, whatever the host does with denormals as long as it
+/// does one thing in a program (a DXIL program has one f32 denormal mode):
+/// - no NaN: `min(|a|, |b|)` is `|a|` or `|b|`, the lesser, and it equals zero exactly where one
+///   of them does. The sign of a zero does not matter (`|x|`, and `-0 == 0`);
+/// - a host that flushes denormals in the compare takes a denormal factor for zero in both forms:
+///   the minimum is that denormal, or the zero it was flushed to;
+/// - one NaN: DXIL's FMin gives the other source, so the answer is whether the other is zero, as
+///   `NaN == 0` is false;
+/// - two NaNs: FMin gives a NaN, which does not equal zero; neither did they.
+///
+/// The product itself is the same instruction either way. Not every bit of a program's results
+/// is the same on a card: of two NaN factors the product has one's payload and sign, and an RX
+/// 7800 XT's driver ordered the factors the other way beside the one compare (`-|a| * |b|`; the
+/// result a NaN in both). Only which NaN comes out of two NaNs changes.
+///
+/// Why: AMD's shader compiler keeps the two compares and the scalar `or` of their lane masks,
+/// a round trip between the vector and the scalar units for each multiply.
+pub(super) fn legacy_mul_one_compare() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEGACY_MUL_MIN.get() {
+        return on;
+    }
+    static ASKED: super::NvidiaSwitch = std::sync::OnceLock::new();
+    host_is_amd() && super::switch_asked(&ASKED, "CLANCY_AMD_LEGACY_MUL_MIN") == Some(true)
+}
+
 /// Whether [`set_host_amd`] said the host GPU is AMD.
 pub(super) fn host_is_amd() -> bool {
     #[cfg(test)]
@@ -3251,29 +3321,19 @@ pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
     if is_nvidia { raw_bits & 0b1111 } else { 0 }
 }
 
-/// When `CLANCY_HOST_FLOAT` is explicitly set, honor it on any GPU (so AMD hosts
-/// can opt into `CLANCY_HOST_FLOAT=15` / `8` for testing); when unset, keep the
-/// default `0b1111` on NVIDIA and `0` elsewhere.
-pub(crate) fn resolve_host_float_override(explicit: Option<u32>, is_nvidia: bool) -> u32 {
-    match explicit {
-        Some(bits) => bits & 0b1111,
-        None => resolve_host_float_bits(0b1111, is_nvidia),
-    }
-}
-
-/// Bitmask of enabled host float fast-paths:
+/// Bitmask of enabled host float fast-paths on NVIDIA:
 /// - bit 0 (1): native `FMax`/`FMin`
 /// - bit 1 (2): exact constant-normal `legacy_mul`
 /// - bit 2 (4): native `med3` clamp
 /// - bit 3 (8): IEEE `f32` divide collapse (`div_f32.rs`, ~95 DXIL ops -> 1 `fdiv`)
-/// Defaults to `0b1111` (15) on NVIDIA and `0` elsewhere; explicit `CLANCY_HOST_FLOAT=0..15` overrides on any GPU.
+/// Defaults to `0b1111` (15) on NVIDIA; set `CLANCY_HOST_FLOAT=0` (or a bitmask `1..15`) to override.
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
         return bits & 0b1111;
     }
-    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    let explicit = *ASKED.get_or_init(|| {
+    static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let bits = *ASKED.get_or_init(|| {
         std::env::var("CLANCY_HOST_FLOAT").ok().and_then(|v| {
             let s = v.trim();
             if s == "0" || s.eq_ignore_ascii_case("off") {
@@ -3283,24 +3343,9 @@ pub fn host_float_bits() -> u32 {
             } else {
                 s.parse::<u32>().ok().map(|b| b & 0b1111)
             }
-        })
+        }).unwrap_or(0b1111)
     });
-    resolve_host_float_override(explicit, HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))
-}
-
-#[cfg(test)]
-mod host_float_override_tests {
-    use super::resolve_host_float_override;
-
-    #[test]
-    fn explicit_host_float_overrides_non_nvidia_default() {
-        assert_eq!(resolve_host_float_override(None, false), 0);
-        assert_eq!(resolve_host_float_override(None, true), 0b1111);
-        assert_eq!(resolve_host_float_override(Some(0b1000), false), 0b1000);
-        assert_eq!(resolve_host_float_override(Some(0b1111), false), 0b1111);
-        assert_eq!(resolve_host_float_override(Some(0), true), 0);
-        assert_eq!(resolve_host_float_override(Some(0xff), false), 0b1111);
-    }
+    resolve_host_float_bits(bits, HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 #[cfg(test)]
@@ -3542,6 +3587,14 @@ pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
 /// ([`super::shader::Shader::pair_lanes`]): a host wave of 32 then is a whole console wave.
 /// For the program as the console runs it (every branch on a lane mask taken by the wave,
 /// [`crate::structure::structure_wide`]); other programs are refused by the rewrite.
+/// `CLANCY_LOOP_STUCK` ([`super::loop_stuck`]) for this lowering: not in the lane-pairs form
+/// ([`with_lane_pairs`]), whose two console lanes a host thread would share the flag; that form
+/// is chosen for a program whose group meets in a loop each lane leaves on its own, which keeps
+/// its form of before.
+pub(super) fn stuck_flag_on() -> bool {
+    super::loop_stuck() && !LANE_PAIRS.get()
+}
+
 pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
     crate::setting::with(&LANE_PAIRS, true, f)
 }
@@ -4346,6 +4399,7 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             wave_loops: HashSet::new(),
             latch_next: HashMap::new(),
+            stuck: None,
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
@@ -5344,6 +5398,8 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        #[cfg(test)]
+        let private_globals = self.s.m.private_global_uses();
         super::mesh_link::apply(&mut self.s).map_err(Stop::Fail)?;
         let dxil = {
             let _zone = clancy_tracy::zone!("shader: write DXIL");
@@ -5356,6 +5412,8 @@ impl<'a> Lower<'a> {
             typed_buffer_accesses,
             #[cfg(test)]
             user_rows,
+            #[cfg(test)]
+            private_globals,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -7235,6 +7293,14 @@ impl<'a> Lower<'a> {
                 let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
                 return self.s.m.select(c, z, zero, m);
             }
+        }
+        // One compare for both ([`legacy_mul_one_compare`]); a constant factor's own compare is
+        // the driver's to fold, and one is left as it is.
+        if legacy_mul_one_compare() && self.s.m.float_k(a).is_none() && self.s.m.float_k(b).is_none() {
+            let (sa, sb) = (self.unary(6, a), self.unary(6, b));
+            let least = self.binary(36, sa, sb);
+            let z = self.s.m.cmp(c, pred::OEQ, least, zero);
+            return self.s.m.select(c, z, zero, m);
         }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
@@ -10843,7 +10909,7 @@ impl<'a> Lower<'a> {
                         1 => 2,
                         2 => 4,
                         4 => 6,
-                        5 => 7,
+                        5 => array_kind(un).into(),
                         _ => return Err("an image dimension (cube or MSAA)"),
                     };
                     ((kind | u, 0x409), Some(kind))
@@ -11004,7 +11070,18 @@ impl<'a> Lower<'a> {
                 let hi = self.s.m.bin(c, Bin::And, hi, mask);
                 let ht = self.s.m.bin(c, Bin::Shl, height, k14);
                 let d2 = self.s.m.bin(c, Bin::Or, hi, ht);
-                let ty = [0, 8, 9, 0, 10, 0, 12, 13][kind as usize];
+                // The console's image type of each kind: 1D, 2D, 3D, 1D array, 2D array, and
+                // a cube for a cube array (`array_kind`).
+                // shortcut: a cube array's depth is the host's count of cubes, less one.
+                let ty = match kind {
+                    1 => 8,
+                    2 => 9,
+                    4 => 10,
+                    6 => 12,
+                    7 => 13,
+                    9 => 11,
+                    _ => 0,
+                };
                 let base = k(self, 0xFAC | ty << 28);
                 let last = self.s.m.bin(c, Bin::Shl, levels, k16);
                 let d3 = self.s.m.bin(c, Bin::Or, base, last);
@@ -12436,7 +12513,41 @@ impl<'a> Lower<'a> {
             let so = self.operand(li, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
+        if !sampler && let Some(entry) = self.named_entry(load, first) {
+            return Ok(self.constant_slot(addr, entry));
+        }
         Ok(self.heap_slot(root, addr, sampler))
+    }
+
+    /// Under [`with_table_cbv`]: the entry of its view table that the descriptor at dword
+    /// `first` of what the scalar load at `load` reads is, where the code fixes it, it is one
+    /// for every lane, and the title's layout names it.
+    fn named_entry(&self, load: Site, first: u8) -> Option<u32> {
+        if !TABLE_CBV.get() || self.x.res.waterfall.loads.contains(&load) {
+            return None;
+        }
+        let a = self.scalar.get(&load).filter(|a| a.dynamic.is_none())?;
+        let rp = self.x.native.layout.get(a.param).filter(|rp| rp.root == RootType::Table)?;
+        let entry = (a.offset / 4 + u32::from(first)) / 8;
+        let named = |u: &UsedResource| {
+            u.root == RootType::Table && u.slot == rp.slot && u.table_offset_dwords / 8 == entry
+        };
+        self.x.native.used.iter().any(named).then_some(entry)
+    }
+
+    /// [`Self::heap_slot`] of entry `entry` of a view table, whose descriptor is at byte `addr`,
+    /// through the constant buffer of the stage's lists ([`super::shader::SLOT_TABLES`]): the
+    /// slot is dword `addr / 32` of the lists' buffer. A list begins on a row of four, so the
+    /// entry says which of its row's it is; the row is taken within the buffer's 64 KiB.
+    fn constant_slot(&mut self, addr: V, entry: u32) -> V {
+        let c = self.cur;
+        let seven = self.s.m.i32(7);
+        let row = self.s.m.bin(c, Bin::LShr, addr, seven);
+        let last = self.s.m.i32(super::TABLE_WINDOW / 16 - 1);
+        let row = self.s.m.bin(c, Bin::And, row, last);
+        let h = self.s.root_cbv_handle(super::shader::SLOT_TABLES);
+        let r = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, row]);
+        self.s.m.extract(c, r, entry & 3)
     }
 
     /// The heap index of the descriptor at byte `addr` of what a root
@@ -13280,7 +13391,7 @@ impl<'a> Lower<'a> {
                         } else {
                             x
                         };
-                        if super::native_f16() {
+                        if half_op_native(HalfOp::Widen) {
                             self.s.flags |= flags::NATIVE_16BIT_OPS | flags::LOW_PRECISION_PRESENT;
                             let hf = self.u32_to_half(h);
                             self.s.m.cast(c, Cast::FpExt, hf, self.s.t.f32)
@@ -13318,7 +13429,7 @@ impl<'a> Lower<'a> {
                     Some(Ok(o)) => o,
                     _ => self.s.m.i32(0),
                 };
-                let h = if super::native_f16() && self.float_mode.round16 != Some(3) {
+                let h = if half_op_native(HalfOp::Narrow) && self.float_mode.round16 != Some(3) {
                     self.s.flags |= flags::NATIVE_16BIT_OPS | flags::LOW_PRECISION_PRESENT;
                     let halft = self.s.m.half();
                     let hf = self.s.m.cast(c, Cast::FpTrunc, r, halft);
@@ -14997,7 +15108,7 @@ impl<'a> Lower<'a> {
                     self.lane(inst, Some(op == "tru"));
                     return Ok(());
                 }
-                if ty == "f16" && super::native_f16() {
+                if ty == "f16" && half_op_native(HalfOp::Compare) {
                     self.cmp_f16_native(inst, op)?
                 } else {
                     let (a, b) = if ty == "f16" {
@@ -15469,9 +15580,11 @@ impl<'a> Lower<'a> {
                 (5, 3)
             }
             4 => (6, 2),
-            5 => (7, 3),
+            5 => (array_kind(name).into(), 3),
             _ => return Err("an image dimension (cube loads or MSAA)"),
         };
+        // Sampled by a direction: a cube, or a cube array (`array_kind`).
+        let cube = kind == 5 || kind == 9;
         // Address VGPRs in order.
         let mut regs = Vec::new();
         for a in addr {
@@ -15767,7 +15880,7 @@ impl<'a> Lower<'a> {
             // A cube's gradients are the two of its face coordinates. They are
             // 32-bit, one VGPR each, even under a16 (only the `_g16` opcodes,
             // not lowered here, pack them).
-            let grads = if kind == 5 { 2 } else { spatial };
+            let grads = if cube { 2 } else { spatial };
             let deriv_regs = if op == 63 { grads } else { 0 };
             let coord_base = first + 2 * deriv_regs;
             let gradient = |l: &mut Self, reg_idx: usize| -> Result<V, Why> {
@@ -15783,7 +15896,7 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
+            if cube && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
             // The coordinates the host's sampler takes, of the coordinate VGPRs' values `raw`
@@ -15804,9 +15917,12 @@ impl<'a> Lower<'a> {
                     }
                     *slot = to_float(l, x);
                 }
-                if kind == 5 {
-                    let dir = l.cube_direction(cs[0], cs[1], cs[2]);
+                if cube {
+                    let (dir, slice) = l.cube_direction(cs[0], cs[1], cs[2], kind == 9);
                     cs[..3].copy_from_slice(&dir);
+                    if let Some(slice) = slice {
+                        cs[3] = slice;
+                    }
                 }
                 if *unorm {
                     // Texel coordinates: divided by the size of level 0.
@@ -15856,7 +15972,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if cube {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -15918,7 +16034,7 @@ impl<'a> Lower<'a> {
             if op == 62
                 && super::by_hash::current_lowering().rounded_points
                 && !*unorm
-                && kind != 5
+                && !cube
                 && let Source::Constant(w) = ss
                 && let [w0, w1, w2, w3, ..] = w[..]
                 && point_rounds(w0, w2)
@@ -16016,7 +16132,7 @@ impl<'a> Lower<'a> {
                     let [c0, c1, c2] = lanes.map(|raw| make_coords(self, &raw));
                     let scale = bias.map(|b| self.unary(21, b)); // 2^bias (Exp is base 2)
                     let mut g = vec![fu; 6];
-                    for k in 0..if kind == 5 { 3 } else { spatial } {
+                    for k in 0..if cube { 3 } else { spatial } {
                         let mut dx = self.s.m.bin(c, Bin::Sub, c1[k], c0[k]);
                         let mut dy = self.s.m.bin(c, Bin::Sub, c2[k], c0[k]);
                         if let Some(s) = scale {
@@ -16055,7 +16171,7 @@ impl<'a> Lower<'a> {
                         Some(("sampleLevel.f32", 62))
                     }
                 }
-                63 if kind == 5 => {
+                63 if cube => {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
                     // changes of the face coordinates (the face is one
@@ -16371,10 +16487,10 @@ impl<'a> Lower<'a> {
     /// The direction a cube sample's face coordinates stand for: the
     /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
-    /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
-    fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
+    /// host's cube sampling turns back into the same texel. With `array`
+    /// the view is a cube array, whose face operand adds 8 times the cube:
+    /// the cube too, as the host's sampler takes it (its fourth coordinate).
+    fn cube_direction(&mut self, s: V, t: V, face: V, array: bool) -> ([V; 3], Option<V>) {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
         let (two, three) = (k(self, 2.0), k(self, 3.0));
@@ -16388,14 +16504,21 @@ impl<'a> Lower<'a> {
             self.s.m.bin(c, Bin::Sub, z, v),
         );
         let (one, mone) = (k(self, 1.0), k(self, -1.0));
-        let f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let mut f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let mut cube = None;
+        if array {
+            let (three, seven) = (self.s.m.i32(3), self.s.m.i32(7));
+            let n = self.s.m.bin(c, Bin::LShr, f, three);
+            cube = Some(self.s.m.cast(c, Cast::UiToFp, n, self.s.t.f32));
+            f = self.s.m.bin(c, Bin::And, f, seven);
+        }
         // Per face +x, -x, +y, -y, +z, -z.
         let table = [
             [one, mone, u, u, u, nu],
             [nv, nv, one, mone, nv, nv],
             [nu, u, v, nv, one, mone],
         ];
-        table.map(|row| {
+        let dir = table.map(|row| {
             let mut r = row[0];
             for (n, &x) in row.iter().enumerate().skip(1) {
                 let kn = self.s.m.i32(n as u32);
@@ -16403,7 +16526,8 @@ impl<'a> Lower<'a> {
                 r = self.s.m.select(c, is, x, r);
             }
             r
-        })
+        });
+        (dir, cube)
     }
 
     /// A buffer atomic `op` (an `atomicBinOp` operation, or `u32::MAX` for
@@ -17517,7 +17641,40 @@ impl<'a> Lower<'a> {
                 // AMD driver.)
                 // (`CLANCY_LOOP_EXIT`: a latch of its own behind this branch is counted here,
                 // and the limit leaves through the branch's other side, the loop's exit)
-                let cond = if let Some(h) = self.folded_latch(b, taken, not_taken) {
+                let cond = if let Some(h) = self.folded_latch(b, taken, not_taken)
+                    && stuck_flag_on()
+                    && !self.keeps_own_count(h, taken)
+                {
+                    // (`cond` stays in the loop; a lane stopped here, or by an earlier limit,
+                    // leaves, `halt_folded`)
+                    let (over, next) = self.count_ahead(h, pred::IUGE);
+                    let no = self.s.m.bool(false);
+                    if super::loop_report() {
+                        let stop = self.s.m.select(self.cur, cond, over, no);
+                        self.report_limit(h, stop);
+                    }
+                    let halt = self.halt_folded(over);
+                    let stopped = self.s.m.select(self.cur, cond, halt, no);
+                    self.mark_stuck(stopped);
+                    self.latch_next.insert(taken, next);
+                    self.s.m.select(self.cur, halt, no, cond)
+                } else if let Some(h) = self.folded_latch(b, not_taken, taken)
+                    && stuck_flag_on()
+                    && !self.keeps_own_count(h, not_taken)
+                {
+                    // (`cond` leaves the loop)
+                    let (over, next) = self.count_ahead(h, pred::IUGE);
+                    let no = self.s.m.bool(false);
+                    if super::loop_report() {
+                        let stopped = self.s.m.select(self.cur, cond, no, over);
+                        self.report_limit(h, stopped);
+                    }
+                    let halt = self.halt_folded(over);
+                    let stopped = self.s.m.select(self.cur, cond, no, halt);
+                    self.mark_stuck(stopped);
+                    self.latch_next.insert(not_taken, next);
+                    self.s.m.bin(self.cur, Bin::Or, cond, halt)
+                } else if let Some(h) = self.folded_latch(b, taken, not_taken) {
                     let (ok, next) = self.count_ahead(h, pred::IULT);
                     if super::loop_report() {
                         let over = self.over_limit(h, next);
@@ -17646,6 +17803,76 @@ impl<'a> Lower<'a> {
             }
         }
         (!inside.contains(&other)).then_some(h)
+    }
+
+    /// `CLANCY_LOOP_STUCK`: whether a folded loop ([`Self::folded_latch`]) leaves now, in the
+    /// current block: at its own limit (`over`), or because the lane already met a limit in some
+    /// folded loop ([`Self::stuck`]).
+    fn halt_folded(&mut self, over: V) -> V {
+        let flag = self.stuck_flag();
+        let f = self.s.m.load(self.cur, flag);
+        let zero = self.s.m.i32(0);
+        let was = self.s.m.cmp(self.cur, pred::NE, f, zero);
+        self.s.m.bin(self.cur, Bin::Or, over, was)
+    }
+
+    /// `CLANCY_LOOP_STUCK`: whether the folded loop of the back edge `latch` -> `h` keeps its own
+    /// count alone, as before, with no stopped-lane flag ([`Self::stuck`]): a loop where the
+    /// group meets ([`Self::loop_meets`]), which a lane, or a whole wave, leaving before the
+    /// others would leave waiting at its meeting (NVIDIA's group barrier waits for every thread),
+    /// and a loop holding a whole-wave section ([`Self::wave_loops`]), which ends by the lanes'
+    /// own values, at most once a value.
+    fn keeps_own_count(&self, h: usize, latch: usize) -> bool {
+        self.wave_loops.contains(&h) || self.loop_meets(h, latch)
+    }
+
+    /// Whether the group meets inside the loop of the back edge `latch` -> `h`: a group barrier
+    /// of the program's, or one the lowering adds (the two host waves of a console wave meeting),
+    /// in any of its blocks. The blocks before the latch are lowered by now ([`Self::meets`],
+    /// with the meeting still owed at the end of the current one); the latch, lowered later, is
+    /// read from the program: a barrier in it, or, where two host waves run a console wave, any
+    /// instruction of its own.
+    fn loop_meets(&self, h: usize, latch: usize) -> bool {
+        if self.exchange_dirty {
+            return true;
+        }
+        let preds = |n: usize| self.x.p.blocks[n].preds.iter().copied().filter(|&q| self.block[q].is_some());
+        let mut inside: HashSet<usize> = [h, latch].into_iter().collect();
+        let mut work = vec![latch];
+        while let Some(n) = work.pop() {
+            for q in preds(n) {
+                if inside.insert(q) {
+                    work.push(q);
+                }
+            }
+        }
+        if self.meets.iter().any(|m| inside.contains(m)) {
+            return true;
+        }
+        let latch_insts = &self.x.p.blocks[latch].insts;
+        latch_insts.iter().any(|i| i.name() == "s_barrier")
+            || self.halves.is_some() && latch_insts.iter().any(|i| !i.name().starts_with("s_branch"))
+    }
+
+    /// `CLANCY_LOOP_STUCK`: the lanes where `stopped` holds have been stopped by a limit
+    /// ([`Self::stuck`]).
+    fn mark_stuck(&mut self, stopped: V) {
+        let flag = self.stuck_flag();
+        let f = self.s.m.load(self.cur, flag);
+        let one = self.s.m.i32(1);
+        let v = self.s.m.select(self.cur, stopped, one, f);
+        self.s.m.store(self.cur, flag, v);
+    }
+
+    /// The variable [`Self::stuck`] lives in, made at its first use.
+    fn stuck_flag(&mut self) -> V {
+        if let Some(g) = self.stuck {
+            return g;
+        }
+        let zero = self.s.m.i32(0);
+        let g = self.s.m.private_global("loop_stuck", zero);
+        self.stuck = Some(g);
+        g
     }
 
     /// The loop report ([`super::loop_report`]): the lanes where `stop` holds (stopped by the

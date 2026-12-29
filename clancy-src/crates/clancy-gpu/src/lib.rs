@@ -41,9 +41,14 @@ macro_rules! eprintln {
 }
 
 mod ab;
+pub use ab::{bits_at as ab_bits_at, switch_bit as ab_switch_bit, switch_on as ab_switch_on};
 mod ahead;
+pub use ahead::late as upload_ahead_late;
 mod metrics;
-pub use metrics::note_aim;
+pub use metrics::{note_aim, on as metrics_on};
+/// Processor time and bytes in the places whose switches are compared (`CLANCY_CPU_COUNTS`).
+pub mod cpucounts;
+pub mod streamwait;
 mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
@@ -59,11 +64,18 @@ mod byteviews;
 mod pix;
 mod made;
 mod heaps;
+pub mod heavy;
 mod hitch;
 mod sparse;
 pub mod cardmem;
+mod memrecover;
+mod cardheld;
 mod hostmem;
 mod lowram;
+pub use lowram::{memory_pressure, on_memory_pressure};
+/// A creation refused for want of memory, tried once more after letting go of what is kept.
+mod oomretry;
+mod uploadretry;
 mod pagefile;
 mod drivercache;
 mod poolheap;
@@ -81,6 +93,8 @@ pub mod mips;
 mod gpudetile;
 pub mod monitor;
 mod bufobj;
+/// Which pages of a buffer object changed since they last went up.
+mod pagesums;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
@@ -92,6 +106,8 @@ pub mod bvh;
 pub mod dlss;
 pub mod dlssd;
 pub mod dlssfg;
+/// DLSS INT8: the runtime package loaded before Streamline and NGX (`CLANCY_DLSS_INT8`).
+pub mod dlssint8;
 pub mod gbuffer;
 pub mod latewarp;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
@@ -100,6 +116,9 @@ pub mod mfg;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;
+pub mod rayregen;
+pub mod nrnet;
+mod fsr4model;
 mod fsrfg;
 mod xefg;
 mod mvfg;
@@ -120,8 +139,9 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod f16check;
 mod perf_flags;
-pub use perf_flags::opt_fence_wait;
+pub use perf_flags::{global_table_locks, global_table_locks_ever, opt_fence_wait};
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -134,6 +154,7 @@ pub mod hdr;
 pub(crate) mod hudless;
 mod host;
 pub mod nvapi;
+mod igdext;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
@@ -142,6 +163,7 @@ pub mod object;
 pub mod overlay;
 mod output_mode;
 pub mod pipeline;
+pub mod preloadwindow;
 mod primitive;
 pub mod query;
 pub mod queue;
@@ -161,7 +183,10 @@ mod sampler;
 mod sessionwatch;
 pub mod shader_cache;
 pub mod shader_replace;
+mod show_queue;
 pub mod sharpen;
+pub mod stabilise;
+pub mod xess;
 mod memory;
 mod shadow;
 mod safecopy;
@@ -184,6 +209,7 @@ mod stall;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
+mod warm_release;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;

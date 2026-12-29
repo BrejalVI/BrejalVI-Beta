@@ -695,6 +695,7 @@ fn committed(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Opt
         ..Default::default()
     };
     let mut made: Option<ID3D12Resource> = None;
+    let _took = crate::hitch::DriverCall::of("a ray tracing buffer");
     // SAFETY: plain creation of a buffer.
     let r = unsafe {
         host.device
@@ -812,9 +813,15 @@ const C_COPY_OVERLAP: usize = 55;
 /// Compaction copies refused because the source, when the copy was recorded, no longer had
 /// the compacted size the destination was placed for (built again in between).
 const C_COMPACT_CHANGED: usize = 56;
+/// Updates made full builds short of the title's scratch that took the layer's own
+/// ([`own_scratch`]), and those that could not for the bound over the lists not yet reset or
+/// for want of a buffer.
+const C_SCRATCH_OWN: usize = 57;
+const C_SCRATCH_OWN_HELD: usize = 58;
+const C_SCRATCH_OWN_NONE: usize = 59;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 57;
+const C_REFUSED: usize = 60;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -1196,7 +1203,7 @@ struct Structure {
     /// array (none for a bottom level whose copy was refused, or with no triangles).
     range: Option<Arc<Range>>,
     /// A top level: the copies of the bottom levels alive when it was built.
-    ranges: Option<Arc<Vec<Arc<Range>>>>,
+    ranges: Option<Arc<Ranges>>,
     /// Built with `ALLOW_COMPACTION` (a clone keeps the flag; a compacted structure is not
     /// compacted again).
     compactable: bool,
@@ -1449,6 +1456,9 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
     let old = m.insert(at, s);
+    if new.is_some() || old.as_ref().is_some_and(|s| !s.top) {
+        page_changed(at);
+    }
     if new != old.as_ref().and_then(bottom) {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
     }
@@ -1461,6 +1471,7 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
 fn take_out(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
     if old.as_ref().is_some_and(|s| !s.top) {
+        page_changed(at);
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
     }
     old
@@ -1567,7 +1578,10 @@ struct Live {
     table: Vec<u64>,
     offsets: Vec<u32>,
     holds: Arc<Holds>,
-    ranges: Arc<Vec<Arc<Range>>>,
+    ranges: Arc<Ranges>,
+    /// What it was put together from, by page of the names, in order ([`live_by_pages`]; empty
+    /// where it was made whole).
+    pages: Vec<(u64, Arc<LivePage>)>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Live {}
@@ -1583,7 +1597,16 @@ static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
 /// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {
+    let since = crate::cpucounts::clock();
     let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let live = if crate::perf_flags::rt_live_pages() { live_by_pages(&mut kept) } else { live_whole(&mut kept) };
+    drop(kept);
+    crate::cpucounts::spent(crate::cpucounts::N::LiveNs, since);
+    live
+}
+
+/// [`live`], made from every bottom level of the map.
+fn live_whole(kept: &mut Option<(u64, Arc<Live>)>) -> Arc<Live> {
     let (at, table, offsets, buffers, leases, spans, ranges, omms) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Relaxed);
@@ -1617,13 +1640,162 @@ fn live() -> Arc<Live> {
         let omms = m.iter().flat_map(|m| m.values()).filter(|s| !s.top).filter_map(|s| s.omms.clone()).collect();
         (at, table, offsets, buffers, leases, spans, ranges, omms)
     };
+    crate::cpucounts::add(crate::cpucounts::N::LiveRead, offsets.len() as u64);
     let live = Arc::new(Live {
         table,
         offsets,
-        ranges: Arc::new(ranges),
-        holds: Arc::new(Holds { buffers, leases, spans, omms }),
+        ranges: Arc::new(Ranges { ranges, pages: Vec::new() }),
+        holds: Arc::new(Holds { buffers, leases, spans, omms, pages: Vec::new() }),
+        pages: Vec::new(),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
+    crate::cpucounts::add(crate::cpucounts::N::LiveMade, 1);
+    *kept = Some((at, live.clone()));
+    live
+}
+
+/// A name's page of [`LivePage`]s: the name over 4 MiB, in address order as the names are.
+const LIVE_PAGE_SHIFT: u32 = 22;
+
+/// The bottom levels of the map named in one page ([`LIVE_PAGE_SHIFT`]), as [`Live`] has all of
+/// them: never changed once made. A [`Live`] made later without a change in the page shares it,
+/// and so does what the top levels built from either hold.
+struct LivePage {
+    table: Vec<u64>,
+    offsets: Vec<u32>,
+    holds: Arc<Holds>,
+    ranges: Arc<Ranges>,
+}
+
+/// The pages in which a bottom level was mapped, taken out or put in another's place since
+/// [`live_by_pages`] last took them (`CLANCY_RT_LIVE_PAGES`). Written with the map locked for
+/// writing and taken with it locked for reading, so that no change is in the map and not here.
+/// Every such change, also one [`bottom`] calls none ([`BOTTOMS`] is not counted then, and
+/// [`live`] keeps its table): the pages made at the next count then name just what a whole
+/// table made at it would. Noted in every phase of a run that changes the switch
+/// (`CLANCY_AB`).
+static PAGES_CHANGED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+/// A bottom level at `at` came, went or was replaced (the caller has the map locked for writing).
+fn page_changed(at: u64) {
+    if cfg!(test) || crate::perf_flags::rt_live_pages_ever() {
+        PAGES_CHANGED.lock().unwrap_or_else(|e| e.into_inner()).insert(at >> LIVE_PAGE_SHIFT);
+    }
+}
+
+/// `old`, pages in order, with those of `changed` made again by `make` (`None`: nothing is left
+/// in it), in order.
+fn pages_again<P>(
+    old: &[(u64, Arc<P>)],
+    changed: &BTreeSet<u64>,
+    mut make: impl FnMut(u64) -> Option<P>,
+) -> Vec<(u64, Arc<P>)> {
+    let mut pages = Vec::with_capacity(old.len() + changed.len());
+    let mut old = old.iter().peekable();
+    for &id in changed {
+        while let Some(page) = old.next_if(|p| p.0 < id) {
+            pages.push(page.clone());
+        }
+        let _replaced = old.next_if(|p| p.0 == id);
+        pages.extend(make(id).map(|p| (id, Arc::new(p))));
+    }
+    pages.extend(old.cloned());
+    pages
+}
+
+/// The names of page `id`.
+fn names_of_page(id: u64) -> std::ops::RangeInclusive<u64> {
+    let first = id << LIVE_PAGE_SHIFT;
+    first..=first | ((1 << LIVE_PAGE_SHIFT) - 1)
+}
+
+/// The bottom levels among `structures`, all of one page.
+fn live_page<'a>(structures: impl Iterator<Item = (&'a u64, &'a Structure)>) -> Option<LivePage> {
+    let bottoms: Vec<(&u64, &Structure)> = structures.filter(|(_, s)| !s.top).collect();
+    if bottoms.is_empty() {
+        return None;
+    }
+    let items = bottoms.iter().map(|&(&address, s)| {
+        (
+            false,
+            address,
+            s.gpu,
+            s.range.as_ref().map_or(NONE, |r| r.at as u32),
+            &s.resource,
+            s.lease.as_ref(),
+            s.span.as_ref(),
+            s.range.as_ref(),
+        )
+    });
+    let (table, offsets, buffers, leases, spans, ranges) =
+        live_parts(items, bottoms.len(), |r: &ID3D12Resource| r.as_raw() as usize);
+    let omms = bottoms.iter().filter_map(|(_, s)| s.omms.clone()).collect();
+    Some(LivePage {
+        table,
+        offsets,
+        holds: Arc::new(Holds { buffers, leases, spans, omms, pages: Vec::new() }),
+        ranges: Arc::new(Ranges { ranges, pages: Vec::new() }),
+    })
+}
+
+/// [`live`], put together from the pages of the table made last, those a bottom level changed in
+/// since read from the map again (`CLANCY_RT_LIVE_PAGES`). As the title streams a world past,
+/// bottom levels come and go every frame, and the whole table is some ten thousand of them to
+/// read, with a reference more to each of their parts, while the map is locked. With no table
+/// kept (the first, or one [`let_go_stale_table`] took), every page is made.
+///
+/// What it holds is what the whole one holds, kept as long: a page made again leaves the one it
+/// replaces to the top levels and lists that have it, which hold every bottom level it named.
+fn live_by_pages(kept: &mut Option<(u64, Arc<Live>)>) -> Arc<Live> {
+    let (at, pages, made, read) = {
+        let m = map_read();
+        let at = BOTTOMS.load(Ordering::Relaxed);
+        if let Some((made_at, live)) = kept.as_ref()
+            && *made_at == at
+        {
+            return live.clone();
+        }
+        let mut changed = std::mem::take(&mut *PAGES_CHANGED.lock().unwrap_or_else(|e| e.into_inner()));
+        let old = match kept.as_ref() {
+            // (A table made whole with bottom levels in it, by [`live_whole`], has no pages.)
+            Some((_, live)) if live.table.is_empty() || !live.pages.is_empty() => &live.pages[..],
+            _ => {
+                changed = m.iter().flat_map(|m| m.keys()).map(|at| at >> LIVE_PAGE_SHIFT).collect();
+                &[]
+            }
+        };
+        let mut read = 0;
+        let pages = pages_again(old, &changed, |id| {
+            let page = live_page(m.as_ref()?.range(names_of_page(id)))?;
+            read += page.offsets.len();
+            Some(page)
+        });
+        (at, pages, changed.len(), read)
+    };
+    let count: usize = pages.iter().map(|(_, p)| p.offsets.len()).sum();
+    let mut table = Vec::with_capacity(count * 2);
+    let mut offsets = Vec::with_capacity(count);
+    for (_, page) in &pages {
+        table.extend_from_slice(&page.table);
+        offsets.extend_from_slice(&page.offsets);
+    }
+    let live = Arc::new(Live {
+        table,
+        offsets,
+        ranges: Arc::new(Ranges { ranges: Vec::new(), pages: pages.iter().map(|(_, p)| p.ranges.clone()).collect() }),
+        holds: Arc::new(Holds {
+            buffers: Vec::new(),
+            leases: Vec::new(),
+            spans: Vec::new(),
+            omms: Vec::new(),
+            pages: pages.iter().map(|(_, p)| p.holds.clone()).collect(),
+        }),
+        pages,
+    });
+    TABLES.fetch_add(1, Ordering::Relaxed);
+    crate::cpucounts::add(crate::cpucounts::N::LiveMade, 1);
+    crate::cpucounts::add(crate::cpucounts::N::LiveRead, read as u64);
+    crate::cpucounts::add(crate::cpucounts::N::LivePages, made as u64);
     *kept = Some((at, live.clone()));
     live
 }
@@ -1685,6 +1857,19 @@ struct Holds {
     spans: Vec<Arc<Span>>,
     #[allow(dead_code)]
     omms: Vec<Arc<Omms>>,
+    /// The same of each page's bottom levels, where the table was put together from pages
+    /// ([`live_by_pages`]; the lists above are empty then).
+    #[allow(dead_code)]
+    pages: Vec<Arc<Holds>>,
+}
+
+/// The copies' ranges a [`Live`] names, held while a top level built from it stands or a list
+/// that built or used it is not reset; by page as [`Holds`].
+struct Ranges {
+    #[allow(dead_code)]
+    ranges: Vec<Arc<Range>>,
+    #[allow(dead_code)]
+    pages: Vec<Arc<Ranges>>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Holds {}
@@ -4600,11 +4785,12 @@ fn record_jobs(
         if quantised {
             ready.positions.bind(l);
         }
+        let points = u32::from(broken_are_points());
         for job in &mut jobs {
             for &(g, (source, bias), vertices, stride) in &job.positions {
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
-                    let constants = [vertices, stride, bias as u32, 0];
+                    let constants = [vertices, stride, bias as u32, points];
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, *base + *at);
@@ -4620,7 +4806,7 @@ fn record_jobs(
     written.extend(out.into_iter().chain(kept_out));
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array. Entries stay in job-index order for the cursor below.
-    type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
+    type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Ranges>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
@@ -4699,10 +4885,13 @@ fn record_jobs(
     let mut descs = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate).
-    // Each built structure's scratch position (Ok(title_gpu) or Err(layer_offset)),
+    // Each built structure's scratch position (Ok(a host address: the title's, or own scratch
+    // of a full build short of it) or Err(layer_offset)),
     // scratch byte size, and destination byte size, paired with `descs`.
     let mut scratch_at: Vec<(Result<u64, u64>, u64, u64)> = Vec::new();
     let mut scratch_len = 0u64;
+    // Bytes of own scratch the call's full builds short of the title's took ([`own_scratch_bytes`]).
+    let mut own_used = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
     // A qword of the call's post-build buffer for each structure built with ALLOW_COMPACTION
@@ -4881,6 +5070,22 @@ fn record_jobs(
                         .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l)))),
                 },
             };
+            let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
+            // An update made a full build needs the full build's scratch, more than the title
+            // gave it: the layer's own, made here before the map is locked, where its
+            // destination has room for a full build (else it is refused below anyway).
+            let mut own = match job.scratch {
+                Some((_, range))
+                    if placed.is_some()
+                        && own_scratch_on()
+                        && info.ResultDataMaxSizeInBytes
+                            <= room_for(job.span.as_ref().map(|s| s.1), job.block.as_ref().map(|_| job.range)) =>
+                {
+                    own_scratch_bytes(job.flags & 0x20 != 0, updating, job.top, need, range, own_used)
+                        .and_then(|bytes| own_scratch(bytes).map(|o| (o, bytes)))
+                }
+                _ => None,
+            };
             let mut m = map();
             let m = m.get_or_insert_with(BTreeMap::new);
             let Some((resource, gpu, lease)) = placed else {
@@ -4907,18 +5112,29 @@ fn record_jobs(
                     continue;
                 }
             }
-            let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
             let scratch_pos = match job.scratch {
                 // (an update the layer makes a full build needs the full build's scratch, more
-                // than the title gave it)
-                Some((_, range)) if need > range => {
-                    if let Some(ref p) = job_prepared_omm {
-                        p.note_aborted();
+                // than the title gave it: its own where it was made above, else taken out)
+                Some((_, range)) if need > range => match own.take() {
+                    Some(((made, loan), bytes)) => {
+                        own_used += bytes;
+                        C[C_SCRATCH_OWN].fetch_add(1, Ordering::Relaxed);
+                        said_short(true, need, range);
+                        l.keep(&made);
+                        l.hold(Box::new(loan));
+                        // SAFETY: a live buffer.
+                        Ok(unsafe { made.GetGPUVirtualAddress() })
                     }
-                    C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
-                    gone(m, job.dest);
-                    continue;
-                }
+                    None => {
+                        if let Some(ref p) = job_prepared_omm {
+                            p.note_aborted();
+                        }
+                        C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
+                        said_short(false, need, range);
+                        gone(m, job.dest);
+                        continue;
+                    }
+                },
                 Some((at, _)) => Ok(at),
                 None => {
                     let offset = scratch_len;
@@ -5523,6 +5739,115 @@ fn batch_needs_barrier(
     barrier
 }
 
+/// The layer's own scratch for a bottom level whose update [`record_jobs`] made a full build (no
+/// structure there it may update): the title gave such a build the update's scratch, smaller
+/// than a full build's, and without its own the structure was taken out until its next full
+/// build (missing from reflections and shadows meanwhile). Bounded per build, per call, and
+/// over every list not yet reset (smaller on a card under 10 GB); the buffers are the lists'
+/// and go back when each is reset, after it has run. `CLANCY_RT_OWN_SCRATCH=0` takes the
+/// structure out as before.
+const OWN_SCRATCH_BUILD: u64 = 16 << 20;
+const OWN_SCRATCH_CALL: u64 = 64 << 20;
+const OWN_SCRATCH_HELD: u64 = 128 << 20;
+const OWN_SCRATCH_HELD_SMALL: u64 = 64 << 20;
+
+/// Bytes of own scratch the lists not yet reset hold ([`OwnScratch`]).
+static OWN_SCRATCH_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a full build short of scratch may take the layer's own (`CLANCY_RT_OWN_SCRATCH`, on
+/// unless `0`).
+fn own_scratch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on =
+            std::env::var_os("CLANCY_RT_OWN_SCRATCH").is_none() || clancy_core::switch::on("CLANCY_RT_OWN_SCRATCH");
+        tracing::info!(
+            on,
+            build_mb = OWN_SCRATCH_BUILD >> 20,
+            call_mb = OWN_SCRATCH_CALL >> 20,
+            held_mb = OWN_SCRATCH_HELD >> 20,
+            held_small_card_mb = OWN_SCRATCH_HELD_SMALL >> 20,
+            "host ray tracing: a bottom level's update made a full build that needs more scratch than the title \
+             gave it takes the layer's own (CLANCY_RT_OWN_SCRATCH)"
+        );
+        on
+    })
+}
+
+/// The bytes of own scratch (whole pieces of [`crate::heaps::STEP`], what a buffer takes of a
+/// heap, so the bounds count the memory held) a build whose title scratch `range` is shorter than its
+/// `need` may take, with `call` bytes taken already in its call: only a bottom level's update
+/// (`asked_update`) made a full build (`updating` false), within the bound of one build and of
+/// one call. Any other short build is refused as before.
+fn own_scratch_bytes(asked_update: bool, updating: bool, top: bool, need: u64, range: u64, call: u64) -> Option<u64> {
+    if !asked_update || updating || top || need <= range {
+        return None;
+    }
+    let bytes = need.max(1).checked_next_multiple_of(crate::heaps::STEP)?;
+    (bytes <= OWN_SCRATCH_BUILD && call.checked_add(bytes)? <= OWN_SCRATCH_CALL).then_some(bytes)
+}
+
+/// Counts `bytes` into `out` if the sum stays within `cap`; whether it did.
+fn take_within(out: &AtomicU64, bytes: u64, cap: u64) -> bool {
+    out.fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| held.checked_add(bytes).filter(|&n| n <= cap))
+        .is_ok()
+}
+
+/// Bytes of own scratch counted in `out` ([`OWN_SCRATCH_OUT`]) until dropped: with its list's
+/// reset, or at once when no buffer was made.
+struct OwnScratch {
+    out: &'static AtomicU64,
+    bytes: u64,
+}
+
+impl Drop for OwnScratch {
+    fn drop(&mut self) {
+        self.out.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+/// A buffer of `bytes` of own scratch and its count, within the bound over the lists not yet
+/// reset; `None` (nothing counted) past the bound or with no buffer.
+fn own_scratch(bytes: u64) -> Option<(ID3D12Resource, OwnScratch)> {
+    let cap = if crate::cardmem::small_card() == Some(true) { OWN_SCRATCH_HELD_SMALL } else { OWN_SCRATCH_HELD };
+    if !take_within(&OWN_SCRATCH_OUT, bytes, cap) {
+        C[C_SCRATCH_OWN_HELD].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let loan = OwnScratch { out: &OWN_SCRATCH_OUT, bytes };
+    let Some(made) = buffer(bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing own scratch") else {
+        C[C_SCRATCH_OWN_NONE].fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    Some((made, loan))
+}
+
+/// Builds short of scratch, own scratch taken or not, since the start ([`said_short`]).
+static SHORT_SEEN: AtomicU64 = AtomicU64::new(0);
+static SHORT_OWN: AtomicU64 = AtomicU64::new(0);
+
+/// Logs a build short of scratch (`own`: built with the layer's own, else taken out) at the
+/// first and each power of two since the start, so the log tells how often without a line
+/// each time.
+fn said_short(own: bool, need: u64, range: u64) {
+    let own_total = if own { SHORT_OWN.fetch_add(1, Ordering::Relaxed) + 1 } else { SHORT_OWN.load(Ordering::Relaxed) };
+    let seen = SHORT_SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if seen.is_power_of_two() {
+        tracing::info!(
+            seen,
+            own_total,
+            taken_out_total = seen - own_total,
+            this_one = if own { "own scratch" } else { "taken out" },
+            need,
+            range,
+            held_mb = OWN_SCRATCH_OUT.load(Ordering::Relaxed) as f64 / (1 << 20) as f64,
+            "host ray tracing: an update made a full build needs more scratch than the title gave it; with \
+             own scratch it is built, else it is taken out until its next full build (said at the 1st, 2nd, \
+             4th, 8th... since the start; CLANCY_RT_OWN_SCRATCH)"
+        );
+    }
+}
+
 /// The bytes a build writes at its destination: an update, the standing structure's size
 /// (`standing`; the full build's where none is mapped); a full build, `full`.
 fn bytes_written(updating: bool, standing: Option<u64>, full: u64) -> u64 {
@@ -5882,6 +6207,24 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// Bytes of vertex format 16's header before the vertex buffer ([`POSITIONS`]).
 const HEADER: u64 = 32;
 
+/// `CLANCY_RT_BROKEN_POINTS` (read once), on by default on AMD cards: a packed vertex whose header is
+/// not loaded yet, and so gives no number, is written as zeros by [`POSITIONS`] in place of NaN. NaN
+/// makes its triangle inactive, and D3D12 lets no update of a structure turn a triangle on or off,
+/// which the header's arrival then does; with zeros it is active with no area, and no ray meets it.
+fn broken_are_points() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let name = "CLANCY_RT_BROKEN_POINTS";
+        let on = if std::env::var_os(name).is_some() {
+            clancy_core::switch::on(name)
+        } else {
+            crate::host::host().is_some_and(|h| h.is_amd())
+        };
+        tracing::info!(on, "ray tracing: a packed vertex whose header is not loaded is a point (CLANCY_RT_BROKEN_POINTS; on for AMD cards)");
+        on
+    })
+}
+
 /// [`POSITIONS`] on the CPU, for the report: one vertex (dwords `d0`, `d1`) with its geometry's
 /// header (8 dwords).
 #[cfg(feature = "diagnostics")]
@@ -5905,7 +6248,7 @@ fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
 /// p = (a, b, c) * scale + offset per component. The mode orders p's components as x, y, z:
 /// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2).
 const POSITIONS: &str = r"
-cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
+cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint points; };
 ByteAddressBuffer vb : register(t0);
 RWByteAddressBuffer outb : register(u0);
 [numthreads(64, 1, 1)]
@@ -5915,13 +6258,23 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint4 head = vb.Load4(bias);
     float3 offset = asfloat(head.xyz);
     float3 scale = asfloat(vb.Load3(bias + 16u));
+    // With `points` the header decides for the whole shape, by the farthest a vertex of it can lie
+    // (24 bits a component): some vertices at zero and their neighbours far off would be triangles
+    // that rays meet.
+    if (points != 0u) {
+        uint3 far = asuint(abs(offset) + abs(scale) * 16777216.0f) & 0x7FFFFFFFu;
+        if (far.x > 0x501502F9u || far.y > 0x501502F9u || far.z > 0x501502F9u) {
+            outb.Store3(12u * v, uint3(0u, 0u, 0u));
+            return;
+        }
+    }
     uint2 d = vb.Load2(bias + 32u + stride * v);
     float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
     float3 p = q * scale + offset;
     float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
     uint3 u = asuint(o);
     uint3 m = u & 0x7FFFFFFFu;
-    // Map NaN, +/-Inf, or |coord| > 1e10 (0x501502F9) to quiet NaN (DXR inactive triangle).
+    // NaN, +/-Inf, or |coord| > 1e10 (0x501502F9): quiet NaN (a DXR inactive triangle).
     if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
         u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
     }
@@ -7025,7 +7378,9 @@ pub(crate) fn report(frames: f64) {
              a block {:.2}; structure buffers kept aside for meeting streamed memory's range {:.2}, met it when it \
              was reserved {} (must be 0); the title's failed allocations {}; builds refused for their scratch in \
              the title's buffer: none named {:.2}, not memory the card owns {:.2}, smaller than the host's need \
-             {:.2}, a host address not on 256 bytes {:.2} (all must be 0)",
+             {:.2}, a host address not on 256 bytes {:.2} (all must be 0); updates made full builds short of \
+             it built with the layer's own scratch {:.2} (none for the bound over the lists {:.2}, for want of a \
+             buffer {:.2}; {:.1} MB held now, CLANCY_RT_OWN_SCRATCH)",
             mb(arena_bytes),
             mb(other_bytes),
             per(C_BLOCKS_MADE),
@@ -7044,6 +7399,10 @@ pub(crate) fn report(frames: f64) {
             per(C_SCRATCH_NOT_OWNED),
             per(C_SCRATCH_SHORT),
             per(C_SCRATCH_UNALIGNED),
+            per(C_SCRATCH_OWN),
+            per(C_SCRATCH_OWN_HELD),
+            per(C_SCRATCH_OWN_NONE),
+            mb(OWN_SCRATCH_OUT.load(Ordering::Relaxed)),
         );
     }
     for (class, what) in [(Class::Positions, "the positions' pool"), (Class::Structures, "blocks of the title's structure memory")] {
@@ -7507,6 +7866,20 @@ mod meshlet_bounds_tests {
                 12,
             ));
             assert_eq!(out, vec![0x7FC0_0000; 3], "failed to sanitize {bad_offset:?}");
+            let points = to_u32s(run_pass(
+                &positions,
+                &POSITIONS_ROOT,
+                &build_pos(bad_offset, [1.0, 1.0, 1.0]),
+                &[1, 8, 0, 1],
+                12,
+            ));
+            assert_eq!(points, vec![0; 3], "not a point: {bad_offset:?}");
+        }
+        // The header decides for the whole shape: this vertex is in range, others of it may not be.
+        for (scale, want) in [(1.0e4f32, [0u32; 3]), (0.5, [0.5f32.to_bits(); 3])] {
+            let bytes = build_pos([0.0; 3], [scale; 3]);
+            let out = to_u32s(run_pass(&positions, &POSITIONS_ROOT, &bytes, &[1, 8, 0, 1], 12));
+            assert_eq!(out, want, "scale {scale}");
         }
 
         // 10. INSTANCES: a transform with a value no structure can take is the identity with mask
@@ -7671,6 +8044,92 @@ mod give_sizes_tests {
 #[cfg(test)]
 mod live_parts_tests {
     use super::live_parts;
+
+    /// The table put together from pages, those with a change made again, is at every moment
+    /// the one made from the whole map: over random sequences of structures that come, go, are
+    /// replaced and change level, crowded in a few pages and strewn over many.
+    #[test]
+    fn a_table_by_pages_is_the_whole_table() {
+        use super::{LIVE_PAGE_SHIFT, names_of_page, pages_again};
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::Arc;
+
+        /// (top, card address, copy's offset, buffer, lease, span, range)
+        type One = (bool, u64, u32, u16, Option<u32>, Option<u32>, Option<u32>);
+        type Parts = (Vec<u64>, Vec<u32>, Vec<u16>, Vec<u32>, Vec<u32>, Vec<u32>);
+        fn parts<'a>(of: impl Iterator<Item = (&'a u64, &'a One)>) -> Parts {
+            let items =
+                of.map(|(&at, s)| (s.0, at, s.1, s.2, &s.3, s.4.as_ref(), s.5.as_ref(), s.6.as_ref()));
+            live_parts(items, 0, |b| usize::from(*b))
+        }
+        let mut seed = 0x0123_4567_89ab_cdefu64;
+        let mut below = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut unchanged_pages = 0;
+        for names in [40u64, 3_000] {
+            let mut map: BTreeMap<u64, One> = BTreeMap::new();
+            let mut changed: BTreeSet<u64> = BTreeSet::new();
+            let mut pages: Vec<(u64, Arc<Parts>)> = Vec::new();
+            for step in 0..4_000u32 {
+                for _ in 0..below(12) {
+                    // Three areas far apart, as the blocks and streamed memory are; and the
+                    // first and last names of a page.
+                    let k = below(names);
+                    let at = match k % 4 {
+                        0 => 0x10_0000_0000 + k * 0x1_0100,
+                        1 => 0x7f00_0000_0000 + k * 0x3f_ff00,
+                        2 => (k << LIVE_PAGE_SHIFT) - 256 * (k / 4 % 2),
+                        _ => 0x400 * k,
+                    };
+                    let old = if below(3) == 0 {
+                        map.remove(&at)
+                    } else {
+                        let id = step * 16 + below(16) as u32;
+                        let some = |yes: u64| (yes != 0).then_some(id);
+                        let new = (below(9) == 0, id.into(), id, below(20) as u16, some(below(2)), some(below(2)), some(below(5)));
+                        // (as `put`: a structure put over another of either level)
+                        if !new.0 {
+                            changed.insert(at >> LIVE_PAGE_SHIFT);
+                        }
+                        map.insert(at, new)
+                    };
+                    if old.is_some_and(|s| !s.0) {
+                        changed.insert(at >> LIVE_PAGE_SHIFT);
+                    }
+                }
+                // Not every change is followed by a top level's build; now and then the table
+                // kept is let go, and every page is made.
+                if below(3) == 0 {
+                    continue;
+                }
+                if below(40) == 0 {
+                    pages.clear();
+                    changed = map.keys().map(|at| at >> LIVE_PAGE_SHIFT).collect();
+                }
+                let before = pages.clone();
+                pages = pages_again(&pages, &std::mem::take(&mut changed), |id| {
+                    let page = parts(map.range(names_of_page(id)));
+                    (!page.1.is_empty()).then_some(page)
+                });
+                unchanged_pages += pages.iter().filter(|p| before.iter().any(|b| Arc::ptr_eq(&b.1, &p.1))).count();
+                let whole = parts(map.iter());
+                let each = |f: fn(&Parts) -> &Vec<u32>| pages.iter().flat_map(|p| f(&p.1).clone()).collect::<Vec<u32>>();
+                assert_eq!(pages.iter().flat_map(|p| p.1.0.clone()).collect::<Vec<u64>>(), whole.0, "names, step {step}");
+                assert_eq!(each(|p| &p.1), whole.1, "offsets, step {step}");
+                assert_eq!(each(|p| &p.3), whole.3, "leases, step {step}");
+                assert_eq!(each(|p| &p.4), whole.4, "spans, step {step}");
+                assert_eq!(each(|p| &p.5), whole.5, "ranges, step {step}");
+                // (a buffer that lies under several pages is held by each)
+                let held: BTreeSet<u16> = pages.iter().flat_map(|p| p.1.2.clone()).collect();
+                assert_eq!(held, whole.2.iter().copied().collect(), "buffers, step {step}");
+            }
+        }
+        assert!(unchanged_pages > 10_000, "pages are shared: {unchanged_pages}");
+    }
 
     #[test]
     fn live_parts_keeps_entry_arrays_aligned_and_filters_optional_holds() {
@@ -7872,6 +8331,84 @@ mod live_parts_tests {
         assert_eq!(room_for(None, None), u64::MAX);
         // The reported case: a 64,896-byte rebuild into a compacted structure's 42,112 bytes.
         assert!(bytes_written(false, Some(42_112), 64_896) > room_for(Some(65_536), Some(42_112)));
+    }
+
+    #[test]
+    fn only_an_update_made_a_full_build_takes_own_scratch() {
+        use super::own_scratch_bytes;
+        // A bottom level's update made a full build, 1025 bytes of need in 256 of range: one
+        // 64 KiB piece of a heap, what it holds.
+        assert_eq!(own_scratch_bytes(true, false, false, 1025, 256, 0), Some(64 << 10));
+        // It fits: no own scratch.
+        assert_eq!(own_scratch_bytes(true, false, false, 256, 256, 0), None);
+        // An update kept as one, a build the title asked as one, a top level: refused as before.
+        assert_eq!(own_scratch_bytes(true, true, false, 1025, 256, 0), None);
+        assert_eq!(own_scratch_bytes(false, false, false, 1025, 256, 0), None);
+        assert_eq!(own_scratch_bytes(true, false, true, 1025, 256, 0), None);
+        // A need of 1 against no range still takes one piece.
+        assert_eq!(own_scratch_bytes(true, false, false, 1, 0, 0), Some(64 << 10));
+    }
+
+    #[test]
+    fn own_scratch_is_bounded_per_build_and_per_call() {
+        use super::{OWN_SCRATCH_BUILD, OWN_SCRATCH_CALL, own_scratch_bytes};
+        const MIB: u64 = 1 << 20;
+        assert_eq!(OWN_SCRATCH_BUILD, 16 * MIB);
+        assert_eq!(OWN_SCRATCH_CALL, 64 * MIB);
+        // One build: at most 16 MiB.
+        assert_eq!(own_scratch_bytes(true, false, false, 16 * MIB, 256, 0), Some(16 * MIB));
+        assert_eq!(own_scratch_bytes(true, false, false, 16 * MIB + 1, 256, 0), None);
+        // One call: four of 16 MiB, not a fifth; a smaller one still fits what is left.
+        let mut call = 0;
+        for _ in 0..4 {
+            call += own_scratch_bytes(true, false, false, 16 * MIB, 256, call).unwrap();
+        }
+        assert_eq!(call, 64 * MIB);
+        assert_eq!(own_scratch_bytes(true, false, false, 16 * MIB, 256, call), None);
+        assert_eq!(own_scratch_bytes(true, false, false, 1, 0, call), None);
+        assert_eq!(own_scratch_bytes(true, false, false, 16 * MIB, 256, 48 * MIB + 64 * 1024), None);
+        assert_eq!(own_scratch_bytes(true, false, false, 1, 0, 64 * MIB - 64 * 1024), Some(64 * 1024));
+        assert_eq!(own_scratch_bytes(true, false, false, 1, 0, 64 * MIB - 256), None);
+        // Small builds count the 64 KiB piece each holds: 1,000 of 8 KiB are 62.5 MiB, not 7.8,
+        // and the call takes no more than 1,024 of them.
+        let mut call = 0;
+        let mut taken = 0;
+        while let Some(bytes) = own_scratch_bytes(true, false, false, 8 << 10, 256, call) {
+            assert_eq!(bytes, 64 << 10);
+            call += bytes;
+            taken += 1;
+        }
+        assert_eq!((taken, call), (1024, 64 * MIB));
+        // No overflow at the edge of u64.
+        assert_eq!(own_scratch_bytes(true, false, false, 256, 0, u64::MAX), None);
+        assert_eq!(own_scratch_bytes(true, false, false, u64::MAX, 0, 0), None);
+    }
+
+    #[test]
+    fn own_scratch_held_is_bounded_and_given_back() {
+        use super::{OWN_SCRATCH_HELD, OWN_SCRATCH_HELD_SMALL, OwnScratch, take_within};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        const MIB: u64 = 1 << 20;
+        assert_eq!((OWN_SCRATCH_HELD, OWN_SCRATCH_HELD_SMALL), (128 * MIB, 64 * MIB));
+        static OUT: AtomicU64 = AtomicU64::new(0);
+        let cap = OWN_SCRATCH_HELD_SMALL;
+        let mut loans = Vec::new();
+        for _ in 0..4 {
+            assert!(take_within(&OUT, 16 * MIB, cap));
+            loans.push(OwnScratch { out: &OUT, bytes: 16 * MIB });
+        }
+        assert_eq!(OUT.load(Ordering::Relaxed), 64 * MIB);
+        // Past the bound: refused, nothing counted.
+        assert!(!take_within(&OUT, 256, cap));
+        assert_eq!(OUT.load(Ordering::Relaxed), 64 * MIB);
+        // A list reset gives its bytes back, and the room is had again.
+        loans.pop();
+        assert_eq!(OUT.load(Ordering::Relaxed), 48 * MIB);
+        assert!(take_within(&OUT, 16 * MIB, cap));
+        loans.push(OwnScratch { out: &OUT, bytes: 16 * MIB });
+        drop(loans);
+        assert_eq!(OUT.load(Ordering::Relaxed), 0);
+        assert!(!take_within(&OUT, u64::MAX, u64::MAX - 1));
     }
 
     #[test]
@@ -8083,11 +8620,85 @@ mod compaction_tests {
     fn top_level_now(at: u64, lease: &Arc<Lease>) -> (u64, bool) {
         let live = live();
         let gpu = live.table.chunks(2).find(|e| e[0] == at).unwrap()[1];
-        (gpu, live.holds.leases.iter().any(|l| Arc::ptr_eq(l, lease)))
+        // (by pages, as by default, the leases are held by the table's pages)
+        (gpu, kept_by(&live.holds).0.contains(&Arc::as_ptr(lease)))
     }
 
     fn end(at: u64) {
         map().as_mut().and_then(|m| gone(m, at));
+    }
+
+    /// Every part `holds` keeps: the leases, and the buffers as raw pointers.
+    fn kept_by(holds: &Holds) -> (Vec<*const Lease>, std::collections::BTreeSet<usize>) {
+        let mut all = (Vec::new(), std::collections::BTreeSet::new());
+        for h in std::iter::once(holds).chain(holds.pages.iter().map(|p| &**p)) {
+            all.0.extend(h.leases.iter().map(Arc::as_ptr));
+            all.1.extend(h.buffers.iter().map(|b| b.as_raw() as usize));
+        }
+        all
+    }
+
+    /// The table by pages against the whole one on the real map, with real ranges of slabs; what
+    /// has ended is in no table made after, and its range is kept by a table made before for as
+    /// long as that one stands, and no longer.
+    #[test]
+    fn a_table_by_pages_names_and_holds_what_the_whole_one_does() {
+        let _one = alone();
+        if host().is_none() {
+            eprintln!("skipped: no host GPU here");
+            return;
+        }
+        let mut seed = 77u64;
+        let mut below = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let name = |k: u64| 0x5100_0000_0000 + k * 0x19_0000;
+        let mut kept = None;
+        let mut before: Vec<Arc<Live>> = Vec::new();
+        for step in 0..400 {
+            for _ in 0..below(6) {
+                let at = name(below(64));
+                if below(3) == 0 { end(at) } else { record(at, &lease()) }
+            }
+            let paged = live_by_pages(&mut kept);
+            let whole = live_whole(&mut None);
+            assert_eq!(paged.table, whole.table, "step {step}");
+            assert_eq!(paged.offsets, whole.offsets, "step {step}");
+            assert_eq!(kept_by(&paged.holds), kept_by(&whole.holds), "step {step}");
+            before.push(paged);
+            if below(4) == 0 {
+                before.clear();
+            }
+            if below(50) == 0 {
+                // The sweep let it go.
+                kept = None;
+            }
+        }
+        // A structure ends: no table names it from then on.
+        let (at, mine) = (name(100), lease());
+        let weak = Arc::downgrade(&mine);
+        record(at, &mine);
+        drop(mine);
+        let older = live_by_pages(&mut kept);
+        assert!(older.table.chunks(2).any(|e| e[0] == at));
+        end(at);
+        let newer = live_by_pages(&mut kept);
+        assert!(!newer.table.chunks(2).any(|e| e[0] == at), "a structure that ended is given as alive");
+        // A top level built from the older table names it: its range is another structure's only
+        // once that has gone.
+        assert!(weak.strong_count() > 0, "its range went back while a top level may name it");
+        before.clear();
+        drop(older);
+        // (what `let_go` keeps goes with its own order of lists; the tables keep nothing)
+        assert!(!kept_by(&newer.holds).0.contains(&weak.as_ptr()));
+        assert!(!kept_by(&live_whole(&mut None).holds).0.contains(&weak.as_ptr()));
+        for k in 0..64 {
+            end(name(k));
+        }
+        assert!(!live_by_pages(&mut kept).table.chunks(2).any(|e| (name(0)..=name(64)).contains(&e[0])));
     }
 
     #[test]

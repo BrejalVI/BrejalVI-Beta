@@ -114,6 +114,8 @@
 //! Here a block or an emptied small page that a read the layer serves still
 //! writes ([`install`]'s question, answered by the storage queue) rests
 //! until it does not, and is looked at again before the next block is taken.
+//! Of a small page with other owners only the slots still written rest, and
+//! are looked at again before their class takes a new page.
 //! The title's count leaves at the release, as the title's does.
 //!
 //! **Checks.** A wrong hand-out corrupts memory silently. Every hand-out is
@@ -374,6 +376,7 @@ const BUDGET_TITLES: u8 = 0;
 const BUDGET_ASKED: u8 = 1;
 const BUDGET_AUTO: u8 = 2;
 const BUDGET_RAISED: u8 = 3;
+const BUDGET_ROOM: u8 = 4;
 
 /// [`BUDGET_FROM`] in words, for the refusal line.
 fn budget_from(from: u8) -> &'static str {
@@ -381,6 +384,7 @@ fn budget_from(from: u8) -> &'static str {
         BUDGET_ASKED => "asked for at launch",
         BUDGET_AUTO => "automatic for this card's memory",
         BUDGET_RAISED => "raised for a card of 14 GiB or more (CLANCY_STREAM_POOL_12G)",
+        BUDGET_ROOM => "the title's own, raised by the card's room (CLANCY_SERIES_S_TEXTURE_ROOM)",
         _ => "the title's own",
     }
 }
@@ -574,6 +578,11 @@ fn lower_budget() {
             return;
         }
     }
+    let room_card = (uma == Some(false)).then(|| {
+        let dedicated = host.map_or(0, crate::host::Host::adapter_memory);
+        let named = crate::cardmem::asked();
+        if named != 0 && named < dedicated { named } else { dedicated }
+    });
     let source = if asked != 0 {
         "--stream-budget"
     } else if uma == Some(true) {
@@ -604,6 +613,10 @@ fn lower_budget() {
         }
     };
     if asked == 0 {
+        // The title's budget stands: on a card, it may rise by the card's room.
+        if let Some(card) = room_card {
+            open_room(card);
+        }
         return;
     }
     let t = title();
@@ -1057,6 +1070,31 @@ struct Block {
 struct Small {
     gpu: bool,
     used: u16,
+    /// Slots given back that a storage read still writes: neither handed out
+    /// nor free.
+    resting: u16,
+}
+
+impl Small {
+    /// The slots that are not free.
+    fn taken(self) -> u16 {
+        self.used | self.resting
+    }
+}
+
+/// The slots of `mask` (not 0) in the small page at `base` that a storage
+/// read writes, by `written` (of an address and a length). Asked of the whole
+/// run first: seldom is any of it written.
+fn slots_written(base: usize, mask: u16, mut written: impl FnMut(usize, usize) -> bool) -> u16 {
+    let first = mask.trailing_zeros() as usize;
+    let end = 16 - mask.leading_zeros() as usize;
+    if !written(base + first * SLOT, (end - first) * SLOT) {
+        return 0;
+    }
+    if end - first == 1 {
+        return mask;
+    }
+    (first..end).filter(|&i| mask >> i & 1 != 0 && written(base + i * SLOT, SLOT)).fold(0, |m, i| m | 1 << i)
 }
 
 /// The longest run of free slots in a small page's bitmap: its start and
@@ -1156,6 +1194,8 @@ struct State {
     /// page, order and committed pages): free again once it does not
     /// ([`State::settle`]).
     resting: Vec<(u32, usize, u32)>,
+    /// The small pages with resting slots, each once.
+    resting_small: Vec<u32>,
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
@@ -1196,6 +1236,7 @@ impl State {
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
+            resting_small: Vec::new(),
             counted: 0,
         }
     }
@@ -1219,9 +1260,13 @@ impl State {
     }
 
     fn written_at(base: usize, page: u32, order: usize) -> bool {
+        Self::range_written(base + page as usize * PAGE, PAGE << order)
+    }
+
+    fn range_written(at: usize, len: usize) -> bool {
         let Some(f) = IN_FLIGHT.get() else { return false };
         let started = std::time::Instant::now();
-        let written = f(base + page as usize * PAGE, PAGE << order);
+        let written = f(at, len);
         add(IN_FLIGHT_ASKS, 1);
         add(IN_FLIGHT_NS, started.elapsed().as_nanos() as u64);
         written
@@ -1367,7 +1412,7 @@ impl State {
     }
 
     fn index(&mut self, page: u32, s: Small, on: bool) {
-        let run = if s.used == u16::MAX { 0 } else { longest_free(s.used).1 } as usize;
+        let run = longest_free(s.taken()).1 as usize;
         if run == 0 {
             return;
         }
@@ -1386,17 +1431,42 @@ impl State {
         self.index(page, s, true);
     }
 
+    /// The resting slots of the class whose reads are done are free again.
+    fn settle_slots(&mut self, gpu: bool) {
+        let mut pages = std::mem::take(&mut self.resting_small);
+        pages.retain(|&page| {
+            let mut s = self.small[&page];
+            if s.gpu == gpu {
+                let still = slots_written(self.address(page), s.resting, Self::range_written);
+                if still != s.resting {
+                    s.resting = still;
+                    self.set_small(page, s);
+                }
+            }
+            s.resting != 0
+        });
+        self.resting_small = pages;
+    }
+
+    /// The first small page of the class with `n` free slots in a row.
+    fn page_with_run(&self, n: u32, gpu: bool) -> Option<u32> {
+        (n as usize..=16).filter_map(|run| self.runs[usize::from(gpu)][run].first().copied()).min()
+    }
+
     /// `n` slots (1 to 16) in a small page of the class, from an existing
     /// page if one has them; a new page adds 64 KiB to the title's count,
     /// unless it stands at the budget.
     fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Option<usize> {
         if n <= 15 {
-            let found = (n as usize..=16)
-                .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
-                .min();
+            let mut found = self.page_with_run(n, gpu);
+            // Each ask takes the storage scheduler's lock: only before a new page.
+            if found.is_none() && !self.resting_small.is_empty() {
+                self.settle_slots(gpu);
+                found = self.page_with_run(n, gpu);
+            }
             if let Some(page) = found {
                 let mut s = self.small[&page];
-                let slot = first_fit(s.used, n).expect("a page indexed by its longest free run has it");
+                let slot = first_fit(s.taken(), n).expect("a page indexed by its longest free run has it");
                 s.used |= (((1u32 << n) - 1) as u16) << slot;
                 self.set_small(page, s);
                 return Some(self.address(page) + slot as usize * SLOT);
@@ -1422,7 +1492,7 @@ impl State {
         }
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
-        self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
+        self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16, resting: 0 });
         add(SMALL_PAGES, 1);
         Some(self.address(page))
     }
@@ -1430,18 +1500,20 @@ impl State {
     /// Gives back `n` slots from `address` (the title's
     /// `xmem_pager_free_small`): a page handed out as a one-page block
     /// becomes a small page first, all of its slots handed out; a small page
-    /// emptied goes back, and takes 64 KiB from the title's count.
-    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str) {
+    /// emptied goes back, and takes 64 KiB from the title's count. `told`:
+    /// the title had the address, so a storage read may write there; the
+    /// slots one still writes rest.
+    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str, told: bool) -> bool {
         let Some(page) = self.page_of(address) else {
             breach(format_args!("{what}: {address:#x} is outside the arena; nothing is given back"));
-            return;
+            return false;
         };
         let slot = ((address - self.address(page)) / SLOT) as u32;
         if n == 0 || slot + n > 16 || !address.is_multiple_of(SLOT) {
             breach(format_args!(
                 "{what}: {n} slots from {address:#x} do not lie in one small page; nothing is given back"
             ));
-            return;
+            return false;
         }
         if !self.small.contains_key(&page) {
             match self.blocks.get(&page) {
@@ -1449,14 +1521,14 @@ impl State {
                     let gpu = b.kind == Kind::Gpu;
                     self.blocks.remove(&page);
                     // Its 64 KiB stay counted, as the small page's.
-                    self.set_small(page, Small { gpu, used: u16::MAX });
+                    self.set_small(page, Small { gpu, used: u16::MAX, resting: 0 });
                     add(MADE_SMALL, 1);
                 }
                 _ => {
                     breach(format_args!(
                         "{what}: {n} slots from {address:#x}, a page that is no small page; nothing is given back"
                     ));
-                    return;
+                    return false;
                 }
             }
         }
@@ -1468,7 +1540,7 @@ impl State {
                  given back",
                 s.used
             ));
-            return;
+            return false;
         }
         s.used &= !mask;
         // The buffers whose memory lies in the slots have their pieces
@@ -1476,8 +1548,20 @@ impl State {
         crate::pieces::released(address, (n as usize) << 12);
         crate::rt::released(address, (n as usize) << 12);
         if s.used != 0 {
+            let written = if told { slots_written(self.address(page), mask, Self::range_written) } else { 0 };
+            if written != 0 {
+                if s.resting == 0 {
+                    self.resting_small.push(page);
+                }
+                s.resting |= written;
+                add(RESTED_SLOTS, u64::from(written.count_ones()));
+            }
             self.set_small(page, s);
-            return;
+            return true;
+        }
+        // The whole page rests from here where a read writes it (`give`).
+        if s.resting != 0 {
+            self.resting_small.retain(|&p| p != page);
         }
         self.index(page, self.small[&page], false);
         self.small.remove(&page);
@@ -1488,6 +1572,7 @@ impl State {
         // The title's pager unmaps it for both processors.
         let at = self.address(page);
         crate::texevents::unmapped(at, PAGE);
+        true
     }
 }
 
@@ -1622,7 +1707,7 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> bool {
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
-                st.unslot(t, at, slots_for(s), "a refused map's hand-out back");
+                st.unslot(t, at, slots_for(s), "a refused map's hand-out back", false);
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
                 let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
@@ -1675,6 +1760,11 @@ fn slots_for(size: u64) -> u32 {
 /// # Safety
 /// As [`alloc_map`].
 pub unsafe fn free_map(map: *mut u8) {
+    // The textures made for placed views of the GPU memory given back
+    // (`CLANCY_PLACED_UNMAP_RELEASE`): detached under the locks, told and
+    // handed to the running submissions after both are let go (made first,
+    // so it drops last, on every return).
+    let mut placed = crate::resource::PlacedUnmapped::new();
     let t = Locked::take();
     // SAFETY: the map's header, by the contract.
     let (mut virtuals, physicals, kept) =
@@ -1702,11 +1792,18 @@ pub unsafe fn free_map(map: *mut u8) {
              first to one before the last, as here"
         ));
     }
+    // The GPU ranges given back, for the placed textures in them.
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
     for i in 0..virtuals + physicals {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
         if size < BIG {
-            st.unslot(&t, at, slots_for(size), "a map's small chunk");
+            let slots = slots_for(size);
+            // Slots of a small page can be handed out again before the
+            // page goes back: their placed textures go now.
+            if st.unslot(&t, at, slots, "a map's small chunk", true) && gpu {
+                ranges.push((at as u64, u64::from(slots) * SLOT as u64));
+            }
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
         }
@@ -1718,8 +1815,11 @@ pub unsafe fn free_map(map: *mut u8) {
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
             crate::texevents::unmapped(at, bytes as usize);
+            ranges.push((at as u64, bytes));
         }
     }
+    // Under both locks, which keep the memory from being handed out again.
+    placed.take(&ranges);
     t.settle();
     // Refused threads start their streak again: something may fit now.
     GIVEN_BACK.fetch_add(1, Relaxed);
@@ -1753,7 +1853,7 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
             return;
         }
         if kept & 0xF != 0 {
-            st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim");
+            st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim", true);
         }
         return;
     }
@@ -1769,7 +1869,7 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
     }
     let n = slots_for(size);
     if u32::from(kept) < n {
-        st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk");
+        st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk", true);
     }
 }
 
@@ -1801,6 +1901,9 @@ const TRIMS: usize = 13;
 const REFUSED_BUDGET: usize = 14;
 const REFUSED_MAPS: usize = 15;
 const REFUSED_ROOM: usize = 16;
+/// Slots given back while a storage read wrote them, on a page with other
+/// owners.
+const RESTED_SLOTS: usize = 20;
 const RESTED: usize = 21;
 const COMMITS: usize = 22;
 const DECOMMITS: usize = 23;
@@ -1899,8 +2002,8 @@ pub(crate) fn pool_minute() -> Option<PoolMinute> {
         used,
         budget,
         from: budget_from(BUDGET_FROM.load(Relaxed)),
-        base: ELASTIC_BASE.load(Relaxed),
-        most: ELASTIC_MOST.load(Relaxed),
+        base: room_now().map_or(ELASTIC_BASE.load(Relaxed), |(own, _)| own),
+        most: if room_now().is_some() { ROOM_MOST.load(Relaxed) } else { ELASTIC_MOST.load(Relaxed) },
         refused: REFUSED_TOTAL.load(Relaxed),
     })
 }
@@ -1956,6 +2059,209 @@ static ELASTIC_CALM_FRAMES: AtomicU64 = AtomicU64::new(0);
 const ELASTIC_STEP: u64 = 32 << 20;
 const ELASTIC_CALM: u64 = 300;
 
+// ---------------------------------------------------------------------------
+// The Series S pool's room on a larger card.
+//
+// As Series S the title holds its streamed pool to 3977 MB, sized for that
+// console's memory. On a card of 10 GB or more nothing lowers it, and the pool
+// stood full with millions of hand-outs refused a minute while driving, with
+// some 2 GB of the card free (a 12 GB card's log, minute after minute): roads
+// and buildings stayed blurred. `CLANCY_SERIES_S_TEXTURE_ROOM` (on unless an
+// off word) lets the budget rise past the title's own, at most to Series X's
+// ([`SERIES_X_POOL`]), by what the card holds with room to spare: the pool's
+// use and the card's room under the target of the lowest budget the system
+// gave in the last [`ROOM_WINDOW`], less [`ROOM_SPARE`] ([`room_ceiling`]).
+// The title's category budgets are raised with it once, in the same ratio:
+// the pool's budget is what binds. A card the launch sizes as one under 10 GB
+// (`--card-budget`), a budget asked for at launch, Series X's own budget and
+// an integrated GPU are left as they are.
+//
+// The budget follows the ceiling up a step a frame at most ([`ROOM_UP`]) and
+// down only where the ceiling has fallen [`ROOM_BAND`] under it, a smaller
+// step a frame ([`ROOM_DOWN`]), never under the pool's use nor the title's own
+// budget ([`room_next`]): what is loaded stays, and only what is new waits.
+
+/// Series X's pool budget, which the Series S one never rises past.
+pub const SERIES_X_POOL: u64 = 6236 << 20;
+/// The least dedicated memory of a card whose Series S pool may rise.
+const ROOM_LEAST_CARD: u64 = 10 << 30;
+/// Room kept free on the card under the target, past the pool's.
+const ROOM_SPARE: u64 = 512 << 20;
+/// The system's budgets the ceiling goes by: the lowest of this long.
+const ROOM_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+/// The most the budget rises a frame, and falls.
+const ROOM_UP: u64 = 64 << 20;
+const ROOM_DOWN: u64 = 32 << 20;
+/// How far under the budget the ceiling falls before the budget follows it.
+const ROOM_BAND: u64 = 256 << 20;
+
+/// `CLANCY_SERIES_S_TEXTURE_ROOM`: on unless set to an off word. Read once.
+pub fn series_s_texture_room() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("CLANCY_SERIES_S_TEXTURE_ROOM").is_none() || clancy_core::switch::on("CLANCY_SERIES_S_TEXTURE_ROOM")
+    })
+}
+
+/// Whether the room is on: the title's own budget, and the most it may rise to
+/// (both 0 while off).
+static ROOM_OWN: AtomicU64 = AtomicU64::new(0);
+static ROOM_MOST: AtomicU64 = AtomicU64::new(0);
+/// The budget the room set last, and the ceiling of the last frame.
+static ROOM_NOW: AtomicU64 = AtomicU64::new(0);
+static ROOM_CEILING: AtomicU64 = AtomicU64::new(0);
+/// The system's lowest budget of each second of the window, newest last.
+static ROOM_BUDGETS: Mutex<std::collections::VecDeque<(std::time::Instant, u64)>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+/// The most a Series S pool of `own` bytes may rise to on a card of `card`
+/// bytes in an arena of `arena`, with the switch `on` and the title's mip job
+/// detoured (`clamp`); or why it may not.
+fn room_most(own: u64, card: u64, arena: u64, on: bool, clamp: bool) -> Result<u64, &'static str> {
+    if !on {
+        return Err("off (CLANCY_SERIES_S_TEXTURE_ROOM=0)");
+    }
+    if card < ROOM_LEAST_CARD {
+        return Err("the card has less than 10 GB");
+    }
+    if own == 0 || own >= SERIES_X_POOL {
+        return Err("the title's own budget is Series X's");
+    }
+    if !clamp {
+        return Err("the title's mip job is not detoured to clamp its free pages");
+    }
+    let most = SERIES_X_POOL.min(arena / 4 * 3) & !0xFFFF;
+    if most <= own {
+        return Err("the arena has no room past the title's budget");
+    }
+    Ok(most)
+}
+
+/// The ceiling for a pool of `used` bytes, between `own` and `most`: its use
+/// and the card's room under `target` (that of the window's lowest budget),
+/// the card holding `card` with `heap_room` of it free for the pool's next
+/// textures, less [`ROOM_SPARE`]; in 64 KiB.
+fn room_ceiling(own: u64, most: u64, used: u64, card: u64, heap_room: u64, target: u64) -> u64 {
+    let room = target.saturating_sub(card.saturating_sub(heap_room)).saturating_sub(ROOM_SPARE);
+    (used.saturating_add(room).clamp(own, most)) & !0xFFFF
+}
+
+/// The budget after one frame, from `budget`, toward `ceiling`: up by
+/// [`ROOM_UP`] at most; down by [`ROOM_DOWN`] at most only where the ceiling
+/// is [`ROOM_BAND`] under it, and never under the pool's `used` (in 64 KiB)
+/// nor `own`.
+fn room_next(budget: u64, ceiling: u64, own: u64, used: u64) -> u64 {
+    if ceiling > budget {
+        return budget.saturating_add(ROOM_UP).min(ceiling);
+    }
+    if ceiling.saturating_add(ROOM_BAND) < budget {
+        let floor = ceiling.max(own).max(used.saturating_add(0xFFFF) & !0xFFFF);
+        return budget.saturating_sub(ROOM_DOWN).max(floor).min(budget);
+    }
+    budget
+}
+
+/// The lowest of the window's budgets, with `budget` of `now` in it.
+fn window_low(budgets: &mut std::collections::VecDeque<(std::time::Instant, u64)>, now: std::time::Instant, budget: u64) -> u64 {
+    while budgets.front().is_some_and(|(at, _)| now.saturating_duration_since(*at) > ROOM_WINDOW) {
+        budgets.pop_front();
+    }
+    match budgets.back_mut() {
+        Some((at, low)) if now.saturating_duration_since(*at) < std::time::Duration::from_secs(1) => *low = (*low).min(budget),
+        _ => budgets.push_back((now, budget)),
+    }
+    budgets.iter().map(|b| b.1).min().unwrap_or(budget)
+}
+
+/// At [`lower_budget`] on a card of `card` dedicated bytes whose pool the
+/// title's budget stands for: the room is set up, or the line says why not.
+fn open_room(card: u64) {
+    let t = title();
+    // SAFETY: the title's pool budget, eight bytes in its mapped image.
+    let own = unsafe { (t.budget as *const u64).read_volatile() };
+    let arena = ARENA[1].load(Relaxed) as u64;
+    let most = match room_most(own, card, arena, series_s_texture_room(), FREE_CLAMP.load(std::sync::atomic::Ordering::Acquire)) {
+        Ok(most) => most,
+        Err(why) => {
+            tracing::info!(
+                title_mb = own >> 20,
+                card_mb = card >> 20,
+                "streamed memory: the title's pool budget stands, not raised by the card's room: {why}"
+            );
+            return;
+        }
+    };
+    for i in 0..CATEGORIES {
+        let at = (t.categories + i * 8) as *mut u64;
+        // SAFETY: the title's ten budgets in its mapped image, as in `lower_budget`.
+        unsafe {
+            let c = at.read_volatile();
+            at.write_volatile(((u128::from(c) * u128::from(most) / u128::from(own)) as u64) & !0xFFFF);
+        }
+    }
+    ROOM_OWN.store(own, Relaxed);
+    ROOM_NOW.store(own, Relaxed);
+    ROOM_CEILING.store(own, Relaxed);
+    ROOM_MOST.store(most, Relaxed);
+    BUDGET_FROM.store(BUDGET_ROOM, Relaxed);
+    tracing::info!(
+        "streamed memory: the title's pool budget of {} MB may rise to {} MB (Series X's at most) by what this card of {} \
+         MB holds with {} MB to spare under the lowest budget of the last {} s; it comes back down, never under what is \
+         loaded, where that room falls (CLANCY_SERIES_S_TEXTURE_ROOM=0: the title's budget)",
+        own >> 20,
+        most >> 20,
+        card >> 20,
+        ROOM_SPARE >> 20,
+        ROOM_WINDOW.as_secs()
+    );
+}
+
+/// One frame of the room (`crate::cardmem`'s pressure tick): the system's
+/// budget, the card's use and the free space in the texture heaps. The new
+/// budget if it moved.
+pub(crate) fn room_tick(budget: u64, card: u64, heap_room: u64) -> Option<u64> {
+    let (own, most) = (ROOM_OWN.load(Relaxed), ROOM_MOST.load(Relaxed));
+    if most == 0 || ARENA[1].load(Relaxed) == 0 {
+        return None;
+    }
+    let low = window_low(&mut ROOM_BUDGETS.lock().unwrap_or_else(|e| e.into_inner()), std::time::Instant::now(), budget);
+    let target = crate::cardmem::Figures { budget: low, system: low, used: card }.target();
+    let (used, _) = title_use();
+    let ceiling = room_ceiling(own, most, used, card, heap_room, target);
+    ROOM_CEILING.store(ceiling, Relaxed);
+    let now = ROOM_NOW.load(Relaxed);
+    let next = room_next(now, ceiling, own, used);
+    if next == now {
+        return None;
+    }
+    let l = Locked::take();
+    if next > own {
+        // The mip job's free pages are clamped from the first rise on.
+        RAISED.store(true, std::sync::atomic::Ordering::Release);
+    }
+    l.set_budget(next);
+    ROOM_NOW.store(next, Relaxed);
+    drop(l);
+    Some(next)
+}
+
+/// The room's figures for the counters (`crate::streamwait`): the title's own
+/// budget and the ceiling now; `None` while it is off.
+pub(crate) fn room_now() -> Option<(u64, u64)> {
+    let own = ROOM_OWN.load(Relaxed);
+    (ROOM_MOST.load(Relaxed) != 0).then(|| (own, ROOM_CEILING.load(Relaxed)))
+}
+
+/// The title's pool for the counters: its use, its budget and the hand-outs
+/// refused for the budget since the start; `None` before the arena is open.
+pub(crate) fn pool_now() -> Option<(u64, u64, u64)> {
+    if ARENA[1].load(Relaxed) == 0 || TITLE.get().is_none() {
+        return None;
+    }
+    let (used, budget) = title_use();
+    Some((used, budget, REFUSED_FOR_BUDGET.load(Relaxed)))
+}
+
 /// Whether the elastic budget can rise a step: under `most`, with the card's
 /// use a step under its target.
 fn elastic_grows(budget: u64, most: u64, card: u64, room: u64, target: u64) -> bool {
@@ -1973,7 +2279,8 @@ fn elastic_roof(budget: u64, most: u64, used: u64, card: u64, room: u64, target:
 /// budget is not elastic.
 pub(crate) fn elastic_room(used: u64, budget: u64, card: u64, room: u64, target: u64) -> Option<(bool, u64)> {
     if ELASTIC_BASE.load(Relaxed) == 0 {
-        return None;
+        // The room's ceiling, where it is on: past the budget, a refusal is no shortage.
+        return room_now().map(|(_, ceiling)| (ceiling > budget, ceiling.max(budget)));
     }
     let most = ELASTIC_MOST.load(Relaxed);
     Some((elastic_grows(budget, most, card, room, target), elastic_roof(budget, most, used, card, room, target)))
@@ -2381,7 +2688,8 @@ pub(crate) fn line(frames: f64) {
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
-    let (counted, resting) = state().as_ref().map_or((0, 0), |s| (s.counted, s.resting.len()));
+    let (counted, resting, resting_small) =
+        state().as_ref().map_or((0, 0, 0), |s| (s.counted, s.resting.len(), s.resting_small.len()));
     let (used, budget) = title_use();
     let (textures, texture_bytes, texture_pages) =
         crate::texevents::placed_in(ARENA[0].load(Relaxed) as u64, ARENA[1].load(Relaxed) as u64);
@@ -2390,7 +2698,7 @@ pub(crate) fn line(frames: f64) {
          slot runs, {:.1} GPU slot runs ({:.1} new small pages); given back {:.1} CPU blocks, {:.1} GPU blocks, \
          {:.1} CPU slot runs, {:.1} GPU slot runs ({:.1} small pages emptied, {:.2} trims, {:.2} blocks made small \
          pages); refused {:.2} for the budget, {:.2} maps undone, {:.2} for room in the arena; blocks given back \
-         under a read {:.2} (resting now {}); now in use {:.1} MB by its count, {:.1} MB by the title's \
+         under a read {:.2} (resting now {}), slots of shared pages {:.2} (pages with some now {}); now in use {:.1} MB by its count, {:.1} MB by the title's \
          (g_mem_stream_pool_used, budget {:.1} MB), arena committed {:.1} MB ({:.1} commits and {:.1} decommits a \
          frame, {:.3} ms in them); {:.1} asks whether a storage read writes a block, {:.3} ms in them; \
          textures placed in it now {} of \
@@ -2413,6 +2721,8 @@ pub(crate) fn line(frames: f64) {
         c[REFUSED_ROOM],
         c[RESTED],
         resting,
+        c[RESTED_SLOTS],
+        resting_small,
         mb(counted),
         mb(used),
         mb(budget),
@@ -2808,6 +3118,44 @@ mod tests {
     }
 
     #[test]
+    fn only_the_slots_given_back_that_a_read_writes_rest() {
+        let base = 0x40_0000;
+        // A read across the end of slot 5 and the start of slot 6.
+        let (from, to) = (base + 6 * SLOT - 100, base + 6 * SLOT + 100);
+        let of = |mask: u16| {
+            let mut asks = 0;
+            let slots = slots_written(base, mask, |at, len| {
+                asks += 1;
+                at < to && from < at + len
+            });
+            (slots, asks)
+        };
+        assert_eq!(of(0b1111_0000), (0b0110_0000, 5));
+        // Not given back: not named, whatever writes it.
+        assert_eq!(of(0b1010_0000), (0b0010_0000, 3));
+        assert_eq!(of(0b0100_0000), (0b0100_0000, 1));
+        assert_eq!(of(0b1111), (0, 1));
+        assert_eq!(of(0xFF00), (0, 1));
+    }
+
+    #[test]
+    fn a_resting_slot_is_no_place_until_its_read_is_done() {
+        let mut s = State::new(0x40_0000, 1);
+        // Slot 0 rests, slot 1 is handed out.
+        s.set_small(0, Small { gpu: true, used: 0b10, resting: 0b1 });
+        s.resting_small.push(0);
+        assert_eq!(first_fit(s.small[&0].taken(), 1), Some(2));
+        assert_eq!((s.page_with_run(14, true), s.page_with_run(15, true)), (Some(0), None));
+        // The other class's look leaves it.
+        s.settle_slots(false);
+        assert_eq!(s.resting_small, [0]);
+        // No read is there any more.
+        s.settle_slots(true);
+        assert!(s.resting_small.is_empty());
+        assert_eq!(first_fit(s.small[&0].taken(), 1), Some(0));
+    }
+
+    #[test]
     fn refusals_quiet_until_a_hand_out_is_refused() {
         let mut r = Refusals::new();
         let t0 = Instant::now();
@@ -3025,6 +3373,39 @@ mod tests {
     /// Takes back what no loan ran ([`at_next_lend`]); whether there was any.
     fn unarm_lend() -> bool {
         AT_LEND.with(|a| a.borrow_mut().take()).is_some()
+    }
+
+    /// The bytes a storage read writes, for the test below: from, to.
+    static FLIGHT: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+    #[test]
+    fn slots_given_back_under_a_read_rest_and_an_emptied_page_rests_whole() {
+        let _serial = title_of_statics(MIB, 100 * MIB);
+        let _ = IN_FLIGHT.set(|at, len| at < FLIGHT[1].load(Relaxed) && FLIGHT[0].load(Relaxed) < at + len);
+        let fly = |from: usize, to: usize| {
+            FLIGHT[0].store(from, Relaxed);
+            FLIGHT[1].store(to, Relaxed);
+        };
+        let base = 0x7000_0000;
+        let mut s = State::new(base, 1);
+        s.buddy.take(0).unwrap();
+        s.set_small(0, Small { gpu: false, used: 0b111, resting: 0 });
+        let t = Locked::take();
+        // A read writes slot 0; 0 and 1 are given back, 2 is another owner's.
+        fly(base, base + 8);
+        assert!(s.unslot(&t, base, 2, "a test", true));
+        assert_eq!((s.small[&0].used, s.small[&0].resting), (0b100, 0b1));
+        assert_eq!(s.resting_small, [0]);
+        // The next hand-out goes past it.
+        assert_eq!(s.slots(&t, 1, false), Some(base + SLOT));
+        // Given back again it is refused, as any slot not handed out.
+        assert!(!s.unslot(&t, base, 1, "a test's second release", true));
+        // The rest goes: the page is no small page any more and rests whole.
+        assert!(s.unslot(&t, base + SLOT, 2, "a test", true));
+        assert!(s.resting_small.is_empty() && s.small.is_empty());
+        assert_eq!(s.resting, [(0, 0, 1)]);
+        drop(t);
+        fly(0, 0);
     }
 
     /// Installs the title of statics (once), holds the tests that use it
@@ -3874,5 +4255,85 @@ mod tests {
             g.note(t0 + GIVEN_UP_EVERY, 12 * MIB),
             Some((2 * MIB, Some(GIVEN_UP_EVERY), false))
         );
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    const MB: u64 = 1 << 20;
+    const OWN: u64 = 3977 * MB;
+
+    #[test]
+    fn only_a_series_s_pool_on_a_card_of_10_gb_or_more_rises_and_never_past_series_x() {
+        let arena = 0x6_0000_0000;
+        assert_eq!(room_most(OWN, 12 << 30, arena, true, true), Ok(SERIES_X_POOL));
+        assert_eq!(room_most(OWN, 10 << 30, arena, true, true), Ok(SERIES_X_POOL));
+        // 8 GB cards (and one played as such with --card-budget) stay as they are.
+        assert!(room_most(OWN, 8 << 30, arena, true, true).is_err());
+        assert!(room_most(OWN, 7178 * MB, arena, true, true).is_err());
+        assert!(room_most(OWN, 12 << 30, arena, false, true).unwrap_err().contains("=0"));
+        assert!(room_most(SERIES_X_POOL, 16 << 30, arena, true, true).is_err());
+        assert!(room_most(OWN, 12 << 30, arena, true, false).is_err());
+        // A small arena: three quarters of it, and none at all where that is under the title's.
+        assert_eq!(room_most(OWN, 12 << 30, 6000 * MB, true, true), Ok(4500 * MB));
+        assert!(room_most(OWN, 12 << 30, 5000 * MB, true, true).is_err());
+    }
+
+    #[test]
+    fn the_ceiling_is_the_use_and_the_cards_room_with_some_to_spare() {
+        // The 12 GB card of the report: budget 11252, in use 9161, 914 free in the texture heaps, pool full.
+        let target = crate::cardmem::Figures { budget: 11252 * MB, system: 11252 * MB, used: 0 }.target();
+        let ceiling = room_ceiling(OWN, SERIES_X_POOL, 3975 * MB, 9161 * MB, 914 * MB, target);
+        assert!(ceiling >= 5800 * MB && ceiling <= SERIES_X_POOL, "{}", ceiling / MB);
+        // No room on the card: the title's own, never under it.
+        assert_eq!(room_ceiling(OWN, SERIES_X_POOL, 3975 * MB, 11_000 * MB, 0, target), OWN);
+        // Much room: Series X's at most.
+        assert_eq!(room_ceiling(OWN, SERIES_X_POOL, 1000 * MB, 2000 * MB, 0, target), SERIES_X_POOL);
+        assert_eq!(room_ceiling(OWN, SERIES_X_POOL, 4001 * MB + 7, 5000 * MB, 0, target) & 0xFFFF, 0);
+    }
+
+    #[test]
+    fn the_budget_rises_by_steps_and_falls_only_past_a_band_and_never_under_whats_loaded() {
+        // Up a step a frame, to the ceiling.
+        assert_eq!(room_next(OWN, 5000 * MB, OWN, OWN), OWN + ROOM_UP);
+        assert_eq!(room_next(4990 * MB, 5000 * MB, OWN, OWN), 5000 * MB);
+        // A ceiling that dips less than the band: nothing moves (no back and forth).
+        assert_eq!(room_next(5000 * MB, 5000 * MB - ROOM_BAND, OWN, 4000 * MB), 5000 * MB);
+        // Past the band: down a small step a frame.
+        assert_eq!(room_next(5000 * MB, 4000 * MB, OWN, 4000 * MB), 5000 * MB - ROOM_DOWN);
+        // Never under the pool's use, nor the title's own.
+        assert_eq!(room_next(4500 * MB, OWN, OWN, 4490 * MB + 1), 4490 * MB + (64 << 10));
+        assert_eq!(room_next(OWN + 10 * MB, 0, OWN, 0), OWN);
+        // A ceiling that settles is reached and held: no oscillation.
+        let mut b = OWN;
+        for _ in 0..100 {
+            b = room_next(b, 5300 * MB, OWN, 4000 * MB);
+        }
+        assert_eq!(b, 5300 * MB);
+        for ceiling in [5200, 5290, 5150, 5300].map(|m| m * MB) {
+            assert_eq!(room_next(b, ceiling, OWN, 4000 * MB), b);
+        }
+    }
+
+    #[test]
+    fn the_window_keeps_the_lowest_budget_of_its_last_30_seconds() {
+        let mut w = std::collections::VecDeque::new();
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + std::time::Duration::from_secs(s);
+        assert_eq!(window_low(&mut w, at(0), 11_000 * MB), 11_000 * MB);
+        assert_eq!(window_low(&mut w, at(5), 9_000 * MB), 9_000 * MB);
+        assert_eq!(window_low(&mut w, at(20), 11_200 * MB), 9_000 * MB);
+        // The dip leaves the window after 30 s.
+        assert_eq!(window_low(&mut w, at(36), 11_100 * MB), 11_100 * MB);
+        assert!(w.len() <= 3);
+        // Within a second, one entry with its lowest.
+        let mut w = std::collections::VecDeque::new();
+        for b in [10, 9, 11] {
+            window_low(&mut w, t0, b * MB);
+        }
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].1, 9 * MB);
     }
 }

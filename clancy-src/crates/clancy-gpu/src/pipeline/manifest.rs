@@ -29,7 +29,7 @@
 //! warns of an entry whose name differs. Any other value warns and is on. Off
 //! with the blobs off (`CLANCY_PIPELINE_BLOBS=0`) or kept in process.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write};
@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const FILE: &str = "warm-manifest-v1.bin";
+pub(super) const FILE: &str = "warm-manifest-v1.bin";
 const MAGIC: &[u8; 8] = b"VICMAN01";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
@@ -51,14 +51,48 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 177] = [
+const RUNTIME_ONLY: [&str; 351] = [
+    "CLANCY_FG_SHOWN_CARD",
+    "CLANCY_FG_SHOW_QUEUE",
+    "CLANCY_RESIDENCY_BY_SIZE",
+    "CLANCY_MOUSE_THREAD",
+    "CLANCY_FAST_TURNS",
+    "CLANCY_FIRST_MOVE",
+    "CLANCY_WATER_GLASS",
+    "CLANCY_PHONE_EXPOSURE",
+    "CLANCY_STEADY_NEAR_DETAIL",
+    "CLANCY_FG_BEHIND_COMPUTE",
+    "CLANCY_BROKEN_HALVES",
+    "CLANCY_LIST_SEARCH",
+    "CLANCY_END_STOP",
+    "CLANCY_KEEP_DRAWN_SHADER",
+    "CLANCY_UPLOAD_LIST_END",
+    "CLANCY_EMPTY_REQUEST",
+    "CLANCY_FRAME_POOL_WAIT",
+    "CLANCY_SLOT_POOLS",
+    "CLANCY_FILE_CACHED",
+    "CLANCY_PRIORITY_BOOST",
+    "CLANCY_COMPUTE_PAGES",
+    "CLANCY_FG_HISTORY_BREAKS",
+    "CLANCY_FG_JITTER_CLIP",
+    "CLANCY_BARRIER_GROUPS",
+    "CLANCY_RT_STAYS_MAPPED",
+    "CLANCY_RT_BROKEN_POINTS",
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
     "CLANCY_OPTION_SCRIPT",
     "CLANCY_RT_NO_HITS",
     "CLANCY_SLFG_CAMERA",
+    "CLANCY_CARD_STALL_REMOVE",
     "CLANCY_HEAP_AHEAD",
+    "CLANCY_HEAP_PASS_OWED",
+    "CLANCY_BLOCK_REUSE",
+    "CLANCY_HEAP_FIRST_AHEAD",
+    "CLANCY_HEAP_KEEP",
+    "CLANCY_COPY_HEAPS_AHEAD",
+    "CLANCY_TEXTURES_STATED_AHEAD",
+    "CLANCY_D3D12_FAULTS",
     "CLANCY_PRELOAD",
     "CLANCY_KEEP_GRAPHICS_PIPELINES",
     "CLANCY_KEEP_DRAWN_PIPELINES",
@@ -70,6 +104,20 @@ const RUNTIME_ONLY: [&str; 177] = [
     "CLANCY_MESH_WARM",
     "CLANCY_PIPELINE_BLOBS_MEMORY_MB",
     "CLANCY_WORKER_STACK_MB",
+    // How many threads prepare shaders and pipelines at most (`super::make`):
+    // when they are made, not what they are.
+    "CLANCY_SHADER_THREADS",
+    // Who makes the pipelines, when and in what order (`super::make`), never
+    // what one is: the workers' count (an older name of
+    // `CLANCY_PRELOAD_THREADS`, whose `CLANCY_PRELOAD_` names are left out by
+    // prefix; `=1` is how a compiler crash is found, and it threw the manifest
+    // away for that run and again for the next), the workers after a `drawn`
+    // hold, what the hold waits for, and whether a worker passes over a
+    // pipeline whose new shaders another is compiling.
+    "CLANCY_PIPELINE_WORKERS",
+    "CLANCY_PIPELINE_BACKGROUND_THREADS",
+    "CLANCY_PIPELINE_HOLD",
+    "CLANCY_PIPELINE_SCAN",
     "CLANCY_LOG",
     "CLANCY_CARD_TIMES",
     "CLANCY_TRACY_FINE",
@@ -100,6 +148,7 @@ const RUNTIME_ONLY: [&str; 177] = [
     // older DLSS picked on the Graphics page): NGX's own work, not the title's
     // pipelines.
     "CLANCY_DLSS_PRESET",
+    "CLANCY_DLSS_ULTRA_PERFORMANCE_L",
     // The crowd and traffic parts (`clancy_hle::population`): the title's
     // density getters, no pipeline.
     "CLANCY_CROWD_DENSITY",
@@ -119,7 +168,11 @@ const RUNTIME_ONLY: [&str; 177] = [
     // the run (`clancy_loader` `entity_test`): CPU code, never a pipeline.
     "CLANCY_ENTITY_FAULT",
     "CLANCY_EVEN_PACING",
+    // How the title's frames are paced (`crate::frame`): waits on its thread, no pipeline.
+    "CLANCY_PACING",
     "CLANCY_FSR_VERSION",
+    // FSR 4's model (`crate::fsr4model`): which provider AMD's upscaler library runs, no pipeline of the layer's.
+    "CLANCY_FSR4_MODEL",
     "CLANCY_ALIAS_SHARE",
     "CLANCY_ALIAS_BYTES",
     "CLANCY_ANTILAG2",
@@ -135,6 +188,9 @@ const RUNTIME_ONLY: [&str; 177] = [
     // (`GraphicsState::host_changes`), so switching keeps the list of pipelines kept between runs
     // and makes those pipelines anew when it is read, not a blob made under the other value.
     "CLANCY_D16_BIAS",
+    // As the depth bias: a mesh pipeline it changes has a blob name of its own, made at its first
+    // draw in the run after the switch.
+    "CLANCY_MESH_CONSERVATIVE",
     "CLANCY_SECOND_LOD_BIAS",
     // The least anisotropy of the title's sampler descriptors: no pipeline holds them.
     "CLANCY_ANISOTROPY",
@@ -170,12 +226,23 @@ const RUNTIME_ONLY: [&str; 177] = [
     "CLANCY_PROMPTS",
     "CLANCY_MOUSE_CAMERA",
     "CLANCY_KEYBOARD_DRIVING",
+    "CLANCY_FLIGHT_MOUSE",
+    "CLANCY_WHEEL_MENU_KEYS",
     "CLANCY_VEHICLE_AUTO_CENTER",
+    // The water disturbers' order (`clancy_hle::water_order`): hooks on the
+    // title's CPU code that order its disturber records and count reads. It
+    // reaches no pipeline's description, and its off, on and probe runs
+    // must start from the same warm manifest to be compared at all.
+    "CLANCY_WATER_DISTURBER_ORDER",
+    "CLANCY_RAIN_FIX",
+    "CLANCY_WEATHER_TEST",
     // Whether prebuilt ray tracing structures are compacted (`crate::rt`): no pipeline changes.
     "CLANCY_RT_COMPACT_PREBUILT",
     "CLANCY_HITCH_MS",
+    "CLANCY_HITCH_STACKS",
     // Whether sparse texture heaps are compacted (`crate::mips`): no pipeline changes.
     "CLANCY_TEXHEAP_COMPACT",
+    "CLANCY_TEXHEAP_COMPACT_MS",
     // Whether streamed mip reads are detiled on the card (`crate::gpudetile`): a pass of the
     // layer's own, no pipeline of the title's changes.
     "CLANCY_GPU_DETILE",
@@ -189,9 +256,18 @@ const RUNTIME_ONLY: [&str; 177] = [
     // How much is kept for speed while Windows' commit headroom is low
     // (`crate::lowram`): what is kept, not how a pipeline is made.
     "CLANCY_COMMIT_PRESSURE",
+    // A creation refused for want of memory tried once more after letting go
+    // of what is kept (`crate::oomretry`): what is kept, not how a pipeline is made.
+    "CLANCY_OOM_RETRY",
+    // Uploads made again (`crate::uploadretry`): title memory's bytes, no program.
+    "CLANCY_UPLOAD_RETRY",
+    "CLANCY_UPLOAD_REFUSE",
     // How the medium performance panel is drawn (`crate::overlay::perf`): the
     // panel only.
     "CLANCY_PERF_OVERLAY_STYLE",
+    // What the performance panels' large number is while frame generation runs
+    // (`crate::overlay::perf`): the panel only.
+    "CLANCY_PERF_OVERLAY_BIG",
     // The host's own fast paths and their A/B switches: how descriptor slots
     // are locked (`descriptor::host`'s stripes), the per-list memo of shadow
     // copies, the copy batching, view mirroring, list reuse, held-object
@@ -219,6 +295,13 @@ const RUNTIME_ONLY: [&str; 177] = [
     // The count of the title's constant heap (`apps/clancy` `constant_heap`):
     // a thread that reads the title's memory and writes log lines.
     "CLANCY_CONSTANT_HEAP_WATCH",
+    // The title's 48-byte record pool (`apps/clancy` `record_pool`): its size
+    // at boot and the scratch for a taker with none.
+    "CLANCY_POOL48",
+    "CLANCY_POOL48_SCRATCH",
+    // The constant heap's tail (`apps/clancy` `constant_heap::tail`): patches
+    // in the title's allocator and a larger last graphics arena, no pipeline.
+    "CLANCY_CONSTANT_HEAP_TAIL",
     "CLANCY_RESIDENCY_PRIORITY",
     "CLANCY_RESIDENCY_ALIAS_POOL",
     "CLANCY_RESIDENCY_VIEW_HEAPS",
@@ -246,6 +329,9 @@ const RUNTIME_ONLY: [&str; 177] = [
     "CLANCY_PANEL_COLOR",
     "CLANCY_PANEL_SMALL_DETAIL",
     "CLANCY_NO_ADVISOR",
+    // The performance warnings (`crate::overlay::warnings`): cards over the
+    // frame and lines in the log.
+    "CLANCY_PERF_WARNINGS",
     "CLANCY_STRETCH",
     "CLANCY_DISPLAY_MODE",
     "CLANCY_BORDERLESS",
@@ -290,6 +376,8 @@ const RUNTIME_ONLY: [&str; 177] = [
     // frame reset (`crate::cardmem`): where a copy lies, not how a pipeline
     // is made.
     "CLANCY_PLACE_AT_RESET",
+    "CLANCY_MEM_RECOVER",
+    "CLANCY_CARD_BUDGET_FOR",
     // Whether Windows' commit headroom counts the page files' growth
     // (`crate::pagefile`): which pipelines are kept, not how one is made.
     "CLANCY_COMMIT_GROWTH",
@@ -349,6 +437,9 @@ const RUNTIME_ONLY: [&str; 177] = [
     // the words a bind writes, not a pipeline.
     "CLANCY_HEAP_BYTES_PLACE",
     "CLANCY_RT_TRIM_LIVE",
+    // Whether a bottom level's update made a full build short of the title's scratch takes
+    // the layer's own (`crate::rt`): which builds run, not how a pipeline is made.
+    "CLANCY_RT_OWN_SCRATCH",
     "CLANCY_DRIVER_CACHE_WARM",
     // Whether committed read-only textures are paged in the background
     // (`crate::residency`): when memory is resident, not how a pipeline is
@@ -371,6 +462,7 @@ const RUNTIME_ONLY: [&str; 177] = [
     "CLANCY_LIST_CUT_MESH",
     "CLANCY_COMMAND_MEMORY",
     "CLANCY_D3D12_BACKGROUND",
+    "CLANCY_ARC_ATOMIC64",
     // Whether the title's reactive and transparency masks are given to FSR
     // (`crate::fsr`): an upscaler's input, not how a pipeline is made.
     "CLANCY_FSR_MASKS",
@@ -381,6 +473,12 @@ const RUNTIME_ONLY: [&str; 177] = [
     // title runs (`crate::dlss::live_change`): which upscaler runs, not how
     // a pipeline is made.
     "CLANCY_UPSCALER_LIVE",
+    "CLANCY_UPSCALER_SETTLE_MS",
+    // Whether, on an AMD card, a change of the upscaler that takes the
+    // title's frame reset waits for the next start
+    // (`crate::dlss::reset_held_on_amd`): when the change comes, not how a
+    // pipeline is made.
+    "CLANCY_AMD_UPSCALER_AT_START",
     // Which picture frame generation shows at a reset (`crate::dlssfg`):
     // presentation, not how a pipeline is made.
     "CLANCY_FG_RESET_KEPT",
@@ -388,9 +486,10 @@ const RUNTIME_ONLY: [&str; 177] = [
     // (`crate::host`): no pipeline changes.
     "CLANCY_TEST_REMOVE_DEVICE",
     // Whether a crash writes a small dump beside the crash log
-    // (`clancy-loader` `crashdump`): after the run, not how a pipeline is
-    // made.
+    // (`clancy-loader` `crashdump`) and compares the title's code with its
+    // file (`code_flip`): after the run, not how a pipeline is made.
     "CLANCY_CRASH_MINIDUMP",
+    "CLANCY_CODE_FLIP",
     // Whether the alias pool's heaps let go of are evicted (`crate::poolheap`):
     // card memory, not how a pipeline is made.
     "CLANCY_ALIAS_EVICT",
@@ -415,8 +514,28 @@ const RUNTIME_ONLY: [&str; 177] = [
     // Whether a thread that ends gives back its unused staging slots
     // (`crate::descriptor::stage`): descriptor slots, not pipelines.
     "CLANCY_STAGED_EXIT_RETURN",
-    // The DirectStorage workers' thread priority: scheduling, not pipelines.
+    // The DirectStorage workers' thread priority, count, staging and handles,
+    // and what they do while requests are late (`clancy_hle` dstorage and its
+    // `catchup`): scheduling, not pipelines. (A player asked to try more
+    // workers had every pipeline made again.)
     "CLANCY_DSTORAGE_PRIORITY",
+    "CLANCY_DSTORAGE_WORKERS",
+    "CLANCY_DSTORAGE_STAGING_MB",
+    "CLANCY_DSTORAGE_SIDE_BY_SIDE",
+    "CLANCY_DSTORAGE_FILE_READS",
+    "CLANCY_DSTORAGE_CATCH_UP",
+    "CLANCY_DSTORAGE_LATE_BOOST",
+    "CLANCY_DSTORAGE_IN_ORDER",
+    "CLANCY_DSTORAGE_URGENT",
+    "CLANCY_DSTORAGE_HELPERS",
+    // The decoded-result store's size and its check (`clancy_hle` dstorage
+    // `store`, the only reader of either): which bytes are kept on disk and
+    // whether a hit is decoded again to compare, never a pipeline.
+    "CLANCY_DSTORAGE_CACHE_GB",
+    "CLANCY_DSTORAGE_CACHE_CHECK",
+    // Whether a Series S streamed pool rises by the card's room (`crate::pager`):
+    // how much streams, not how a pipeline is made.
+    "CLANCY_SERIES_S_TEXTURE_ROOM",
     // Whether the phone photo readers read an item's block at its row pitch
     // (`apps/clancy` `copyback`): CPU reads, not pipelines.
     "CLANCY_PHOTO_LAYOUT",
@@ -467,6 +586,207 @@ const RUNTIME_ONLY: [&str; 177] = [
     // pipeline made later (`super::release_code`): the same code, by its BLAKE3, or the
     // same bindings; memory, not how a pipeline is described.
     "CLANCY_RELEASE_SHADER_CODE",
+    // Whether the DLSS INT8 package is loaded, its modes and whether it makes the generated
+    // frames (`crate::dlssint8`): NGX's work inside its own DLLs, not the title's pipelines.
+    "CLANCY_DLSS_INT8",
+    "CLANCY_DLSS_INT8_FG",
+    // Whether the settings menu and the pipelines' progress are 2.0's painted cards
+    // (`crate::overlay::cards`): what the overlay draws, not the title's pipelines.
+    "CLANCY_MENU_CARD",
+    // Which stops of the title's own it goes on from (`apps/clancy` `title_stops`): the
+    // title's CPU code, not a pipeline.
+    "CLANCY_SKIP_TITLE_STOPS",
+    // The batch contexts of the title's frame jobs and the wait for a free one (`apps/clancy`
+    // `job_contexts`, `clancy_loader::wait_for_job_contexts`): the title's CPU jobs, not a pipeline.
+    "CLANCY_JOB_CONTEXTS",
+    "CLANCY_JOB_CONTEXT_WAIT",
+    // Whether a push onto the title's full ring of render-phase jobs waits for room (`apps/clancy`
+    // `phase_room`): which thread records a phase and when, not how.
+    "CLANCY_PHASE_QUEUE_WAIT",
+    // Whether a put into a queue of the title yields its core while it waits for its turn
+    // (`apps/clancy` `queue_put`): the title's CPU code, not a pipeline.
+    "CLANCY_QUEUE_PUT_YIELD",
+    // Whether a submission waits for fewer lists in the air without the submission lock
+    // (`crate::perf_flags`): how submissions wait, not a pipeline.
+    "CLANCY_MOST_WAIT_UNLOCKED",
+    // Whether a pipeline nobody asked for is let go during a present (`crate::warm_release`):
+    // when one is released, not how it is made.
+    "CLANCY_PRESENT_RELEASE_TURN",
+    // The room of the title's scene queue (`apps/clancy` `scene_queue`): where an array of
+    // the title's lies, not a pipeline.
+    "CLANCY_SCENE_QUEUE_ROOM",
+    // Whether a pack's entry with no type is passed over (`apps/clancy` `entry_type`):
+    // the title's reading of its files, not a pipeline.
+    "CLANCY_ENTRY_TYPE_GUARD",
+    // The decoded zlib kept in memory (`clancy_hle` dstorage) and the helpers that make a
+    // large burst's textures (`crate::mips::burst`): when bytes and textures are made, not
+    // what a pipeline is.
+    "CLANCY_INFLATE_CACHE_MB",
+    "CLANCY_TEXTURE_HELPERS",
+    // Processor time only: how a bind's tables are looked over (`crate::draw`), which threads
+    // wait for a global block's table (`apps/clancy` `tablewriters`), how the table of ray
+    // tracing's bottom levels is made again (`crate::rt`), which pages of a buffer object go up
+    // (`crate::pagesums`), the counts of the four (`crate::cpucounts`), and the measuring aid that
+    // changes them, and no other switch, while the title runs (`crate::ab`).
+    "CLANCY_SLOT_VIEWS_SKIP",
+    "CLANCY_GLOBAL_TABLE_LOCKS",
+    "CLANCY_RT_LIVE_PAGES",
+    "CLANCY_BUFOBJ_PAGES",
+    // How many calls a submission's lists go to the queue in (`crate::host` `Host::submit`).
+    "CLANCY_SUBMIT_MERGE",
+    "CLANCY_CPU_COUNTS",
+    "CLANCY_AB",
+    // The variables below are the menu's options and the launcher's choices. What the title
+    // describes otherwise under one of them has another key of its own (`super::make::key_of`);
+    // the layer makes the same blob's name of the same key, since none is read by the
+    // translation, the replacements, the root signature or the host's description
+    // (`HostPipeline::make`). The same options set in settings.ini or in F10 were never in
+    // the identity. `CLANCY_HDR` and `CLANCY_RT_OMM` stay in it: the first as decided before,
+    // the second is the translation's and a pipeline flag.
+    //
+    // The title's own state on the CPU: its weather schedule (`clancy_hle::weather`; the
+    // launcher sets it for a preparation alone, whose manifest the game then threw away) and
+    // its first-person view (`clancy_hle::firstperson`).
+    "CLANCY_WEATHER_FIX",
+    "CLANCY_GI_AFTER_ULTRA",
+    "CLANCY_FIRST_PERSON",
+    // The layer's texts, what the title's store says is owned (`clancy_hle`'s `xstore`), and a
+    // test of the launcher's that `clancy.exe` does not read.
+    "CLANCY_LANGUAGE",
+    "CLANCY_OWNED",
+    "CLANCY_LAUNCHER_NVIDIA",
+    // The mouse (`clancy_hle`'s `gameinput`), as the input mapping above.
+    "CLANCY_MOUSE_SENS",
+    "CLANCY_MOUSE_INVERT_Y",
+    // The window's monitor, the display mode the title is told and the swap chain's size
+    // (`crate::monitor`, `crate::dxgi`, `crate::output_mode`), the title's output size in its
+    // settings block, the frame clock (`crate::frame`), the present's interval, and the HUD
+    // planes' viewports (`crate::hud_layout`).
+    "CLANCY_MONITOR",
+    "CLANCY_DISPLAY_SIZE",
+    "CLANCY_RESOLUTION",
+    "CLANCY_FRAME_RATE",
+    "CLANCY_VSYNC",
+    "CLANCY_HUD_PLACEMENT",
+    "CLANCY_HUD_SCALE",
+    "CLANCY_UW_MENUS",
+    // NVIDIA's latency markers and its frame warp (`crate::reflex`, `crate::latewarp`).
+    "CLANCY_REFLEX",
+    "CLANCY_REFLEX_WARP",
+    // What a row of long Reflex sleeps before the game tick does (`crate::reflex`):
+    // when the update thread waits, not how a pipeline is made.
+    "CLANCY_REFLEX_SLEEP_GUARD",
+    // Whether the first bind of a pipeline is made one thread at a time
+    // (`super::first_bind`): when a bind runs, not how a pipeline is made.
+    "CLANCY_PSO_FIRST_BIND_LOCK",
+    // Which upscaler and frame generator run in place of the title's, at which scale, and the
+    // layer's own passes after them (`crate::dlss`, `crate::dlssd`, `crate::dlssfg`,
+    // `crate::xefg`, `crate::sharpen`, `crate::planes`), whose pipelines are not the title's.
+    "CLANCY_UPSCALER",
+    "CLANCY_UPSCALER_SCALE",
+    "CLANCY_DLSS_RR",
+    // AMD's denoiser before FSR (`crate::rayregen`): its prepass and its context are the layer's.
+    "CLANCY_FSR_RAY_REGEN",
+    // The neural rendering network before or after FSR (`crate::nrnet`): a library of its own on
+    // the layer's copy of the colour or on FSR's output; no pipeline of the title's.
+    "CLANCY_NEURAL_RENDERING",
+    "CLANCY_NEURAL_RENDERING_AFTER",
+    "CLANCY_DLSS_RR_SHARPEN",
+    "CLANCY_DLSS_RR_WATER",
+    // When the idle DLSS super resolution goes under ray reconstruction
+    // (`crate::dlss`): a feature of NGX's, not a pipeline of the title's.
+    "CLANCY_DLSS_SR_BACKOFF",
+    "CLANCY_DLSS_STABILISE",
+    "CLANCY_XESS_JITTER",
+    "CLANCY_SHARPENING",
+    "CLANCY_EXPOSURE",
+    "CLANCY_FRAME_GENERATION",
+    "CLANCY_FRAME_GENERATOR",
+    "CLANCY_XESS_FG",
+    // Which of its denoising passes the title dispatches: bytes of its CPU code
+    // (`apps/clancy` `apply_denoiser_patches`).
+    "CLANCY_TITLE_DENOISERS",
+    // The white and the peak of the HDR10 picture (`crate::hdr`): constants of the layer's own
+    // passes and the luminance the title is told.
+    "CLANCY_HDR_PAPER_WHITE",
+    "CLANCY_HDR_MAX_NITS",
+    // Where upload memory lies on an NVIDIA card (`crate::nvapi`) and how many levels streamed
+    // textures drop (`crate::cardmem`): memory.
+    "CLANCY_CVV",
+    "CLANCY_TEXTURE_DETAIL",
+    // Whether the listed graphics pipelines stay resident from the menu on (`super::make`), as
+    // `CLANCY_KEEP_GRAPHICS_PIPELINES`.
+    "CLANCY_PIPELINES_ALL",
+    // Code of the title's CPU in four hot places (`apps/clancy` `title_spin`) and three guards
+    // of its pools and record sets (`vehicle_pool`, `record_set`, `pool_empty`): processor
+    // code, not a pipeline.
+    "CLANCY_TITLE_SPIN",
+    "CLANCY_VEHICLE_POOL_GUARD",
+    "CLANCY_RECORD_SET_GUARD",
+    "CLANCY_POOL_EMPTY_GUARD",
+    // For weak processors and thread placement: the title's recording-thread count
+    // (`apps/clancy` `subrender`), its division by four (`title_spin`), the audio decoder's
+    // store of decoded Opus (`clancy_hle` `apu`), a lock holder's priority
+    // (`clancy_core::lockboost`) and CPU set preferences (`clancy_core::cpusets`): processor
+    // work, not a pipeline.
+    "CLANCY_WEAK_RECORDERS",
+    "CLANCY_TITLE_DIV",
+    "CLANCY_OPUS_CACHE",
+    "CLANCY_LOCK_BOOST",
+    "CLANCY_SLOW_FIRST",
+    "CLANCY_SMT_SPLIT",
+    // Four changes to the title's processor code for processors of few or slow cores
+    // (`apps/clancy` `title_cpu`): processor code and the title's own pipeline objects, not a
+    // pipeline of ours.
+    "CLANCY_TITLE_CAS_ADD",
+    "CLANCY_TITLE_FAST_SCAN",
+    "CLANCY_TITLE_PSO_CACHE",
+    "CLANCY_TITLE_JOB_RING",
+    // Whether a mip handle's change is told apart from the changes of buffer memory
+    // (`crate::descriptor::stage::mips_changed`): which staged views are made again, not the
+    // title's pipelines.
+    "CLANCY_MIP_CHANGES_APART",
+    // On a small card, freed copy ranges placed again and geometry in 2 MB chunks (`crate::cardmem`):
+    // memory.
+    "CLANCY_SMALL_CARD_PACK",
+    // Which pipelines are kept ready, by the list carried here (`super::created`): memory.
+    "CLANCY_KNOWN_DRAWN",
+    "CLANCY_KNOWN_VARIANTS",
+    // Fewer drawn pipelines kept on a small card (`super::created`): memory.
+    "CLANCY_SMALL_CARD_PIPELINES",
+    // The budget by what the card really holds of ours (`crate::cardheld`): memory.
+    "CLANCY_CARD_RESIDENT",
+    // Textures made for placed views let go when the pager unmaps their memory (`crate::resource`):
+    // memory.
+    "CLANCY_PLACED_UNMAP_RELEASE",
+    // The mods loader's order and tries (`apps/clancy/src/mods.rs`).
+    "CLANCY_MODS_LEGACY_ORDER",
+    // Intel's XeSS frame generation, its limit off Intel's cards, its frames' pace and where XeLL waits
+    // (`crate::xefg`): Intel's own shaders and what is shown, not the title's pipelines.
+    "CLANCY_XESS_FG_UNLOCK",
+    "CLANCY_XESS_FG_PACING",
+    "CLANCY_XESS_FG_XELL_TICK",
+    "CLANCY_XESS_FG_STEADY",
+    "CLANCY_XESS_FG_RING2",
+    // The script host of `mods\vise` started before the title (`apps/clancy/src/script_host.rs`):
+    // a mod, not a pipeline.
+    "CLANCY_VISE",
+    // The console instructions replaced where they first fault (`clancy_loader::console_patch`):
+    // the title's processor code, not its pipelines.
+    "CLANCY_CONSOLE_INSN_PATCH",
+    // Whether the title's cache write-back loop runs after its range is heard (`apps/clancy`
+    // `heap_events`): no byte of any buffer follows.
+    "CLANCY_SKIP_TITLE_CLWB",
+    // How a piece's system copy is read on its way up (`crate::pieces`): the same bytes.
+    "CLANCY_PIECES_READ_IN_PLACE",
+    // Which lock a close's title bytes are read under (`crate::shadow`): the same bytes on the card.
+    "CLANCY_UPLOAD_COPY_OFFLOCK",
+    // When a pipeline is asked of the workers, at its bind or at its draw (`super::make`): the same
+    // pipeline, made from the same description.
+    "CLANCY_PIPELINE_ASK_AHEAD",
+    // Whether pipelines the driver may no longer have are loaded in a preload run
+    // (`super::drivercheck`): when one is made, not how.
+    "CLANCY_DRIVER_SHADERS_CHECK",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
@@ -478,8 +798,13 @@ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
 /// manifest before (the paths themselves are still read by their own code,
 /// with its own rules). Not
 /// `CLANCY_SHADER_REPLACE`, whose replacements a description is made from, nor
-/// `CLANCY_GAME_DIR`, the title itself.
-const PLACES: [&str; 11] = [
+/// `CLANCY_GAME_DIR`, the title itself. The measuring files too (`CLANCY_METRICS`, the card
+/// times' CSVs): a run that records them (the launcher's box names the file by the hour, and
+/// `clancy benchmark` sets them all) kept no manifest for the next plain run.
+const PLACES: [&str; 16] = [
+    "CLANCY_METRICS",
+    "CLANCY_CARD_TIMES_CSV",
+    "CLANCY_CARD_PHASES_CSV",
     "CLANCY_DATA_DIR",
     "CLANCY_CACHE_DIR",
     "CLANCY_CAPTURE",
@@ -488,9 +813,11 @@ const PLACES: [&str; 11] = [
     "CLANCY_DLSS_PATH",
     "CLANCY_FSR_PATH",
     "CLANCY_DITTOSR_PATH",
+    "CLANCY_XESS_PATH",
     "CLANCY_STREAMLINE_DIR",
     "CLANCY_SDL_PATH",
     "CLANCY_MFG_UNLOCKER_DLL",
+    "CLANCY_DLSS_INT8_DIR",
 ];
 
 /// `CLANCY_WARM_MANIFEST`.
@@ -549,6 +876,8 @@ struct Loaded {
     mode: Mode,
     path: PathBuf,
     identity: [u8; IDENTITY],
+    /// The executable's hash ([`Parts::exe`]), for the stamp ([`STAMP`]).
+    exe: [u8; 32],
     state: Mutex<State>,
 }
 
@@ -556,6 +885,34 @@ struct State {
     entries: Entries,
     /// Changed since the file was read or written.
     dirty: bool,
+    /// The stamp ([`STAMP`]) does not name this run's executable and identity
+    /// (missing, older, or a write of it failed): written at the next save even
+    /// with the manifest unchanged ([`flush_loaded`]). Without it a stamp lost
+    /// once (a kill between the manifest and the stamp, a failed write) kept
+    /// `clancy preload-status` at `new-build` for as long as the manifest held.
+    stamp_due: bool,
+}
+
+impl Loaded {
+    /// The manifest at `path` for a run of `identity` and the executable `exe`:
+    /// its entries if it is this identity's (else none, written anew at the next
+    /// change), and whether its stamp is due. With what was found, for the log.
+    fn open(mode: Mode, path: PathBuf, identity: [u8; IDENTITY], exe: [u8; 32]) -> (Loaded, &'static str) {
+        let (entries, found) = match std::fs::read(&path) {
+            Ok(bytes) => match decode(&bytes, &identity) {
+                Some(entries) => (entries, "this build's"),
+                None => (Entries::new(), STALE),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
+            Err(e) => {
+                tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
+                (Entries::new(), "unreadable")
+            }
+        };
+        let stamped = std::fs::read_to_string(path.with_file_name(STAMP)).ok().and_then(|text| read_stamp(&text));
+        let stamp_due = stamped != Some((exe, identity));
+        (Loaded { mode, path, identity, exe, state: Mutex::new(State { entries, dirty: false, stamp_due }) }, found)
+    }
 }
 
 static MANIFEST: OnceLock<Loaded> = OnceLock::new();
@@ -583,21 +940,9 @@ pub(crate) fn load() {
         return;
     };
     let began = std::time::Instant::now();
-    let Some(identity) = identity_now(dir) else { return };
-    let path = dir.join(FILE);
-    let (entries, found) = match std::fs::read(&path) {
-        Ok(bytes) => match decode(&bytes, &identity) {
-            Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), STALE),
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
-        Err(e) => {
-            tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
-            (Entries::new(), "unreadable")
-        }
-    };
-    let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let Some((identity, exe)) = identity_now(dir) else { return };
+    let (loaded, found) = Loaded::open(mode, dir.join(FILE), identity, exe);
+    let count = state(&loaded).entries.len();
     if MANIFEST.set(loaded).is_err() {
         return;
     }
@@ -635,9 +980,18 @@ pub(crate) fn expected(key: &str) -> Option<String> {
 /// 32 lower-case hex digits is not kept. A name that holds this run's own
 /// static sampler places (`run_own`, `super::samplers::take_run_own`) is not
 /// kept either, and drops the key's entry: a later run never reads that blob,
-/// and would pass the pipeline over for an older one of another name.
+/// and would pass the pipeline over for an older one of another name. A
+/// preload cannot make such a pipeline ahead, so `preload-status` is told
+/// (`super::prepare::note_unmade`).
 pub(crate) fn note(key: &str, name: Option<String>, run_own: bool) {
     let Some(loaded) = MANIFEST.get() else { return };
+    if run_own {
+        super::prepare::note_unmade(
+            key,
+            "its blob is this run's alone (a static sampler not in the list)",
+            super::prepare::Lasts::Yes,
+        );
+    }
     let mut state = state(loaded);
     if described_into(&mut state.entries, key, name.as_deref(), run_own) {
         state.dirty = true;
@@ -689,33 +1043,128 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
 /// entries written, `None` without a manifest or a change. A failed write
 /// is tried again at the next save.
 pub(crate) fn flush() -> Option<io::Result<usize>> {
-    let loaded = MANIFEST.get()?;
+    flush_loaded(MANIFEST.get()?)
+}
+
+/// [`flush`] of `loaded`: the manifest if it changed, then its stamp if the
+/// manifest was written or the stamp is due ([`State::stamp_due`]). The number
+/// of entries; `None` when neither is to be written. A write that fails is
+/// tried again at the next save.
+fn flush_loaded(loaded: &Loaded) -> Option<io::Result<usize>> {
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
-    let entries: Vec<([u8; 16], [u8; 16])> = {
+    let (entries, count) = {
         let mut state = state(loaded);
-        if !state.dirty {
+        if !state.dirty && !state.stamp_due {
             return None;
         }
+        let entries = state.dirty.then(|| state.entries.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>());
         state.dirty = false;
-        state.entries.iter().map(|(k, v)| (*k, *v)).collect()
+        state.stamp_due = false;
+        (entries, state.entries.len())
     };
-    let count = entries.len();
-    let bytes = encode(&loaded.identity, entries);
-    match write_whole(&loaded.path, &bytes) {
-        Ok(()) => {
-            tracing::debug!(
-                entries = count,
-                skipped = SKIPPED.load(Ordering::Relaxed),
-                mismatched = MISMATCHED.load(Ordering::Relaxed),
-                "pipeline warm manifest: written"
-            );
-            Some(Ok(count))
+    if let Some(entries) = entries {
+        if let Err(e) = write_whole(&loaded.path, &encode(&loaded.identity, entries)) {
+            let mut state = state(loaded);
+            state.dirty = true;
+            state.stamp_due = true;
+            return Some(Err(e));
         }
-        Err(e) => {
-            state(loaded).dirty = true;
-            Some(Err(e))
+        tracing::debug!(
+            entries = count,
+            skipped = SKIPPED.load(Ordering::Relaxed),
+            mismatched = MISMATCHED.load(Ordering::Relaxed),
+            "pipeline warm manifest: written"
+        );
+    }
+    // After the manifest: a stamp left from before it (a kill between the two) names another
+    // identity, and `clancy preload-status` counts every pipeline until this one is written.
+    if let Err(e) = write_whole(&loaded.path.with_file_name(STAMP), stamp_text(&loaded.exe, &loaded.identity).as_bytes()) {
+        state(loaded).stamp_due = true;
+        tracing::debug!(error = %e, "pipeline warm manifest: its stamp for preload-status not written (tried again at the next save)");
+        return Some(Err(e));
+    }
+    Some(Ok(count))
+}
+
+/// Beside the manifest, written at the end of a whole preload run
+/// (`super::prepare::save_unmade`): the listed pipelines that run left with no
+/// blob on disk ([`Unmade`]), under the stamp's lines, so that `clancy
+/// preload-status` does not count those no run makes as still to make. Read
+/// only with the stamp's executable and identity ([`read_unmade`]).
+pub(super) const UNMADE: &str = "warm-unmade-v1.txt";
+
+/// The whole preload runs of one executable, card and driver that try a
+/// pipeline which fails for a reason that can pass, before
+/// `clancy preload-status` takes it as one no run makes.
+pub(super) const TRIES: u32 = 3;
+
+/// What [`UNMADE`] holds, by title pipeline's key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Unmade {
+    /// Those no run of this executable makes, and why.
+    pub(super) lasting: BTreeMap<String, String>,
+    /// Those that failed for a reason that can pass: in how many whole
+    /// preload runs so far, and why the last time.
+    pub(super) tried: BTreeMap<String, (u32, String)>,
+}
+
+impl Unmade {
+    /// Whether a preload is not to be run for the pipeline with `key`: no run
+    /// makes it, or [`TRIES`] did not.
+    pub(super) fn given_up(&self, key: &str) -> bool {
+        self.lasting.contains_key(key) || self.tried.get(key).is_some_and(|(n, _)| *n >= TRIES)
+    }
+}
+
+/// [`UNMADE`]'s text: the stamp's lines ([`stamp_text`]), then
+/// `unmade\t<key>\t<why>` and `tried\t<key>\t<times>\t<why>` a line each.
+fn unmade_text(exe: &[u8; 32], identity: &[u8; IDENTITY], unmade: &Unmade) -> String {
+    let plain = |why: &str| why.replace(['\t', '\r', '\n'], " ");
+    let mut text = stamp_text(exe, identity);
+    for (key, why) in &unmade.lasting {
+        text.push_str(&format!("unmade\t{key}\t{}\n", plain(why)));
+    }
+    for (key, (times, why)) in &unmade.tried {
+        text.push_str(&format!("tried\t{key}\t{times}\t{}\n", plain(why)));
+    }
+    text
+}
+
+/// Writes [`UNMADE`] beside this run's manifest, whole: what `next` makes of
+/// what it holds (nothing if it is another executable's or identity's).
+/// `None` without a manifest.
+pub(super) fn update_unmade(next: impl FnOnce(Unmade) -> Unmade) -> Option<io::Result<Unmade>> {
+    let loaded = MANIFEST.get()?;
+    let path = loaded.path.with_file_name(UNMADE);
+    let before =
+        std::fs::read_to_string(&path).ok().and_then(|text| read_unmade(&text, &loaded.exe, &loaded.identity));
+    let unmade = next(before.unwrap_or_default());
+    let text = unmade_text(&loaded.exe, &loaded.identity, &unmade);
+    Some(write_whole(&path, text.as_bytes()).map(|()| unmade))
+}
+
+/// What an [`UNMADE`] text holds if it was written by `exe` under `identity`.
+/// A line that does not read is passed over: its pipeline counts as still to make.
+pub(super) fn read_unmade(text: &str, exe: &[u8; 32], identity: &[u8; IDENTITY]) -> Option<Unmade> {
+    if read_stamp(text)? != (*exe, *identity) {
+        return None;
+    }
+    let mut unmade = Unmade::default();
+    for line in text.lines() {
+        let mut fields = line.splitn(4, '\t');
+        match (fields.next(), fields.next(), fields.next(), fields.next()) {
+            (Some("unmade"), Some(key), Some(why), None) => {
+                unmade.lasting.insert(key.to_owned(), why.to_owned());
+            }
+            (Some("tried"), Some(key), Some(times), Some(why)) => {
+                if let Ok(times) = times.parse() {
+                    unmade.tried.insert(key.to_owned(), (times, why.to_owned()));
+                }
+            }
+            _ => {}
         }
     }
+    Some(unmade)
 }
 
 /// The file's entries, if it is a manifest of `identity`.
@@ -750,7 +1199,8 @@ fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> 
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
 /// whole: the file under `path` is always a whole one.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    let leaf = path.file_name().map_or_else(|| FILE.into(), |n| n.to_string_lossy());
+    let tmp = path.with_file_name(format!("{leaf}.{}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -787,6 +1237,54 @@ fn to_hex(bytes: &[u8; 16]) -> String {
         let _ = write!(text, "{b:02x}");
         text
     })
+}
+
+/// Beside the manifest: the executable and the identity it was last written
+/// under ([`stamp_text`]), so that `clancy preload-status` (`super::prepare`),
+/// which makes no device and cannot work the identity out, can tell whether
+/// the manifest is this executable's. Written after the manifest, whole.
+pub(super) const STAMP: &str = "warm-manifest-v1.stamp";
+
+/// The stamp's text: `exe\t<hex>` and `identity\t<hex>`, a line each.
+fn stamp_text(exe: &[u8; 32], identity: &[u8; IDENTITY]) -> String {
+    format!("exe\t{}\nidentity\t{}\n", blake3::Hash::from_bytes(*exe).to_hex(), blake3::Hash::from_bytes(*identity).to_hex())
+}
+
+/// A stamp's executable and identity; `None` for a text that is not one.
+pub(super) fn read_stamp(text: &str) -> Option<([u8; 32], [u8; IDENTITY])> {
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('\t'))
+            .and_then(|hex| blake3::Hash::from_hex(hex.trim()).ok())
+            .map(|hash| *hash.as_bytes())
+    };
+    Some((field("exe")?, field("identity")?))
+}
+
+/// The manifest file's identity and entries as 32 hex digits each (title
+/// pipeline's key, blob's name), whatever identity it has; `None` for a
+/// file that is no manifest. For `clancy preload-status`, which checks the
+/// identity against the stamp ([`read_stamp`]).
+pub(super) fn read_any(bytes: &[u8]) -> Option<([u8; IDENTITY], HashMap<String, String>)> {
+    let identity: [u8; IDENTITY] = bytes.get(MAGIC.len()..HEADER)?.try_into().ok()?;
+    let entries = decode(bytes, &identity)?;
+    Some((identity, entries.iter().map(|(key, name)| (to_hex(key), to_hex(name))).collect()))
+}
+
+/// [`encode`] for a test elsewhere in `pipeline` (`super::prepare`'s), and the stamp's text.
+#[cfg(test)]
+pub(super) fn encode_for_test(identity: &[u8; IDENTITY], entries: &[(&str, &str)]) -> Vec<u8> {
+    encode(identity, entries.iter().map(|(k, n)| (hex16(k).expect("hex key"), hex16(n).expect("hex name"))).collect())
+}
+
+#[cfg(test)]
+pub(super) fn stamp_for_test(exe: &[u8; 32], identity: &[u8; IDENTITY]) -> String {
+    stamp_text(exe, identity)
+}
+
+#[cfg(test)]
+pub(super) fn unmade_for_test(exe: &[u8; 32], identity: &[u8; IDENTITY], unmade: &Unmade) -> String {
+    unmade_text(exe, identity, unmade)
 }
 
 /// What a blob's name follows from, beyond the title pipeline's key.
@@ -847,8 +1345,9 @@ impl Parts {
     }
 }
 
-/// This run's identity, `None` (no manifest) if the executable cannot be read.
-fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
+/// This run's identity and the executable's hash, `None` (no manifest) if the
+/// executable cannot be read.
+fn identity_now(dir: &Path) -> Option<([u8; IDENTITY], [u8; 32])> {
     let exe = match exe_hash() {
         Ok(exe) => exe,
         Err(e) => {
@@ -870,7 +1369,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
     };
-    Some(parts.identity())
+    Some((parts.identity(), exe))
 }
 
 /// The settings a translation runs with, as the shader cache's identity
@@ -916,6 +1415,11 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     if clancy_shader::emit::clamp_hdr_enabled() {
         hash.update(b"clamp_hdr");
     }
+    // 16-bit operations an AMD card passed the check for (`crate::f16check`): the outcome, which
+    // the switch's value below does not say; only where on, as above.
+    if clancy_shader::emit::native_f16() == clancy_shader::emit::NativeF16::Checked {
+        hash.update(b"native_f16_checked");
+    }
     // Functions returning from one block (under Wine), as the shader cache hashes it.
     hash.update(&[u8::from(clancy_shader::emit::single_return())]);
     hash.update(&clancy_shader::emit::shader_opt().to_le_bytes());
@@ -951,7 +1455,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-fn exe_hash() -> io::Result<[u8; 32]> {
+pub(super) fn exe_hash() -> io::Result<[u8; 32]> {
     let file = File::open(std::env::current_exe()?)?;
     let mut hash = blake3::Hasher::new();
     hash.update_reader(file)?;
@@ -1016,6 +1520,130 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder of its own under the workspace's `target`, removed when dropped.
+    struct StampDir(PathBuf);
+
+    impl StampDir {
+        fn new() -> Self {
+            static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = MADE.fetch_add(1, Ordering::Relaxed);
+            let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target")
+                .join(format!("manifest-stamp-test-{}-{nonce}-{seq}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for StampDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const EXE: [u8; 32] = [0xE1; 32];
+    const ID: [u8; IDENTITY] = [0x1D; IDENTITY];
+
+    fn stamp_in(dir: &Path) -> Option<([u8; 32], [u8; IDENTITY])> {
+        read_stamp(&std::fs::read_to_string(dir.join(STAMP)).ok()?)
+    }
+
+    /// The manifest this identity wrote, then killed before its stamp: the stamp
+    /// still names the run before. The next run changes nothing in the manifest
+    /// and still writes the stamp, once.
+    #[test]
+    fn a_stale_stamp_is_written_again_with_the_manifest_unchanged() {
+        let dir = StampDir::new();
+        let key = "0123456789abcdef0123456789abcdef";
+        let name = "fedcba9876543210fedcba9876543210";
+        std::fs::write(dir.0.join(FILE), encode_for_test(&ID, &[(key, name)])).unwrap();
+        std::fs::write(dir.0.join(STAMP), stamp_text(&[0xE0; 32], &[0x2D; IDENTITY])).unwrap();
+        let (loaded, found) = Loaded::open(Mode::On, dir.0.join(FILE), ID, EXE);
+        assert_eq!(found, "this build's");
+        let (dirty, due) = { let s = state(&loaded); (s.dirty, s.stamp_due) };
+        assert!(!dirty && due);
+        let manifest = std::fs::read(dir.0.join(FILE)).unwrap();
+        assert_eq!(flush_loaded(&loaded).unwrap().unwrap(), 1);
+        assert_eq!(stamp_in(&dir.0), Some((EXE, ID)));
+        // The manifest itself was not written again.
+        assert_eq!(std::fs::read(dir.0.join(FILE)).unwrap(), manifest);
+        // Once: nothing left to write.
+        assert!(flush_loaded(&loaded).is_none());
+        // And a run after it finds the stamp in order.
+        assert!(!state(&Loaded::open(Mode::On, dir.0.join(FILE), ID, EXE).0).stamp_due);
+    }
+
+    /// A stamp deleted, or never written (a cache from before it): written at the next save.
+    #[test]
+    fn a_missing_stamp_is_written_at_the_next_save() {
+        let dir = StampDir::new();
+        std::fs::write(dir.0.join(FILE), encode_for_test(&ID, &[])).unwrap();
+        let (loaded, _) = Loaded::open(Mode::On, dir.0.join(FILE), ID, EXE);
+        assert!(state(&loaded).stamp_due);
+        assert!(flush_loaded(&loaded).unwrap().is_ok());
+        assert_eq!(stamp_in(&dir.0), Some((EXE, ID)));
+    }
+
+    /// A stamp whose write fails (here a folder stands in its place) is tried again at the
+    /// next save, the manifest unchanged meanwhile.
+    #[test]
+    fn a_stamp_that_was_not_written_is_tried_again() {
+        let dir = StampDir::new();
+        std::fs::write(dir.0.join(FILE), encode_for_test(&ID, &[])).unwrap();
+        std::fs::create_dir(dir.0.join(STAMP)).unwrap();
+        let (loaded, _) = Loaded::open(Mode::On, dir.0.join(FILE), ID, EXE);
+        assert!(flush_loaded(&loaded).unwrap().is_err());
+        assert!(state(&loaded).stamp_due);
+        std::fs::remove_dir(dir.0.join(STAMP)).unwrap();
+        assert!(flush_loaded(&loaded).unwrap().is_ok());
+        assert_eq!(stamp_in(&dir.0), Some((EXE, ID)));
+        // No temporary file is left behind.
+        let names: Vec<String> =
+            std::fs::read_dir(&dir.0).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
+    }
+
+    /// A changed manifest is written, then its stamp.
+    #[test]
+    fn a_changed_manifest_is_written_with_its_stamp() {
+        let dir = StampDir::new();
+        let (loaded, found) = Loaded::open(Mode::On, dir.0.join(FILE), ID, EXE);
+        assert_eq!(found, "none");
+        note_into(&mut state(&loaded).entries, "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+        state(&loaded).dirty = true;
+        assert_eq!(flush_loaded(&loaded).unwrap().unwrap(), 1);
+        let (identity, entries) = read_any(&std::fs::read(dir.0.join(FILE)).unwrap()).unwrap();
+        assert_eq!((identity, entries.len()), (ID, 1));
+        assert_eq!(stamp_in(&dir.0), Some((EXE, ID)));
+    }
+
+    #[test]
+    fn the_unmade_list_is_read_only_under_its_stamp() {
+        let unmade = Unmade {
+            lasting: BTreeMap::from([
+                ("bbbb".to_owned(), "left out: the lamp lens\tprepass on AMD".to_owned()),
+                ("aaaa".to_owned(), "does not translate: compute 1234".to_owned()),
+            ]),
+            tried: BTreeMap::from([("cccc".to_owned(), (2, "no memory".to_owned()))]),
+        };
+        let text = unmade_text(&EXE, &ID, &unmade);
+        assert!(text.ends_with(
+            "unmade\taaaa\tdoes not translate: compute 1234\nunmade\tbbbb\tleft out: the lamp lens prepass on AMD\n\
+             tried\tcccc\t2\tno memory\n"
+        ));
+        let read = read_unmade(&text, &EXE, &ID).unwrap();
+        assert_eq!(read.tried, unmade.tried);
+        assert_eq!(read.lasting.keys().collect::<Vec<_>>(), ["aaaa", "bbbb"]);
+        assert!(read.given_up("aaaa") && !read.given_up("cccc") && !read.given_up("dddd"));
+        // A line cut short, or not one: its pipeline is still to make.
+        let cut = format!("{}tried\tdddd\t9\ntried\teeee\tmany\tx\nunmade\tffff\n", stamp_text(&EXE, &ID));
+        assert_eq!(read_unmade(&cut, &EXE, &ID), Some(Unmade::default()));
+        assert!(read_unmade(&text, &[0xE2; 32], &ID).is_none());
+        assert!(read_unmade(&text, &EXE, &[0x2D; IDENTITY]).is_none());
+        assert!(read_unmade("unmade\taaaa\tx\n", &EXE, &ID).is_none());
+    }
 
     fn parts() -> Parts {
         Parts {
@@ -1098,6 +1726,11 @@ mod tests {
             ("CLANCY_TRACY_FINE", "1"),
             ("CLANCY_TRACY_WAIT", "10"),
             ("CLANCY_SUBRENDER_WORKERS", "6"),
+            ("CLANCY_SHADER_THREADS", "4"),
+            ("CLANCY_PIPELINE_WORKERS", "1"),
+            ("CLANCY_PIPELINE_BACKGROUND_THREADS", "4"),
+            ("CLANCY_PIPELINE_HOLD", "drawn"),
+            ("CLANCY_PIPELINE_SCAN", "0"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
@@ -1121,10 +1754,10 @@ mod tests {
             "CLANCY_DESCRIPTOR_STRIPES", "CLANCY_COPY_MEMO", "CLANCY_OPT_SKIP_UNTOUCHED_LISTS",
             "CLANCY_OPT_COPY_BATCH", "CLANCY_OPT_VIEW_MIRROR", "CLANCY_OPT_LIST_REUSE",
             "CLANCY_OPT_RELEASE_HELD", "CLANCY_OPT_FENCE_WAIT", "CLANCY_FAST_HEAP_TABLES", "CLANCY_RETIRE_HOLD_HEAPS",
-            "CLANCY_SESSION_WATCH", "CLANCY_CONSTANT_HEAP_WATCH", "CLANCY_RESIDENCY_PRIORITY", "CLANCY_RESIDENCY_ALIAS_POOL",
+            "CLANCY_SESSION_WATCH", "CLANCY_CONSTANT_HEAP_WATCH", "CLANCY_CONSTANT_HEAP_TAIL", "CLANCY_POOL48", "CLANCY_POOL48_SCRATCH", "CLANCY_RESIDENCY_PRIORITY", "CLANCY_RESIDENCY_ALIAS_POOL",
             "CLANCY_TITLE_MEMORY", "CLANCY_SKIP_INTRO", "CLANCY_SKIP_BINK", "CLANCY_PERF_OVERLAY",
             "CLANCY_PANEL_SCALE", "CLANCY_PANEL_CORNER", "CLANCY_PANEL_OPACITY", "CLANCY_PANEL_COLOR",
-            "CLANCY_PANEL_SMALL_DETAIL", "CLANCY_NO_ADVISOR", "CLANCY_STRETCH", "CLANCY_DISPLAY_MODE",
+            "CLANCY_PANEL_SMALL_DETAIL", "CLANCY_NO_ADVISOR", "CLANCY_PERF_WARNINGS", "CLANCY_STRETCH", "CLANCY_DISPLAY_MODE",
             "CLANCY_BORDERLESS", "CLANCY_DS_TRIGGERS", "CLANCY_DS_TRIGGER_STRENGTH", "CLANCY_DS_LIGHTBAR",
             "CLANCY_DS_HAPTICS", "CLANCY_HAPTICS_GAIN_DB",
         ];
@@ -1165,6 +1798,7 @@ mod tests {
             ("CLANCY_PROMPTS", "playstation"),
             ("CLANCY_MOUSE_CAMERA", "direct"),
             ("CLANCY_KEYBOARD_DRIVING", "1"),
+            ("CLANCY_WHEEL_MENU_KEYS", "0"),
             ("CLANCY_VEHICLE_AUTO_CENTER", "0"),
         ] {
             let mut recording = base.clone();
@@ -1179,6 +1813,65 @@ mod tests {
             [("CLANCY_SHADER_REPLACE", "1")].into_iter().map(|(k, v)| (OsString::from(k), OsString::from(v))),
         ));
         assert!(decode(&bytes, &changed.identity()).is_none());
+    }
+
+    /// The water disturbers' order switch hooks title CPU code only, so its
+    /// off, on and probe runs share one warm manifest and can be compared. A
+    /// description input still changes the identity.
+    #[test]
+    fn water_order_switch_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("CLANCY_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for value in ["1", "0", "probe"] {
+            assert_eq!(with(Some(("CLANCY_WATER_DISTURBER_ORDER", value))), base, "CLANCY_WATER_DISTURBER_ORDER={value}");
+        }
+        assert_ne!(with(Some(("CLANCY_ROOT_FLAGS", "0"))), base);
+    }
+
+    /// The launcher's preparation and the game's start after it share one warm manifest. Both
+    /// environments as `apps/clancy-launcher` `play.rs` makes them: `environment_for`'s for a
+    /// player who set most of its rows, and `preload_environment`'s own on top. The weather fix,
+    /// off in the preparation and not said in the start, gave them two identities, and the game
+    /// described again every pipeline the preparation had gone through.
+    #[test]
+    fn a_preparation_and_the_game_after_it_have_one_identity() {
+        let game = [
+            ("CLANCY_GAME_DIR", "D:\\game"),
+            ("CLANCY_DATA_DIR", "D:\\clancy\\data"),
+            ("CLANCY_CACHE_DIR", "D:\\clancy\\cache"),
+            ("CLANCY_SHADER_REPLACE", "D:\\clancy\\bin\\shader-replace"),
+            ("CLANCY_SKIP_INTRO", "1"),
+            ("CLANCY_DISPLAY_SIZE", "host"),
+            ("CLANCY_RESOLUTION", "2560x1440"),
+            ("CLANCY_MONITOR", "\\\\.\\DISPLAY2"),
+            ("CLANCY_FSR_PATH", "D:\\clancy\\bin\\fsr"),
+            ("CLANCY_FRAME_RATE", "75"),
+            ("CLANCY_RT_OMM", "0"),
+            ("CLANCY_PIPELINES_ALL", "1"),
+            ("CLANCY_SHADER_THREADS", "6"),
+            ("CLANCY_OWNED", "9NBLGGH00001"),
+        ];
+        let preparation = [("CLANCY_PRELOAD", "1"), ("CLANCY_WEATHER_FIX", "0"), ("CLANCY_PRELOAD_WINDOW", "minimized")];
+        let identity = |vars: &[(&str, &str)]| {
+            let mut p = parts();
+            p.env = blob_env(vars.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let start = identity(&game);
+        assert_eq!(identity(&[&game[..], &preparation].concat()), start);
+        // The fix told off in the start too (its saves not copied yet), or its row on.
+        for weather in ["0", "1"] {
+            assert_eq!(identity(&[&game[..], &[("CLANCY_WEATHER_FIX", weather)]].concat()), start);
+        }
+        // What does change a description still parts them.
+        assert_ne!(identity(&[&game[..], &preparation, &[("CLANCY_RT_WALK_REPLACE", "1")]].concat()), start);
+        let micromaps: Vec<_> = game.iter().copied().filter(|(k, _)| *k != "CLANCY_RT_OMM").collect();
+        assert_ne!(identity(&micromaps), start);
     }
 
     /// A test harness gives each run its own script file; the path is no input
@@ -1242,6 +1935,8 @@ mod tests {
                 ("CLANCY_CAPTURE", "\"D:\\runs\\a\\cap\""),
                 ("CLANCY_INPUT_SCRIPT", "0:A;3:A"),
                 ("CLANCY_DLSS_PATH", "D:\\dlss"),
+                ("CLANCY_METRICS", "D:\\runs\\a\\metrics-20261221-1200.csv"),
+                ("CLANCY_CARD_PHASES_CSV", "D:\\runs\\a\\phases.csv"),
             ]
             .into_iter()
             .map(|(k, v)| (OsString::from(k), OsString::from(v))),

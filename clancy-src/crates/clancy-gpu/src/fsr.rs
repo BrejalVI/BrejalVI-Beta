@@ -168,6 +168,10 @@ pub fn prepare(library: ffx::Library) -> Result<String, String> {
             if ffx::versions(library, ffx::CREATE_UPSCALE).is_empty() {
                 return Err(format!("the FidelityFX runtime offers no upscaler on this device ({line})"));
             }
+            if library == ffx::Library::Amd {
+                // The versions listed, the upscaler library is loaded: FSR 4's model, if asked.
+                crate::fsr4model::install();
+            }
             Ok(line)
         })
         .clone()
@@ -194,6 +198,70 @@ pub fn version(library: ffx::Library) -> Option<String> {
     running.or_else(|| {
         if ready(library) { ffx::versions(library, ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1) } else { None }
     })
+}
+
+/// The settings' FSR 4 model row (`fsr4_model`) asks for `value` (0 or `None` the runtime's own
+/// pick, 1 INT8, 2 INT8 for RX 6000, 3 Lite): taken when FSR is made ready, at start;
+/// `CLANCY_FSR4_MODEL` wins over it.
+pub fn ask_fsr4_model(value: Option<u32>) {
+    crate::fsr4model::ask(value);
+}
+
+/// Whether the FSR 4 model row is shown at all: on an AMD card only, by its own vendor id (never
+/// offered on another card, nor before the device is made).
+pub fn fsr4_model_offered() -> bool {
+    crate::host::host_if_initialized().is_some_and(|h| h.is_amd())
+}
+
+/// Why the FSR 4 model row does nothing as things stand (a message key), `None` when it does:
+/// [`fsr4_model_unused_why`] for the host card, the upscaler answering and FSR's version.
+pub fn fsr4_model_unused() -> Option<&'static str> {
+    let amd = crate::host::host_if_initialized().is_some_and(|h| h.is_amd());
+    let fsr = crate::dlss::upscaler() == crate::dlss::FSR;
+    let fsr3 = match running_version(ffx::Library::Amd) {
+        Some(v) => v.starts_with('3'),
+        None => std::env::var("CLANCY_FSR_VERSION").is_ok_and(|v| v.trim().starts_with('3')),
+    };
+    fsr4_model_unused_why(crate::fsr4model::applies(amd, crate::amdgen::host()), fsr, fsr3)
+}
+
+/// [`fsr4_model_unused`] from its parts: an AMD RX 6000, 7000 or 9000 card (`card`), FSR the
+/// upscaler (`fsr`), FSR 3 its version (`fsr3`, the launcher's FSR 3.1 or `CLANCY_FSR_VERSION=3`).
+pub(crate) fn fsr4_model_unused_why(card: bool, fsr: bool, fsr3: bool) -> Option<&'static str> {
+    if !card {
+        Some("status.fsr4_model_card")
+    } else if !fsr {
+        Some("status.fsr4_model_upscaler")
+    } else if fsr3 {
+        Some("status.fsr4_model_fsr3")
+    } else {
+        None
+    }
+}
+
+/// For the settings menu: why the FSR 4 model row does nothing, or that the model asked for is
+/// not the one running in this run; empty with nothing to say.
+pub fn fsr4_model_status() -> String {
+    match fsr4_model_unused() {
+        Some(key) => clancy_core::i18n::text(key).to_owned(),
+        None if crate::fsr4model::not_used() => clancy_core::i18n::text("status.fsr4_model_not_used").to_owned(),
+        None => String::new(),
+    }
+}
+
+/// `version` of `library`'s upscaler as the panel and the menu show it: for AMD's runtime, with
+/// the FSR 4 model that runs where it is not AMD's own pick ("4.1.2 · Lite").
+pub(crate) fn shown_version(library: ffx::Library, version: String) -> String {
+    let model = if library == ffx::Library::Amd { crate::fsr4model::shown_now() } else { None };
+    with_model(version, model)
+}
+
+/// `version` with `model`'s short name after it, if any.
+fn with_model(version: String, model: Option<crate::fsr4model::Model>) -> String {
+    match model.and_then(crate::fsr4model::label_key) {
+        Some(key) => clancy_core::i18n::format("status.fsr4_runs_with", &[&version, &clancy_core::i18n::text(key)]),
+        None => version,
+    }
 }
 
 /// The upscaler version asked for when `CLANCY_FSR_VERSION` is not set (`amd`: AMD's runtime on
@@ -305,6 +373,13 @@ impl Drop for Runtime {
             tracing::warn!(result, upscaler = self.library.name(), "upscaler: a FidelityFX context could not be destroyed");
         }
         DESTROYED.fetch_add(1, Relaxed);
+        // FSR given up for another upscaler: Ray Regeneration's context and textures go too (a
+        // context made again for FSR itself, at a new size, keeps them).
+        if self.library == ffx::Library::Amd && crate::dlss::upscaler() != crate::dlss::FSR {
+            crate::rayregen::release();
+            // And the neural rendering network's memory and copies.
+            crate::nrnet::release();
+        }
     }
 }
 
@@ -472,9 +547,39 @@ pub(crate) fn create(library: ffx::Library, title: &Made, replaced: bool) -> (Co
         }
     };
     memory("right before the upscaler's FidelityFX context is made");
+    // FSR 4's support checks asked so far: those asked while it is made say its model.
+    let checks_before = crate::fsr4model::asked_so_far();
+    // The FSR 4 model CLANCY_FSR4_MODEL asks for, as installed when the making begins.
+    let model_asked = if library == ffx::Library::Amd { crate::fsr4model::chosen() } else { None };
     // SAFETY: the runtime's call with a chain of our descriptions, alive
     // for the call.
     let mut result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    // A model asked for that the runtime did not make: the choice given up for the run and the
+    // context made once more, the same chain, with the runtime's own pick, before FSR is refused
+    // (with no context, no picture). Whatever version was asked: the model was the key's choice.
+    if crate::fsr4model::retry_with_own_pick(result == ffx::OK && !context.is_null(), model_asked.is_some())
+        && let Some(asked) = model_asked
+    {
+        if !context.is_null() {
+            // SAFETY: a context the runtime made, used by nothing.
+            let destroyed = unsafe { (api.destroy)(&mut context, std::ptr::null()) };
+            if destroyed != ffx::OK {
+                tracing::warn!(result = destroyed, "FSR: the refused context could not be destroyed");
+            }
+            context = std::ptr::null_mut();
+        }
+        crate::fsr4model::disarm();
+        tracing::warn!(
+            asked = asked.name(),
+            result,
+            checks = %crate::fsr4model::checks(checks_before),
+            "FSR 4 model: the runtime did not make a context with the {} model; given up for this run, the \
+             context made again with the runtime's own pick",
+            asked.name()
+        );
+        // SAFETY: as above, the same chain, unchanged.
+        result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    }
     // A version asked for by default that the runtime will not make on this card: once more
     // with none asked, its own pick, before FSR is refused. A version the user asked for is not
     // second-guessed.
@@ -507,6 +612,14 @@ pub(crate) fn create(library: ffx::Library, title: &Made, replaced: bool) -> (Co
     CREATED.fetch_add(1, Relaxed);
     crate::sessionwatch::made(crate::sessionwatch::Made::Upscaler, 0);
     let running = ffx::provider(library, &mut context);
+    // Asked only with an FSR 4 model asked for, to compare the models' memory: not on every context.
+    let memory_asked = library == ffx::Library::Amd && crate::fsr4model::requested();
+    let held = if memory_asked { context_memory(api, &mut context) } else { None };
+    let mb = |part: usize| match held {
+        Some(bytes) => format!("{:.1}", bytes[part] as f64 / 1048576.0),
+        None if memory_asked => "?".to_owned(),
+        None => "not asked".to_owned(),
+    };
     tracing::info!(
         flags = format_args!("{:#x}", create.flags),
         title_flags = format_args!("{:#x}", title.flags),
@@ -520,8 +633,26 @@ pub(crate) fn create(library: ffx::Library, title: &Made, replaced: bool) -> (Co
         max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
         headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
         runs = running.as_deref().unwrap_or("?"),
+        context_mb = mb(0),
+        aliasable_mb = mb(1),
         "{name}: the title's upscaler context made"
     );
+    if library == ffx::Library::Amd {
+        // The model named beside FSR's version (panel, F10): the one this context runs, where a
+        // model was asked for and it is not AMD's own pick.
+        let runs = model_asked.and(crate::fsr4model::runs(checks_before, context));
+        crate::fsr4model::set_shown(crate::fsr4model::shown(runs, crate::fsr4model::amd_pick(checks_before)));
+    }
+    if let Some(asked) = model_asked {
+        let line = crate::fsr4model::report(asked, checks_before, context);
+        if crate::fsr4model::chosen().is_none() {
+            // Given up while it was made: the model's own support check said no where that no is
+            // kept (INT8 on an RX 6000 card), or it was made again above.
+            tracing::warn!("FSR 4 model: {line}; the runtime's own pick for the rest of the run");
+        } else {
+            tracing::info!("FSR 4 model: {line}");
+        }
+    }
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
     (Context { runtime: Some(Arc::new(Runtime {
             library,
@@ -530,6 +661,24 @@ pub(crate) fn create(library: ffx::Library, title: &Made, replaced: bool) -> (Co
             max_render: title.max_render,
             max_upscale: title.max_upscale,
         })) }, ffx::OK)
+}
+
+/// `ffxQueryDescUpscaleGetGPUMemoryUsage`: what a context holds of the
+/// card's memory, written to `usage` (`FfxApiEffectMemoryUsage`: the total,
+/// and the part that may be aliased, in bytes).
+#[repr(C)]
+struct GpuMemory {
+    header: Header,
+    usage: *mut [u64; 2],
+}
+
+/// The card memory a made context holds (total, aliasable), as the runtime
+/// answers; None where it does not.
+fn context_memory(api: &ffx::Api, context: &mut ffx::Context) -> Option<[u64; 2]> {
+    let mut usage = [0u64; 2];
+    let mut q = GpuMemory { header: Header::new(ffx::QUERY_UPSCALE_GPU_MEMORY), usage: &mut usage };
+    // SAFETY: a context the runtime made and a description of the type it names, alive for the call.
+    (unsafe { (api.query)(context, &mut q.header) } == ffx::OK).then_some(usage)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -576,6 +725,49 @@ pub(crate) fn card_name(library: ffx::Library) -> &'static str {
         ffx::Library::Amd => "layer: FSR upscaling",
         ffx::Library::Ditto => "layer: DittoSR upscaling",
     }
+}
+
+/// Resource `i` of a dispatch as the neural rendering network takes it (`crate::nrnet`): its host
+/// texture, the title's handle where the title tracks it (not an alias's copy, which stands in
+/// the common layout), and its legacy state as FSR is told it (`stated`).
+fn picture_at<'a>(
+    texture: &'a windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    named: &[This; 7],
+    stated: &[u32; 7],
+    i: usize,
+) -> crate::nrnet::Picture<'a> {
+    let tracked = crate::resource::alias_of(named[i]).is_none() && crate::resource::host_side(named[i]).is_some();
+    crate::nrnet::Picture {
+        texture,
+        named: if tracked { named[i] } else { std::ptr::null() },
+        state: ffx::legacy_state(stated[i]),
+    }
+}
+
+/// The network's inputs from FSR's dispatch `d` (`None` without depth or motion vectors).
+fn neural_inputs<'a>(
+    host: &[Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource>],
+    named: &[This; 7],
+    stated: &[u32; 7],
+    d: &DispatchUpscale,
+    ctx_flags: u32,
+) -> Option<crate::nrnet::Inputs<'a>> {
+    /// `FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE`.
+    const HDR: u32 = 1 << 0;
+    Some(crate::nrnet::Inputs {
+        depth: host[1]?,
+        vectors: host[2]?,
+        exposure: host[3].map(|t| picture_at(t, named, stated, 3)),
+        render: d.render,
+        upscale: d.upscale,
+        vectors_scale: d.vectors_scale,
+        pre_exposure: d.pre_exposure,
+        reset: d.reset != 0,
+        hdr: ctx_flags & HDR != 0,
+        auto_exposure: ctx_flags & AUTO_EXPOSURE != 0,
+        depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
+        vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
+    })
 }
 
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
@@ -638,6 +830,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 _ => crate::dlss::input_resource(list, named[i]),
             })
             .collect();
+        // FSR Ray Regeneration (`crate::rayregen`): the frame's G-buffer pass, drained at every
+        // dispatch while it is followed (after the inputs, as the DLSS path does).
+        let gbuffer = (runtime.library == ffx::Library::Amd && crate::rayregen::tracking())
+            .then(|| crate::gbuffer::finish_frame(list, title.render, named[0], named[1], named[2]))
+            .flatten();
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
         // An alias's texture is not: it is one the title does not track,
@@ -659,21 +856,55 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let mut d = title;
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();
-            for (i, resource) in d.resources.iter_mut().enumerate() {
-                let stated = if moved.iter().any(|m| m.0 == i) {
+            // Where each resource stands for the dispatch, as FSR is told.
+            let stated: [u32; 7] = std::array::from_fn(|i| {
+                if moved.iter().any(|m| m.0 == i) {
                     needs(i)
                 } else if i != OUTPUT && crate::resource::alias_of(named[i]).is_some() {
                     // Left by its copy in the common layout (above).
                     STATE_COMMON
                 } else {
                     title.resources[i].state
-                };
+                }
+            });
+            for (i, resource) in d.resources.iter_mut().enumerate() {
+                let stated = stated[i];
                 *resource = match host[i] {
                     Some(h) => ffx::resource(h, stated),
                     None => ffx::Resource::NONE,
                 };
             }
-            crate::cardzones::own(list, card_name(runtime.library));
+            let mut denoised_color = None;
+            // Experimental, asked for on an RX 9000 card: AMD's Ray Regeneration denoises the
+            // colour first, and FSR upscales what it gives back (the title's colour where it did
+            // not run this frame).
+            if runtime.library == ffx::Library::Amd
+                && crate::rayregen::requested()
+                && let (Some(color), Some(depth), Some(vectors)) = (host[0], host[1], host[2])
+            {
+                let inputs = crate::rayregen::Inputs {
+                    color,
+                    depth,
+                    vectors,
+                    targets: gbuffer,
+                    render: title.render,
+                    upscale: title.upscale,
+                    vectors_scale: title.vectors_scale,
+                    vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
+                    vectors_jittered: ctx_flags & MV_JITTERED != 0,
+                    jitter: title.jitter,
+                    planes: title.planes,
+                    fov: title.fov,
+                    depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
+                    reset: title.reset != 0,
+                };
+                if let Some(denoised) = crate::rayregen::run(list, state, &inputs) {
+                    denoised_color = Some(denoised);
+                }
+            }
+            if let Some(denoised) = &denoised_color {
+                d.resources[0] = ffx::resource(denoised, STATE_COMMON);
+            }
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
@@ -683,6 +914,27 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 && let Some(pre_exposure) = pre_exposure_override() {
                     d.pre_exposure = pre_exposure;
                 }
+            // Experimental, asked for on an RX 7000 or RX 9000 card (`crate::nrnet`): the neural
+            // rendering network before FSR, on a copy of the colour FSR is given (Ray
+            // Regeneration's, where it ran), which FSR then upscales in its place.
+            // Off (the default) is one atomic load and nothing else.
+            let neural = (runtime.library == ffx::Library::Amd && crate::nrnet::requested())
+                .then(|| neural_inputs(&host, &named, &stated, &d, ctx_flags))
+                .flatten();
+            if let Some(inputs) = &neural
+                && crate::nrnet::wanted_at(true)
+                && let Some(color) = host[0]
+            {
+                let picture = match &denoised_color {
+                    // The layer's own texture, in the common layout.
+                    Some(denoised) => crate::nrnet::Picture { texture: denoised, named: std::ptr::null(), state: 0 },
+                    None => picture_at(color, &named, &stated, 0),
+                };
+                if let Some(made) = crate::nrnet::before(list, state, inputs, picture) {
+                    d.resources[0] = ffx::resource(&made, STATE_COMMON);
+                }
+            }
+            crate::cardzones::own(list, card_name(runtime.library));
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             let now_us = crate::host::now_us();
             let paused = runtime.gap.paused(now_us);
@@ -715,6 +967,16 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 // host resources.
                 unsafe { (api.dispatch)(&mut *context, &d.header) }
             }));
+            drop(context);
+            // Experimental (`crate::nrnet`, `CLANCY_NEURAL_RENDERING_AFTER=1`): the network on
+            // FSR's output, in place, once FSR has written it.
+            if result.is_some_and(|(code, _)| code == ffx::OK)
+                && let Some(inputs) = &neural
+                && crate::nrnet::wanted_at(false)
+                && let Some(output) = host[OUTPUT]
+            {
+                crate::nrnet::after(list, state, inputs, picture_at(output, &named, &stated, OUTPUT));
+            }
         } else {
             runtime.gap.missed();
             SKIPPED.fetch_add(1, Relaxed);
@@ -790,6 +1052,32 @@ pub(crate) fn report(frames: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_version_shown_names_a_model_that_is_not_amd_s_own() {
+        use crate::fsr4model::Model;
+        let shown = |m| super::with_model("4.1.2".to_owned(), m);
+        assert_eq!(shown(None), "4.1.2");
+        assert_eq!(shown(Some(Model::Fp8)), "4.1.2");
+        // In English (the catalogue's default language in tests).
+        if clancy_core::i18n::language() == "en" {
+            assert_eq!(shown(Some(Model::Lite)), "4.1.2 · Lite");
+            assert_eq!(shown(Some(Model::Int8)), "4.1.2 · INT8");
+            assert_eq!(shown(Some(Model::Int8Rdna2)), "4.1.2 · INT8 RX 6000");
+        }
+    }
+
+    #[test]
+    fn the_fsr4_model_row_says_why_it_does_nothing() {
+        assert_eq!(super::fsr4_model_unused_why(true, true, false), None);
+        assert_eq!(super::fsr4_model_unused_why(false, true, false), Some("status.fsr4_model_card"));
+        assert_eq!(super::fsr4_model_unused_why(false, false, true), Some("status.fsr4_model_card"), "the card first");
+        assert_eq!(super::fsr4_model_unused_why(true, false, false), Some("status.fsr4_model_upscaler"));
+        assert_eq!(super::fsr4_model_unused_why(true, true, true), Some("status.fsr4_model_fsr3"));
+        for key in ["status.fsr4_model_card", "status.fsr4_model_upscaler", "status.fsr4_model_fsr3", "status.fsr4_model_not_used"] {
+            assert!(clancy_core::i18n::lookup(key).is_some(), "{key}");
+        }
+    }
+
     use super::{Gap, default_version, past_maxima, sizes_fit, parse_pre_exposure, parse_without_auto_exposure};
     use crate::amdgen::AmdGen;
     use crate::ffx;

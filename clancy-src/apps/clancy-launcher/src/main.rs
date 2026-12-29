@@ -2,38 +2,63 @@
 //! no script behind it.
 //!
 //! Arguments: `--lang en|pt` (the launcher's language, over `launcher.ini`); `--page 0..4` (the
-//! page it opens on); `--dry-run` (no window: prints what PLAY would write and start, to the
+//! page it opens on); `--search <words>` (the search box open, with those words typed, for a
+//! picture of it); `--changed` (the list of the options changed from their default open, for a
+//! picture of it); `--versions` (Support's list of the published versions open, with `--page 4`);
+//! `--dry-run` (no window: prints what PLAY would write and start, to the
 //! console it was started from); `--update` (no window: what the update button does, told
-//! there); `--get-deps` (no window: the DLLs a new folder is offered, fetched and checked).
+//! there); `--get-deps` (no window: the DLLs a new folder is offered, fetched and checked);
+//! `--renderer opengl|d3d12` (only that way of drawing the window tried, see `startfail`).
 #![windows_subsystem = "windows"]
 
+mod bench;
 mod cachesize;
+mod caps;
+mod clean;
+mod controls;
 mod deps;
+mod dlssint8;
 #[cfg(test)]
 mod iconres;
 mod donors;
+mod engine;
+mod json;
 mod keymap;
 mod mods;
+mod modstore;
+mod neural;
 mod nativekeys;
 mod optiscaler;
 mod options;
+mod pagefile;
 mod paths;
 mod play;
+mod preload;
+mod saveimport;
 mod services;
 mod settings;
+mod startfail;
 mod system;
 mod texts;
+mod transfer;
 mod ui;
 mod update;
 
 /// A panic of the launcher written to `logs\launcher-crash.log` (what and where in the source,
 /// the version and when), before the default report: the window closing with no word otherwise
 /// left nothing a player could send. The logs zip takes it with the others.
+/// One on the window's thread while a way of drawing it is tried and nothing was drawn yet: kept
+/// for that try's line in `logs\launcher.log` ([`startfail`]), as the next way may open; the crash
+/// log is left as it was.
 fn note_panics(logs: &std::path::Path) {
     let logs = logs.to_path_buf();
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let text = format!("Clancy launcher {} crashed at {}\n{info}\n", env!("CARGO_PKG_VERSION"), paths::stamp_now());
+        if startfail::opening() && std::thread::current().name() == Some("main") {
+            startfail::keep_panic(&info.to_string());
+            return;
+        }
+        let text = format!("BrejalVI Beta v0.4 launcher {} crashed at {}\n{info}\n", env!("CARGO_PKG_VERSION"), paths::stamp_now());
         let _ = std::fs::create_dir_all(&logs);
         let _ = std::fs::write(logs.join("launcher-crash.log"), text);
         default(info);
@@ -44,8 +69,40 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let lang = args.iter().position(|a| a == "--lang").and_then(|i| args.get(i + 1)).cloned();
     let page = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<usize>().ok());
+    let search = args.iter().position(|a| a == "--search").and_then(|i| args.get(i + 1)).cloned();
+    let versions = args.iter().any(|a| a == "--versions");
+    let changed = args.iter().any(|a| a == "--changed");
+    // A clean install cut short (the launcher killed in its swap) put right first: the folder may
+    // lack `bin\clancy.exe` meanwhile, and would not be taken for a release folder.
+    let here = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf));
+    // A panic noted from the first (the recovery could meet one).
+    note_panics(&here.clone().unwrap_or_else(|| std::path::PathBuf::from(".")).join("logs"));
+    let mut recovered = here.as_deref().map(clean::recover).unwrap_or_default();
+    if let Some(r) = recovered.iter().find(|r| r.relaunch).cloned()
+        && let Some(dir) = &here
+    {
+        // The launcher in the folder was taken back: that one opens, with the same arguments, and
+        // says what became of the install; if it cannot be started, this one goes on and says so.
+        let told = match r.outcome {
+            clean::Outcome::Stranded => format!("--clean-recovered=stranded:{}", r.backup.display()),
+            _ => "--clean-recovered=undone".to_owned(),
+        };
+        let others = args.iter().filter(|a| !a.starts_with("--clean-recovered="));
+        if std::process::Command::new(dir.join(paths::LAUNCHER_EXE)).args(others).arg(told).current_dir(dir).spawn().is_ok() {
+            return Ok(());
+        }
+        recovered.push(clean::Recovered { backup: dir.clone(), outcome: clean::Outcome::Reopen, relaunch: false });
+    }
+    for told in args.iter().filter_map(|a| a.strip_prefix("--clean-recovered=")) {
+        let (outcome, backup) = match told.strip_prefix("stranded:") {
+            Some(at) => (clean::Outcome::Stranded, std::path::PathBuf::from(at)),
+            None => (clean::Outcome::Undone, std::path::PathBuf::new()),
+        };
+        recovered.push(clean::Recovered { backup, outcome, relaunch: false });
+    }
+    // The download folders that launchers which ended left in %TEMP% (only those).
+    clean::sweep_temp(&std::env::temp_dir());
     let root = paths::Root::find();
-    note_panics(&root.dir.join("logs"));
     if args.iter().any(|a| a == "--dry-run") {
         std::process::exit(dry_run(&root));
     }
@@ -55,25 +112,66 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--get-deps") {
         std::process::exit(get_deps(&root));
     }
-    let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([940.0, 720.0])
-            .with_min_inner_size([760.0, 540.0])
-            .with_title("Clancy")
-            .with_icon(std::sync::Arc::new(ui::window_icon())),
-        centered: true,
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Clancy",
-        options,
-        Box::new(move |cc| {
-            let app = ui::App::new(root, lang, page);
-            ui::fonts(&cc.egui_ctx, app.chinese());
-            ui::style(&cc.egui_ctx);
-            Ok(Box::new(app))
-        }),
-    )
+    // OpenGL first, Direct3D 12 where the driver gives no OpenGL; told where neither opens.
+    let logs = here.clone().unwrap_or_else(|| std::path::PathBuf::from(".")).join("logs");
+    let mut failed = Vec::new();
+    for renderer in startfail::renderers(&args) {
+        let options = eframe::NativeOptions {
+            viewport: eframe::egui::ViewportBuilder::default()
+                .with_inner_size([940.0, 720.0])
+                .with_min_inner_size([760.0, 540.0])
+                .with_title("BrejalVI Beta v0.4")
+                .with_icon(std::sync::Arc::new(ui::window_icon())),
+            centered: true,
+            renderer,
+            wgpu_options: startfail::direct3d(),
+            ..Default::default()
+        };
+        if renderer == eframe::Renderer::Wgpu {
+            startfail::system_d3d();
+        }
+        // Each try counts its own frames; after one that failed, the log says the next one drew.
+        startfail::begin((!failed.is_empty()).then(|| (logs.clone(), renderer)));
+        let (root, lang, recovered, search) = (root.clone(), lang.clone(), recovered.clone(), search.clone());
+        // A driver that panics the renderer (some give a context it cannot draw with) is one
+        // that failed too, the panic kept by the hook, and the next renderer tried. Only before
+        // the first frame was drawn: after it, a panic or an error is the launcher's own, and goes
+        // as it went before (the crash log, the process closed), with nothing tried again.
+        let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eframe::run_native(
+            "BrejalVI Beta v0.4",
+            options,
+            Box::new(move |cc| {
+                let mut app = ui::App::new(root, lang, page);
+                app.recovered(&recovered);
+                if let Some(words) = &search {
+                    app.search_on_start(words);
+                }
+                if versions {
+                    app.open_versions();
+                }
+                if changed {
+                    app.open_changed();
+                }
+                ui::fonts(&cc.egui_ctx, app.chinese());
+                ui::style(&cc.egui_ctx);
+                Ok(Box::new(app))
+            }),
+        )));
+        let drawn = startfail::drawn();
+        startfail::end();
+        let error = match opened {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) if drawn => return Err(e),
+            Err(panic) if drawn => std::panic::resume_unwind(panic),
+            Ok(Err(e)) => e.to_string(),
+            Err(panic) => startfail::take_panic().unwrap_or_else(|| startfail::panic_text(&*panic)),
+        };
+        startfail::note_tried(&logs, renderer, &error);
+        failed.push((renderer, error));
+    }
+    let code = lang.unwrap_or_else(|| settings::Settings::load(&root.ini()).get("ui_language").to_owned());
+    startfail::tell(&logs, ui::App::lang_of(&code), &failed);
+    std::process::exit(1);
 }
 
 /// `--dry-run`: the files and the environment PLAY would write and the command it would start,
@@ -103,9 +201,15 @@ fn dry_run(root: &paths::Root) -> i32 {
         }
     }
     let id = paths::title_id(s.get("game_dir"));
-    for (k, v) in play::environment(&s, layer, id.is_some(), &paths::stamp_now()) {
-        println!("{k}={v}");
+    let env = play::environment(&s, layer, id.is_some(), &paths::stamp_now());
+    if engine::wanted(&s, Some(layer)) {
+        let (program, env) = engine::command(&s, layer, env, play::stream_budget(s.get("stream_budget")));
+        env.iter().for_each(|(k, v)| println!("{k}={v}"));
+        println!("{}", program.display());
+        println!("log: {}", layer.home.join("logs").join(engine::LOG).display());
+        return 0;
     }
+    env.iter().for_each(|(k, v)| println!("{k}={v}"));
     println!("{} {}", layer.exe.display(), play::arguments(&s).join(" "));
     println!("log: {}", layer.home.join("logs").join("play.log").display());
     0
@@ -139,8 +243,12 @@ fn update_now(root: &paths::Root) -> i32 {
         return 0;
     }
     let progress: update::Progress = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    match update::install(root, &release, &progress) {
+    match update::install(root, &release, &progress, &clean::Control::default()) {
         Ok(()) => {
+            // The version of before, for Support's "Back to".
+            let mut s = settings::Settings::load(&root.ini());
+            s.set("prev_version", root.version.as_str());
+            let _ = s.save(&root.ini());
             println!("updated to {}", release.version_text());
             0
         }

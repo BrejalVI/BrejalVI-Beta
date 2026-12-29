@@ -1,6 +1,8 @@
 # Build & caches (nunca subir para o GitHub)
 target/
 clancy-src/target/
+clancy-src/native/target/
+clancy-src/shader-replace-compiled/
 *.exe
 *.dll
 *.pdb
@@ -9,6 +11,9 @@ clancy-src/target/
 *.zip
 
 # Dados pessoais, saves, logs e caches de shader
+data/
+cache/
+logs/
 run-data/
 run-cache/
 run-logs/
