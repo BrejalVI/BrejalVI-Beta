@@ -68,13 +68,13 @@ fn append_to_log(text: &str) {
     add_to_file(file, "\n");
 }
 
-/// An entry's time and process, and `text`. Whoever began it ends it with an
+/// An entry's time, process and version of ours (the launcher's report names it), and `text`. Whoever began it ends it with an
 /// empty line.
 fn begin_entry(file: &std::path::Path, text: &str) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    add_to_file(file, &format!("unix time {now}, process {}\n{text}", std::process::id()));
+    add_to_file(file, &format!("unix time {now}, process {}, build v{}\n{text}", std::process::id(), env!("CARGO_PKG_VERSION")));
 }
 
 fn add_to_file(file: &std::path::Path, text: &str) {
@@ -196,8 +196,22 @@ pub fn step_over_checks(base: usize, bytes: usize, on: bool) {
     STEP_OVER.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The stop of the title's check for frames that take long (`int3`, and a short jump to where its function ends): some slow frames in a row that no job
+/// explains, as where the card's memory is short. Nothing is wrong with the title then, and nobody listens; the game ended there with 0x80000003.
+const SLOW_FRAMES: usize = 0x227_9daa;
+
+/// Whether the breakpoint at `at` of the program at `base` is that one, `bytes` being what stands there.
+fn is_of_slow_frames(at: usize, base: usize, bytes: Option<[u8; 2]>) -> bool {
+    base != 0 && at.checked_sub(base) == Some(SLOW_FRAMES) && bytes == Some([0xcc, 0xeb])
+}
+
 fn steps_over(at: usize, context: &mut CONTEXT) -> bool {
-    if !STEP_OVER.load(std::sync::atomic::Ordering::Relaxed) {
+    // (That one always, any other where the player asked for it.)
+    let slow = at & 0xfff == SLOW_FRAMES & 0xfff && {
+        let base = CHECKS.lock().unwrap_or_else(|e| e.into_inner()).0;
+        is_of_slow_frames(at, base, diagnostic_bytes::<2>(at))
+    };
+    if !slow && !STEP_OVER.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
     let mut checks = CHECKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -466,7 +480,7 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
     let fault = unsafe { &*(*info).ExceptionRecord };
     if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
         // SAFETY: the faulting thread's context for this exception.
-        && unsafe { crate::parachute_guard::recover(fault, &mut *(*info).ContextRecord) || crate::script_null::recover(fault, &mut *(*info).ContextRecord) || crate::script_guard::recover(fault, &mut *(*info).ContextRecord) }
+        && unsafe { crate::parachute_guard::recover(fault, &mut *(*info).ContextRecord) || crate::script_null::recover(fault, &mut *(*info).ContextRecord) || crate::script_guard::recover(fault, &mut *(*info).ContextRecord) || crate::empty_draws::recover(fault, &mut *(*info).ContextRecord) }
     {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
@@ -488,6 +502,11 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
         // SAFETY: as above.
         && steps_over(fault.ExceptionAddress as usize, unsafe { &mut *(*info).ContextRecord })
     {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // (After the guards that know more of their place.)
+    // SAFETY: as above.
+    if crate::title_faults::recover(fault, unsafe { &mut *(*info).ContextRecord }) {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: the system passes valid exception pointers.
@@ -787,6 +806,9 @@ unsafe fn report_in(what: &str, info: *const EXCEPTION_POINTERS, file: Option<&s
     if all {
         for l in memory_around(context) {
             line(l);
+        }
+        if let Some(text) = crate::title_faults::for_the_report() {
+            line(text);
         }
         let said = title_output();
         text.push_str(&said);
@@ -1233,6 +1255,15 @@ mod check_tests {
         assert!(!steps_over(base + 2, &mut context), "another instruction");
         step_over_checks(base + 2, 1, true);
         assert!(!steps_over(base + 1, &mut context), "not the title's");
+        // The one for slow frames, as soon as it is known where the title is.
+        let mut title = vec![0u8; SLOW_FRAMES + 0x2000];
+        let skip = title.as_ptr().align_offset(0x1000);
+        title[skip + SLOW_FRAMES..][..2].copy_from_slice(&[0xcc, 0xeb]);
+        let base = title.as_ptr() as usize + skip;
+        step_over_checks(0, 0, false);
+        assert!(!steps_over(base + SLOW_FRAMES, &mut context), "nobody said where the title is");
+        step_over_checks(base, SLOW_FRAMES + 0x1000, false);
+        assert!(steps_over(base + SLOW_FRAMES, &mut context) && context.Rip == (base + SLOW_FRAMES) as u64 + 1);
         step_over_checks(0, 0, false);
     }
 }
@@ -1370,7 +1401,7 @@ mod report_tests {
             report_in("first-chance exception", &info, None, false, |_| Vec::new());
         }
         let first = first.into_inner();
-        assert!(first.starts_with("unix time ") && first.contains(&format!(", process {}\nclancy: unhandled exception 0xc0000005 at 0x0 (read 0x248: ", std::process::id())), "{first}");
+        assert!(first.starts_with("unix time ") && first.contains(&format!(", process {}, build v{}\nclancy: unhandled exception 0xc0000005 at 0x0 (read 0x248: ", std::process::id(), env!("CARGO_PKG_VERSION"))), "{first}");
         assert!(first.contains(" r14 0xabcd ") && first.ends_with('\n') && !first.contains("  #0"), "{first}");
         let all = std::fs::read_to_string(&file).unwrap();
         assert!(all.starts_with(&first) && all[first.len()..].starts_with("  #0  0x10\n  #1  0x20\n"), "{all}");

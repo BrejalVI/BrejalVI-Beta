@@ -249,6 +249,7 @@ impl State {
         if self.chain.as_ref().is_some_and(|c| c.through) && streamline::is_over() {
             // (A window has one set of buffers at a time: these go first.)
             self.settle()?;
+            streamline::gives_back();
             self.let_go();
             self.plain = None;
         }
@@ -333,6 +334,11 @@ impl State {
         // SAFETY: an open list of ours; the buffer, the pictures (kept with the list) and the panels' sheets live until it has run.
         let read = unsafe {
             let bright = planes[under].colours == BRIGHT;
+            // (These two take it in `COMMON` alone. The window's own passes read it at home.)
+            let opened = super::neural::asked() || warp::wanted();
+            if opened {
+                super::layouts::lay_open(&list, &picture, true);
+            }
             // (Before the interface and the panels come over it.)
             let worked = match self.generated.worked.take() {
                 Some(worked) => {
@@ -357,6 +363,9 @@ impl State {
             } else {
                 self.warp.shows(&self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, &mut flight.keeps)
             };
+            if opened {
+                super::layouts::lay_open(&list, &picture, false);
+            }
             let under = || Part { texture: turned.as_ref().unwrap_or(texture), format: format_of_it, bright };
             if let Some((plain, view)) = &plain {
                 let laid = Laid { under: under(), over: None, white: chain.white };
@@ -415,6 +424,8 @@ impl State {
         if through {
             let plain = plain.as_ref().map(|p| &p.0);
             streamline::before_present(&streamline::Shows { frame: marked, size, inputs: inputs.as_ref(), plain, field: field.as_ref(), canvas });
+            // SAFETY: a plain query.
+            streamline::rested([self.air.n, unsafe { self.air.fence.GetCompletedValue() }]);
         }
         // (Who sees to the times of generated pictures wants no wait here.)
         if let Some(intel) = &chain.intel {

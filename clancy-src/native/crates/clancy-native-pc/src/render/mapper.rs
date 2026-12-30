@@ -389,24 +389,6 @@ impl Mapper {
         }
     }
 
-    /// Holds both the carrier's copy queue (if any) and the tile-mapping queue idle while `f` runs.
-    pub(super) fn with_idle(&self, f: impl FnOnce()) {
-        let run = || {
-            let _one = self.telling.lock().unwrap_or_else(|e| e.into_inner());
-            let n = self.told.load(Acquire);
-            if self.done() < n {
-                // SAFETY: our fence; without an event the call returns when it has come so far.
-                let _ = unsafe { self.fence.SetEventOnCompletion(n, Default::default()) };
-            }
-            f();
-        };
-        if let Some(c) = &self.carrier {
-            c.with_idle(run);
-        } else {
-            run();
-        }
-    }
-
     /// The fence's value behind all that was asked for before, which is on its way to the queue.
     fn hurried(&self) -> Result<u64, String> {
         if !self.works.load(Acquire) {

@@ -261,6 +261,32 @@ fn set_up() -> Result<Option<usize>, String> {
     unsafe { image.enter(libraries, || {}) }.map(Some).map_err(said)
 }
 
+/// Known faults of the game's own code, which goes on with an answer of its own. Nothing of the game is changed.
+fn title_faults(base: usize) {
+    if variable("CLANCY_FAULT_GUARD").is_some_and(|on| ["0", "off", "false", "no"].contains(&on.trim())) {
+        return tracing::info!("the game's own known faults are left to crash (CLANCY_FAULT_GUARD)");
+    }
+    let skip = variable("CLANCY_FAULT_GUARD_SKIP").unwrap_or_default();
+    let (on, unknown) = clancy_native_loader::enable_title_faults(title::BUILD, base, &skip);
+    if !unknown.is_empty() {
+        tracing::warn!("CLANCY_FAULT_GUARD_SKIP: no guard has the name {}", unknown.join(", "));
+    }
+    if !on {
+        return tracing::warn!("the game's own known faults are left to crash: another program");
+    }
+    tracing::info!("the game's own known faults are answered (CLANCY_FAULT_GUARD=0: not)");
+    // (The handler only counts.)
+    let say = || loop {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        if let Some(text) = clancy_native_loader::title_fault_notice() {
+            tracing::warn!("{text}");
+        }
+    };
+    if let Err(why) = std::thread::Builder::new().name("clancy guards".into()).spawn(say) {
+        tracing::warn!("what the guards do is not said: {why}");
+    }
+}
+
 /// What a crash leaves behind for whoever looks for its cause.
 fn crashes(at: &Folders, base: usize) {
     clancy_native_loader::report_crashes();
@@ -277,6 +303,9 @@ fn crashes(at: &Folders, base: usize) {
     // (A mission's script that lets go of what it never had, a search that finds no model, a number no table has.)
     let on = clancy_native_loader::guard_scripts(base);
     tracing::info!("a script's clean-up and a search without their data are {}", if on { "answered (CLANCY_SCRIPT_NULL=0: not)" } else { "left to crash" });
+    // (A draw whose pass has no pipeline.)
+    let on = clancy_native_loader::leave_out_empty_draws(base);
+    tracing::info!("a draw without a pipeline is {}", if on { "left out (CLANCY_NATIVE_EMPTY_DRAWS=0: not)" } else { "left to crash" });
     // (A frame so long that its jobs find the ones before still at work.)
     if !clancy_native_loader::wait_for_contexts(base) {
         tracing::warn!("jobs that find no context free are left to crash: another program");
@@ -285,6 +314,7 @@ fn crashes(at: &Folders, base: usize) {
     if !clancy_native_loader::wait_for_pools(base) {
         tracing::warn!("a frame pool asked before it is set up is left to crash: another program");
     }
+    title_faults(base);
     // An end the C library brings about (a library's own check that failed, an exception nobody took) passes every handler of crashes by.
     extern "C" fn aborted(_: i32) {
         let mut callers = [std::ptr::null_mut(); 40];

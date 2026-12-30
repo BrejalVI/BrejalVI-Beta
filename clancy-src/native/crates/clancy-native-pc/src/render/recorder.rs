@@ -24,6 +24,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
+use super::apart::Apart;
 use super::ends::Ends;
 use super::engine::{self, Engine, Pipe, Roots, at, block};
 use super::fast::{Map, Rows};
@@ -170,6 +171,8 @@ pub(crate) struct Renderer {
     pub(crate) rays: Rays,
     estimate: Estimate,
     pub(crate) counts: Counts,
+    /// Entries of ready tables the engine has written.
+    pub(crate) ready_written: Apart,
     whys: Mutex<HashMap<String, u64>>,
 }
 
@@ -233,8 +236,6 @@ counts! {
     /// Those that lie in a row already, and those another draw of the frame had copied.
     runs_in_place,
     runs_again,
-    /// Entries of ready tables the engine has written.
-    ready_written,
     /// Constants copied for a list, and their bytes.
     beside,
     beside_bytes,
@@ -264,6 +265,12 @@ impl Renderer {
         textures.on_birth(Box::new(move |object| {
             if let Some(views) = of.upgrade() {
                 views.born(object);
+            }
+        }));
+        let of = Arc::downgrade(&views);
+        textures.on_rest(Box::new(move |object, stand_in| {
+            if let Some(views) = of.upgrade() {
+                views.rests(object, stand_in);
             }
         }));
         let of = Arc::downgrade(&space);
@@ -303,6 +310,7 @@ impl Renderer {
             lists,
             ends: Ends::default(),
             counts: Counts::default(),
+            ready_written: Apart::default(),
             whys: Mutex::default(),
         })
     }
@@ -451,7 +459,7 @@ impl Renderer {
             n(&c.runs),
             n(&c.runs_in_place),
             n(&c.runs_again),
-            n(&c.ready_written),
+            self.ready_written.load(Relaxed),
             n(&c.beside),
             n(&c.beside_bytes) >> 10,
             n(&self.pieces.most),
@@ -971,7 +979,7 @@ impl Recorder {
         self.tell();
     }
 
-    /// Records something of our own in a list by itself, with textures of ours at home for it. `false`: there is no list to be had.
+    /// Records something of our own in a list by itself, with textures of ours in `COMMON` for it. `false`: there is no list to be had.
     ///
     /// # Safety
     /// See [`Self::begin`].
@@ -981,7 +989,7 @@ impl Recorder {
         if !unsafe { self.begin() } {
             return false;
         }
-        textures.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
+        textures.iter().for_each(|t| self.tracker.open(t));
         self.mark(clock::ASIDE, || "lists of our own".into());
         let list = self.list();
         self.tracker.emit(&list);
@@ -1209,7 +1217,7 @@ impl Recorder {
             }
             self.worked = true;
             self.tally.draws += 1;
-            if rr::makes() {
+            if rr::makes() || super::rayregen::tracking() {
                 self.tell_of_rays(Pipe::Graphics);
             }
             if role == Some(Role::MirrorColours) {
@@ -1347,8 +1355,15 @@ impl Recorder {
             match indirect {
                 None => list.Dispatch(groups[0], groups[1], groups[2]),
                 Some(address) => {
+                    let alone = self.program.as_ref().is_some_and(|(_, program)| program.alone);
+                    if alone {
+                        super::rays::barrier(&list);
+                    }
                     if !self.indirect(&list, 2, address) {
                         return;
+                    }
+                    if alone {
+                        super::rays::barrier(&list);
                     }
                 }
             }
@@ -1366,7 +1381,7 @@ impl Recorder {
             }
             self.worked = true;
             self.tally.dispatches += 1;
-            if rr::makes() {
+            if rr::makes() || super::rayregen::tracking() {
                 self.tell_of_rays(pipe);
             }
             if let Some(role) = role {
@@ -1709,7 +1724,7 @@ impl Recorder {
                 list.OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref));
             }
             self.targets_of = Some((views, colours));
-            if rr::makes() {
+            if rr::makes() || super::rayregen::tracking() {
                 rr::targets(&formats[..colours as usize], &self.bound, r.space.frames());
             }
         }
@@ -2527,6 +2542,7 @@ impl Recorder {
                     Source::QuadMask => quad,
                     Source::RawShifts => shifts,
                     Source::Frames => r.space.frames() as u32,
+                    Source::Strands => super::hair::strands(),
                     Source::Other(what) => {
                         r.why(&format!("a program wants a word of kind {what:#x}"));
                         0

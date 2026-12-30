@@ -174,6 +174,27 @@ impl AutoCenterMode {
 }
 
 static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::Auto as u8);
+static HOTKEY_MENU: AtomicU8 = AtomicU8::new(0x79);
+static HOTKEY_OVERLAY: AtomicU8 = AtomicU8::new(0x7A);
+static HOTKEY_ON_FOOT: AtomicU8 = AtomicU8::new(0x74);
+static HOTKEY_MOUSE_CAPTURE: AtomicU8 = AtomicU8::new(0x75);
+static VEHICLE_AUTO_CENTER_KEY: AtomicU8 = AtomicU8::new(0x77);
+
+pub(crate) fn hotkey_menu() -> u8 {
+    HOTKEY_MENU.load(Ordering::Relaxed)
+}
+
+pub(crate) fn hotkey_on_foot() -> u8 {
+    HOTKEY_ON_FOOT.load(Ordering::Relaxed)
+}
+
+pub(crate) fn hotkey_mouse_capture() -> u8 {
+    HOTKEY_MOUSE_CAPTURE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn hotkey_auto_center() -> u8 {
+    VEHICLE_AUTO_CENTER_KEY.load(Ordering::Relaxed)
+}
 /// `keyboard_driving` / `CLANCY_KEYBOARD_DRIVING` (on by default in Classic PC; `crate::vehicle`).
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
@@ -541,6 +562,62 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         about: "Pilot seat only: landing gear (sends Left Stick click). Classic and Modern PC: G (Custom: unbound unless set).",
         default_text: "none",
     },
+    ControlMeta {
+        key: "hotkey_menu",
+        aliases: &[],
+        label: "Clancy: settings menu",
+        about: "Opens and closes Clancy's settings menu (default F10; F1 also opens it in Native until changed).",
+        default_text: "F10",
+    },
+    ControlMeta {
+        key: "hotkey_overlay",
+        aliases: &[],
+        label: "Clancy: performance overlay",
+        about: "Toggles the performance overlay (default F3 in Native, F11 in Classic).",
+        default_text: "F3",
+    },
+    ControlMeta {
+        key: "hotkey_fps",
+        aliases: &[],
+        label: "Clancy: FPS line",
+        about: "Toggles the compact FPS line in the Native engine.",
+        default_text: "F4",
+    },
+    ControlMeta {
+        key: "hotkey_overlay_more",
+        aliases: &[],
+        label: "Clancy: overlay details",
+        about: "Toggles extra details on the performance overlay in the Native engine.",
+        default_text: "F9",
+    },
+    ControlMeta {
+        key: "hotkey_limits",
+        aliases: &[],
+        label: "Clancy: FPS cap / VSync",
+        about: "Toggles frame rate limits in the Native engine.",
+        default_text: "F2",
+    },
+    ControlMeta {
+        key: "hotkey_auto_center",
+        aliases: &["vehicle_auto_center_key"],
+        label: "Clancy: vehicle camera auto-center",
+        about: "Cycles vehicle camera auto-center (auto / off / on). Clear to leave F8 free for mods.",
+        default_text: "F8",
+    },
+    ControlMeta {
+        key: "hotkey_mouse_capture",
+        aliases: &[],
+        label: "Clancy: release / capture mouse",
+        about: "Toggles mouse cursor capture.",
+        default_text: "F6",
+    },
+    ControlMeta {
+        key: "hotkey_on_foot",
+        aliases: &[],
+        label: "Clancy: keyboard driving toggle",
+        about: "Toggles on-foot keyboard mode while driving.",
+        default_text: "F5",
+    },
 ];
 
 /// The keys that fly an aircraft from the pilot's seat (`flight_*`,
@@ -713,6 +790,19 @@ const KEY_NAMES: &[(u8, &[&str])] = &[
     (0xDE, &["QUOTE", "'"]),
 ];
 
+fn parse_auto_center_key(input: &str) -> Option<u8> {
+    let s = input.trim();
+    if s.eq_ignore_ascii_case("none")
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("unbound")
+        || s == "0"
+    {
+        return Some(0);
+    }
+    parse_vk(s)
+}
+
 fn parse_vk(name: &str) -> Option<u8> {
     let s = name.trim().to_ascii_uppercase();
     if s.len() == 1 {
@@ -862,6 +952,7 @@ struct LiveStore {
     invert_y: bool,
     wheel_invert: bool,
     vehicle_auto_center: AutoCenterMode,
+    vehicle_auto_center_key: u8,
     keyboard_driving: bool,
     enabled: bool,
     profile: Profile,
@@ -1225,6 +1316,23 @@ fn sync_atomics(s: &LiveStore) {
     INVERT_Y.store(s.invert_y, Ordering::Relaxed);
     WHEEL_INVERT.store(s.wheel_invert, Ordering::Relaxed);
     VEHICLE_AUTO_CENTER_MODE.store(s.vehicle_auto_center as u8, Ordering::Relaxed);
+    let entry_key = |name: &str, default: u8| -> u8 {
+        s.entries
+            .get(name)
+            .and_then(|v| parse_auto_center_key(v))
+            .unwrap_or(default)
+    };
+    HOTKEY_MENU.store(entry_key("hotkey_menu", 0x79), Ordering::Relaxed);
+    HOTKEY_OVERLAY.store(entry_key("hotkey_overlay", 0x7A), Ordering::Relaxed);
+    HOTKEY_ON_FOOT.store(entry_key("hotkey_on_foot", 0x74), Ordering::Relaxed);
+    HOTKEY_MOUSE_CAPTURE.store(entry_key("hotkey_mouse_capture", 0x75), Ordering::Relaxed);
+    let ac_key = s
+        .entries
+        .get("hotkey_auto_center")
+        .or_else(|| s.entries.get("vehicle_auto_center_key"))
+        .and_then(|v| parse_auto_center_key(v))
+        .unwrap_or(s.vehicle_auto_center_key);
+    VEHICLE_AUTO_CENTER_KEY.store(ac_key, Ordering::Relaxed);
     crate::vehicle::set_auto_center_mode(s.vehicle_auto_center);
     KEYBOARD_DRIVING.store(s.keyboard_driving, Ordering::Relaxed);
     MNK_LIVE_ENABLED.store(s.enabled, Ordering::Relaxed);
@@ -1248,6 +1356,10 @@ fn store() -> &'static Mutex<LiveStore> {
             .or_else(|_| std::env::var("DARNER_WHEEL_SCROLL_INVERT"))
             .is_ok_and(|v| v.trim() == "1");
         let mut auto_center = default_vehicle_auto_center();
+        let mut auto_center_key = std::env::var("CLANCY_AUTO_CENTER_KEY")
+            .ok()
+            .and_then(|v| parse_auto_center_key(&v))
+            .unwrap_or(0x77);
         let mut enabled = controls_mode() != ControlsMode::Pad;
 
         let mut custom: HashMap<String, String> = HashMap::new();
@@ -1296,6 +1408,11 @@ fn store() -> &'static Mutex<LiveStore> {
             && let Some(mode) = AutoCenterMode::parse(v)
         {
             auto_center = mode;
+        }
+        if let Some(v) = custom.get("vehicle_auto_center_key")
+            && let Some(vk) = parse_auto_center_key(v)
+        {
+            auto_center_key = vk;
         }
         if controls_mode() == ControlsMode::Auto
             && let Some(v) = custom.get("enabled")
@@ -1402,6 +1519,7 @@ fn store() -> &'static Mutex<LiveStore> {
             invert_y,
             wheel_invert: wheel_inv,
             vehicle_auto_center: auto_center,
+            vehicle_auto_center_key: auto_center_key,
             keyboard_driving,
             enabled,
             profile,
@@ -1608,6 +1726,12 @@ pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, P
         s.profile = Profile::Custom;
     })?;
     Ok((name, path))
+}
+
+/// The other actions on the key just given to `control_key`.
+pub(crate) fn rows_sharing_key(control_key: &str, raw_vk: u8) -> Vec<&'static str> {
+    let guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    commands::sharing(&guard.entries, control_key, normalize_rebind_vk(raw_vk))
 }
 
 pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
@@ -1993,6 +2117,17 @@ fn binding_key_names() -> Vec<&'static str> {
     names
 }
 
+/// Whether `name` is a line for one of Clancy's own keys (the menu, the overlay and the like). They are no part of a layout: a profile neither sets
+/// them nor takes them out.
+fn clancys_own_key(name: &str) -> bool {
+    CONTROLS.iter().filter(|m| m.key.starts_with("hotkey_")).any(|m| m.binding_names().any(|n| n == name))
+}
+
+/// The lines a profile is made of: every binding but Clancy's own keys.
+fn layout_key_names() -> Vec<&'static str> {
+    binding_key_names().into_iter().filter(|name| !clancys_own_key(name)).collect()
+}
+
 /// `text` without the lines that set any of `names` (comments and the rest stay).
 fn remove_ini_keys(text: &str, names: &[&str]) -> String {
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
@@ -2085,9 +2220,9 @@ fn matches_classic_before_drag_update(
 }
 
 /// Read presets by name or exact layout. Keep edited and explicitly custom
-/// files as they are. A file with only non-binding options uses Classic PC.
+/// files as they are. A file with only non-binding options, or only Clancy's own keys, uses Classic PC.
 fn infer_profile(entries: &HashMap<String, String>) -> Profile {
-    let no_bindings = || !binding_key_names().iter().any(|key| entries.contains_key(*key));
+    let no_bindings = || !layout_key_names().iter().any(|key| entries.contains_key(*key));
     let classic = || {
         no_bindings()
             || matches_preset(entries, Profile::Classic)
@@ -2242,11 +2377,11 @@ fn mark_custom(s: &mut LiveStore) {
 }
 
 /// Makes `p` the active profile in the file's text and entries: a preset
-/// replaces every binding (options such as sensitivity stay), Custom only
-/// names the bindings as they are.
+/// replaces every binding (options such as sensitivity, and Clancy's own keys,
+/// stay), Custom only names the bindings as they are.
 fn apply_profile_to(raw_text: &mut String, entries: &mut HashMap<String, String>, p: Profile) {
     if p != Profile::Custom {
-        let names = binding_key_names();
+        let names = layout_key_names();
         *raw_text = remove_ini_keys(raw_text, &names);
         entries.retain(|k, _| !names.contains(&k.as_str()));
         for &(k, v) in p.preset() {
@@ -3539,11 +3674,14 @@ fn window_message(
                 && !menu_open
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
             {
-                if wparam == 0x74 /* VK_F5 */ {
+                let on_foot_vk = usize::from(hotkey_on_foot());
+                let mouse_vk = usize::from(hotkey_mouse_capture());
+                let ac_vk = usize::from(hotkey_auto_center());
+                if on_foot_vk != 0 && wparam == on_foot_vk {
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
-                    tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
+                    tracing::info!(active = next, "mouse: force on-foot mode toggled");
                     return true;
-                } else if wparam == 0x75 /* VK_F6 */ {
+                } else if mouse_vk != 0 && wparam == mouse_vk {
                     if is_captured() {
                         if owns_capture(target) {
                             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
@@ -3555,9 +3693,7 @@ fn window_message(
                         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                         return true;
                     }
-                } else if wparam == 0x77 /* VK_F8 */
-                    && crate::vehicle::auto_center_hook_active()
-                {
+                } else if ac_vk != 0 && wparam == ac_vk && crate::vehicle::auto_center_hook_active() {
                     let next = crate::vehicle::cycle_auto_center();
                     let _ = set_vehicle_auto_center_mode(next);
                     return true;
@@ -4481,6 +4617,17 @@ mod tests {
     }
 
     #[test]
+    fn a_file_with_only_a_hotkey_is_classic_pc_and_keeps_it() {
+        for start in ["hotkey_fps = F7\n", "profile = clancy\nhotkey_fps = F7\n"] {
+            let mut text = start.to_owned();
+            let mut entries = parse_ini_text(&text);
+            assert_eq!(load_profile(&mut text, &mut entries), Profile::Classic, "{start}");
+            assert_eq!(entries.get("hotkey_fps").map(String::as_str), Some("F7"));
+            assert_eq!(parse_ini_text(&text), entries);
+        }
+    }
+
+    #[test]
     fn profile_key_is_believed_only_while_bindings_match() {
         let mut classic = preset_entries(Profile::Classic);
         classic.insert("profile".to_owned(), "classic".to_owned());
@@ -4584,6 +4731,25 @@ mod tests {
         apply_profile_to(&mut text, &mut entries, Profile::Custom);
         assert_eq!(parse_ini_text(&text).get("jump").map(String::as_str), Some("J"));
         assert_eq!(infer_profile(&parse_ini_text(&text)), Profile::Custom);
+    }
+
+    #[test]
+    fn a_profile_and_a_reset_keep_clancys_own_keys() {
+        let mut text = "hotkey_menu = F1\nvehicle_auto_center_key = F7\njump = J\n".to_owned();
+        let mut entries = parse_ini_text(&text);
+        let kept = |text: &str, entries: &HashMap<String, String>| {
+            assert_eq!(&parse_ini_text(text), entries, "text and entries agree");
+            assert_eq!(entries.get("hotkey_menu").map(String::as_str), Some("F1"));
+            assert_eq!(entries.get("vehicle_auto_center_key").map(String::as_str), Some("F7"));
+        };
+        for p in [Profile::Classic, Profile::Modern] {
+            apply_profile_to(&mut text, &mut entries, p);
+            kept(&text, &entries);
+            assert_eq!(infer_profile(&entries), p);
+        }
+        reset_all_in(&mut text, &mut entries, Profile::Custom);
+        kept(&text, &entries);
+        assert_eq!(entries.get("jump").map(String::as_str), Some("B"));
     }
 
     #[test]

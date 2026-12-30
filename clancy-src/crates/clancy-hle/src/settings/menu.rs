@@ -426,15 +426,16 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         // Prefer a side/middle mouse button click or non-modifier keyboard key
         // if multiple keys are held at once, while still allowing standalone
         // Shift / Ctrl / Alt bindings.
+        let allow_f10 = mouse::CONTROLS[rb.control_idx].key.starts_with("hotkey_");
         let is_modifier = |vk: u8| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5);
         let key_vk = mouse::take_rebind_mouse_vk()
             .or_else(|| {
                 raw_vks
                     .iter()
                     .copied()
-                    .find(|&vk| vk != 0x79 && !is_modifier(vk))
+                    .find(|&vk| (allow_f10 || vk != 0x79) && !is_modifier(vk))
             })
-            .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0x79));
+            .or_else(|| raw_vks.iter().copied().find(|&vk| allow_f10 || vk != 0x79));
         if let Some(vk) = key_vk {
             s.menu.rebind = None;
             mouse::set_capturing_rebind(false);
@@ -457,7 +458,10 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                     }
                 }
             } else {
-                match mouse::rebind_control(meta.key, vk) {
+                let bound = mouse::rebind_control(meta.key, vk);
+                let shared = mouse::rows_sharing_key(meta.key, vk);
+                let also = if shared.is_empty() { String::new() } else { format!(" Also on: {}.", shared.join(", ")) };
+                match bound {
                     Ok((name, path)) => {
                         println!(
                             "controls       rebound {} -> {} (written to {})",
@@ -466,7 +470,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                             path.display()
                         );
                         s.menu.note = Some(format!(
-                            "Bound {} -> {name} (saved to {}).",
+                            "Bound {} -> {name} (saved to {}).{also}",
                             meta.label,
                             path.file_name().unwrap_or_default().to_string_lossy()
                         ));

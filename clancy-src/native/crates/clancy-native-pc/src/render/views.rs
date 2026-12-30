@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+use super::apart::Apart;
 use super::cvv;
 use super::decode::{self, BufferView, Form, Why};
 use super::fast::Map;
@@ -336,11 +337,11 @@ struct Shown {
 
 #[derive(Default)]
 pub(crate) struct Counts {
-    pub(crate) records: AtomicU64,
-    buffers: AtomicU64,
-    constants: AtomicU64,
-    ours: AtomicU64,
-    files: AtomicU64,
+    pub(crate) records: Apart,
+    buffers: Apart,
+    constants: Apart,
+    ours: Apart,
+    files: Apart,
     files_shown: AtomicU64,
     /// Views of textures of the files that have no memory yet. (The engine writes them anew when they do.)
     empty: AtomicU64,
@@ -349,24 +350,24 @@ pub(crate) struct Counts {
     without: AtomicU64,
     bringing: AtomicU64,
     bringing_most: AtomicU64,
-    samplers: AtomicU64,
+    samplers: Apart,
     /// Records past the title's slots, and the highest number seen.
     beyond: AtomicU64,
     highest: AtomicU64,
     /// Typed views that begin between two texels of the buffer they lie in.
     between: AtomicU64,
     /// Views of one draw, and those of memory nobody had said a buffer lies in.
-    transient: AtomicU64,
+    transient: Apart,
     loose: AtomicU64,
     /// Views written again because their buffer got other memory ([`Views::moved`]).
     moved: AtomicU64,
     /// Constants without a short address: programs that take them for raw bytes read nothing.
     long: AtomicU64,
     /// Constants that begin between two multiples of 256 bytes.
-    off: AtomicU64,
+    off: Apart,
     /// Places of ready tables the engine wrote, and those of them that hold a copy of another place's record.
-    entries: AtomicU64,
-    same: AtomicU64,
+    entries: Apart,
+    same: Apart,
     /// Slots with a texture that were emptied because their place borrows another's.
     vacated: AtomicU64,
     /// Places that borrowed a view and got their own because the other place was written anew.
@@ -418,6 +419,10 @@ pub(crate) struct Views {
     shows: Box<[Mutex<HashMap<u32, Shown>>]>,
     /// Views of textures of ours nothing was done with so far, by the object: their slots show nothing.
     unborn: Mutex<Map<usize, Vec<Unborn>>>,
+    /// Persistent views currently showing one of our textures, by the object: rebuilt when a texture sleeps in RAM ([`Self::rests`]).
+    seen_in: Mutex<Map<usize, Vec<Unborn>>>,
+    /// Stand-in textures in system RAM for evicted render targets, by the object.
+    empty: Mutex<Map<usize, Arc<Tex>>>,
     /// Counts each slot's writes: what a thread brings for an older one is let go.
     turns: Box<[AtomicU32]>,
     /// Which slots wait for a texture of the files ([`COMING`]). Whoever writes one has [`Places::making`] of the slot.
@@ -480,6 +485,8 @@ impl Views {
             described: Samplers::new(),
             shows: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             unborn: Mutex::default(),
+            seen_in: Mutex::default(),
+            empty: Mutex::default(),
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
             waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
             keeps: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
@@ -687,9 +694,20 @@ impl Views {
 
     /// Slot `slot` has been written: whoever borrows it has the same words for it.
     fn tell_borrowers(&self, slot: u32) {
-        for place in self.places.borrowers(slot) {
+        let borrowers = self.places.borrowers(slot);
+        if !borrowers.is_empty() {
+            self.in_passes(slot);
+        }
+        for place in borrowers {
             let _making = self.places.making(place);
             self.tell(place);
+        }
+    }
+
+    /// A ready table names the view in `slot`: if that is of a texture of the files, the passes of every frame read it, and it stays on the card if any does.
+    fn in_passes(&self, slot: u32) {
+        if let Some(Keep::File(t)) = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).get(&slot) {
+            t.named_by_passes();
         }
     }
 
@@ -1014,6 +1032,7 @@ impl Views {
             if let Some(anew) = self.places.borrow(place, lender, records::sum(&w)) {
                 self.counts.same.fetch_add(1, Relaxed);
                 if anew {
+                    self.in_passes(lender);
                     self.tell(place);
                     // (As long as nobody else makes the place a view: that one's texture would be let go here. Its own slot stays as it is until
                     // then, for lists that read it still: what it showed is kept for them.)
@@ -1287,8 +1306,9 @@ impl Views {
         n
     }
 
-    /// Something is done with the texture of an object for the first time: the slots that were to show it do from now on.
+    /// Something is done with the texture of an object for the first time (or after waking from RAM): the slots that were to show it do from now on.
     pub(crate) fn born(&self, object: usize) {
+        self.no_stand_in(object);
         let Some(all) = self.unborn().remove(&object) else { return };
         for v in all {
             {
@@ -1304,6 +1324,44 @@ impl Views {
 
     fn unborn(&self) -> MutexGuard<'_, Map<usize, Vec<Unborn>>> {
         self.unborn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn seen_in(&self) -> MutexGuard<'_, Map<usize, Vec<Unborn>>> {
+        self.seen_in.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn empty_ones(&self) -> MutexGuard<'_, Map<usize, Arc<Tex>>> {
+        self.empty.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Stand-in texture in system RAM for an evicted render target, for read-only copies out of it.
+    pub(crate) fn stand_in_for(&self, object: usize) -> Option<Arc<Tex>> {
+        self.empty_ones().get(&object).cloned()
+    }
+
+    /// Retires the system-RAM stand-in for `object` once the real texture wakes up or is released.
+    fn no_stand_in(&self, object: usize) {
+        let stood = self.empty_ones().remove(&object);
+        if let Some(t) = stood {
+            self.past(Keep::Ours(t, None));
+        }
+    }
+
+    /// Redirects all persistent SRV slots for `object` to `stand_in` in system RAM before the VRAM texture is evicted.
+    pub(crate) fn rests(&self, object: usize, stand_in: Arc<Tex>) {
+        self.empty_ones().insert(object, stand_in);
+        let all = self.seen_in().remove(&object).unwrap_or_default();
+        for v in all {
+            {
+                let _making = self.places.making(v.slot);
+                if self.turns[v.slot as usize].load(Relaxed) != v.turn {
+                    continue;
+                }
+                self.own(v.slot, object, &v.shape, v.words.as_ref(), v.unordered);
+            }
+            self.tell_borrowers(v.slot);
+        }
+        self.went.fetch_add(1, Relaxed);
     }
 
     /// The engine wrote a view for one draw at `record`: into `slot` of the ring. `false`: the slot shows nothing.
@@ -1559,9 +1617,22 @@ impl Views {
         self.counts.ours.fetch_add(1, Relaxed);
         let mut tex = self.textures.fitting(object, shape);
         if tex.is_none() {
-            let nothing = || self.nothing_as(slot, unordered, words.map_or(4, |w| w[1].clamp(2, 10)), words.map(|w| w[0]));
+            // (Nothing was done with it yet; or it sleeps in system RAM, and SRVs read the stand-in.)
+            let empty = self
+                .empty_ones()
+                .get(&object)
+                .filter(|t| !unordered && t.fits(&Shape::of(shape)) && t.view(words, false).is_some())
+                .cloned();
+            let nothing = || match &empty {
+                Some(t) => {
+                    if let Some((w, part)) = t.view(words, false) {
+                        self.texture(slot, t.viewed(false, part.plane), Some(&w), false);
+                    }
+                }
+                None => self.nothing_as(slot, unordered, words.map_or(4, |w| w[1].clamp(2, 10)), words.map(|w| w[0])),
+            };
             if !Self::of_ring(slot) {
-                let turn = self.turn(slot, None);
+                let turn = self.turn(slot, empty.clone().map(|t| Keep::Ours(t, None)));
                 nothing();
                 let mut unborn = self.unborn();
                 // (Whoever makes it now puts it into the books first and looks here after that.)
@@ -1578,14 +1649,29 @@ impl Views {
                 // (The draw this view is for writes it.)
                 tex = self.textures.of(object, shape);
             } else {
+                if let Some(t) = &empty {
+                    if let Some((w, part)) = t.view(words, false) {
+                        self.texture(slot, t.viewed(false, part.plane), Some(&w), false);
+                        self.past(Keep::Ours(t.clone(), None));
+                        return;
+                    }
+                }
                 return nothing();
             }
         }
         match tex.as_ref().and_then(|t| t.view(words, unordered)) {
-            Some((words, part)) => {
+            Some((view_words, part)) => {
                 let tex = tex.expect("it has a view");
-                self.turn(slot, Some(Keep::Ours(tex.clone(), unordered.then_some((words[1], words[0])))));
-                self.texture(slot, tex.viewed(unordered, part.plane), Some(&words), unordered);
+                let turn = self.turn(slot, Some(Keep::Ours(tex.clone(), unordered.then_some((view_words[1], view_words[0])))));
+                if !Self::of_ring(slot) {
+                    let mut seen = self.seen_in();
+                    let its = seen.entry(object).or_default();
+                    if its.len() > 64 {
+                        its.retain(|v| self.turns[v.slot as usize].load(Relaxed) == v.turn);
+                    }
+                    its.push(Unborn { slot, turn, shape: *shape, words: words.copied(), unordered });
+                }
+                self.texture(slot, tex.viewed(unordered, part.plane), Some(&view_words), unordered);
             }
             None => {
                 self.turn(slot, None);
@@ -1938,6 +2024,8 @@ impl Hears for Views {
 
     fn gone(&self, object: usize, address: u64, _: bool) {
         self.unborn().remove(&object);
+        self.seen_in().remove(&object);
+        self.no_stand_in(object);
         self.textures.let_go(object, address);
         if files::is_handle(address) {
             self.files.object_gone(address);

@@ -150,7 +150,7 @@ fn page(Far { made, of, part, left }: Far) -> Page {
     let mut p = Page::wide(WIDE);
     p.more(0.6);
     let y = p.more(1.6);
-    p.words([MARGIN, y], [5.0, 1.6], "BrejalVI Beta v0.4", How::of(RED).em(0.85).bold());
+    p.words([MARGIN, y], [5.0, 1.6], "BrejalVI Beta v0.6", How::of(RED).em(0.85).bold());
     p.words([MARGIN + 4.6, y], [14.4, 1.6], i18n::text("making.title"), How::of(WHITE).bold());
     if of > 0 {
         p.words([WIDE - MARGIN - 9.0, y], [9.0, 1.6], format!("{made} / {of}  {:.0}%", (share * 100.0).floor()), How::of(WHITE).at(Side::Right));

@@ -28,12 +28,14 @@ use super::pool::{MORE, Pool};
 use super::present::FrameEnd;
 use super::screen::Screen;
 use super::recorder::{Inbox, Recorder, Renderer, Said, Work, waiting};
+use super::asleep::Beds;
 use super::sheet::Sheets;
 use super::stock::Stock;
 use super::submit::Submission;
 use super::tokens::{Kept, Left};
 use super::turns::{Card, Turns};
 use super::views::TITLE;
+use super::written;
 use crate::title::get;
 
 /// What we keep for a context of the engine's, for good.
@@ -114,6 +116,7 @@ struct State {
     /// What the last turn of the frame heaps found that the engine had not said ([`Stock::unsaid`]).
     unsaid: Mutex<String>,
     sheets: Mutex<Sheets>,
+    beds: Mutex<Beds>,
     panics: AtomicU64,
     report: Report,
     spreads: bool,
@@ -666,7 +669,7 @@ extern "system" fn table_constants(records: usize, entry: u32, object: usize) ->
 impl State {
     /// Bits 16 to 25 of what a layout says of an entry are its place among the table's records.
     fn entry(&self, records: usize, entry: u32) {
-        self.r.counts.ready_written.fetch_add(1, Relaxed);
+        self.r.ready_written.fetch_add(1, Relaxed);
         let record = records + 32 * (entry as usize >> 16 & 0x3ff);
         if let Some(slot) = self.place(record) {
             // SAFETY: a record of the engine's persistent heap it has just written.
@@ -937,9 +940,15 @@ extern "system" fn created(object: usize, init: *const Init) -> u64 {
     result
 }
 
+/// The engine's unlock takes the lock alone. Ours is told as well where it was called from, and what its caller has in rbx (`written.rs`).
+#[unsafe(naked)]
 extern "system" fn unlocked(lock: usize) -> u64 {
-    // SAFETY: the engine's lock, still open.
-    listening("an unlock", |s| unsafe { s.buffers.unlocked(lock) });
+    core::arch::naked_asm!("mov rdx, [rsp]", "mov r8, rbx", "jmp {to}", to = sym unlocked_from)
+}
+
+extern "system" fn unlocked_from(lock: usize, back: usize, rbx: usize) -> u64 {
+    // SAFETY: the engine's lock, still open; the title lies where it is.
+    listening("an unlock", |s| unsafe { s.buffers.unlocked(lock, written::bytes(s.base, back, rbx)) });
     original!(O_UNLOCK, fn(usize) -> u64, lock)
 }
 
@@ -1044,43 +1053,9 @@ extern "system" fn frame_ends() -> u64 {
                 }
             }
             s.sheets.lock().unwrap_or_else(|e| e.into_inner()).frame(r);
+            s.beds.lock().unwrap_or_else(|e| e.into_inner()).frame(r);
         });
         s.r.frame();
-        if super::strayed::take_reclaim()
-            && let Some([used, room, _]) = super::card::memory()
-            && used + super::strayed::RECLAIM_ROOM <= room
-        {
-            let outside = super::strayed::bytes();
-            if outside >= super::strayed::RECLAIM_OUTSIDE {
-                let mut items = s.r.textures.active_pageables();
-                let tex_count = items.len();
-                items.extend(s.r.rays.pageables());
-                let ray_count = items.len() - tex_count;
-                items.extend(s.r.space.pageables());
-                let space_count = items.len() - tex_count - ray_count;
-                let began = std::time::Instant::now();
-                let mut done = (0usize, 0u64);
-                let ran = s.lists.with_idle(std::time::Duration::from_secs(2), || {
-                    s.r.space.with_idle(|| {
-                        done = super::strayed::reclaim_pageables(&s.r.device, &items);
-                    });
-                });
-                if ran {
-                    tracing::info!(
-                        "PC renderer: {} MiB still outside the card after textures moved: reclaimed residency for {} of {} active textures, {} ray heaps and {} space heaps ({} MiB) in {:.1} ms",
-                        outside >> 20,
-                        done.0,
-                        tex_count,
-                        ray_count,
-                        space_count,
-                        done.1 >> 20,
-                        began.elapsed().as_secs_f64() * 1000.0
-                    );
-                } else {
-                    tracing::warn!("PC renderer: skipped residency reclaim: queues did not drain in time");
-                }
-            }
-        }
         super::frames::ends(s.r.counts.draws.load(Relaxed));
         super::many::OURS.frame(s.r.counts.dispatches.load(Relaxed));
         super::lead::ended();
@@ -1373,7 +1348,7 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
     }
     let moved = |address, len| listening("a buffer's views", |s| s.r.views.moved(address, len));
     let buffers = Buffers::new(r.space.clone(), Box::new(|record| listening("constants' record", |s| s.view(record, 0))), Box::new(moved));
-    let state = State { base, r, lists, screen, device, buffers, pool: Pool::default(), left: Left::new(base), given_back: GivenBack::new(base + rva::VIEW_POOL), stock: Stock::new(base), turns: Turns::new(base), contexts: RwLock::default(), frame_end: FrameEnd::new(), unsaid: Mutex::default(), sheets: Mutex::default(), panics: AtomicU64::new(0), report: Report::default(), spreads: super::stays_on("CLANCY_NATIVE_REPORT_SPREAD") };
+    let state = State { base, r, lists, screen, device, buffers, pool: Pool::default(), left: Left::new(base), given_back: GivenBack::new(base + rva::VIEW_POOL), stock: Stock::new(base), turns: Turns::new(base), contexts: RwLock::default(), frame_end: FrameEnd::new(), unsaid: Mutex::default(), sheets: Mutex::default(), beds: Mutex::default(), panics: AtomicU64::new(0), report: Report::default(), spreads: super::stays_on("CLANCY_NATIVE_REPORT_SPREAD") };
     if STATE.set(state).is_err() {
         return Err("the PC renderer is installed already".into());
     }

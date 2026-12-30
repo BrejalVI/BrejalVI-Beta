@@ -329,6 +329,9 @@ pub(crate) struct Counts {
     /// The most bytes the engine counted in a frame for its own structures, and how many it allows.
     counted: AtomicU64,
     allowed: AtomicU64,
+    /// How often a new one of a file had to wait for room ([`turns`]), and the most in one frame.
+    waited: AtomicU64,
+    waited_most: AtomicU64,
     /// Programs that were given one that has memory, but was never built: they get the one with nothing in it.
     pub(super) early: AtomicU64,
     /// The engine's room for the corners of moving objects.
@@ -387,6 +390,8 @@ pub(crate) struct Rays {
     fading: Mutex<Vec<(u64, u64, u64)>>,
     /// The stretch the engine deals out by itself.
     dealt: Mutex<Vec<(u64, u64)>>,
+    /// Which new ones of files the engine takes into a frame.
+    turns: Turns,
     pub(super) signature: ID3D12RootSignature,
     programs: [ID3D12PipelineState; 4],
     /// A structure with no instances, for programs whose own is not there.
@@ -413,6 +418,11 @@ pub(crate) struct Rays {
 unsafe impl Send for Rays {}
 // SAFETY: as above.
 unsafe impl Sync for Rays {}
+
+/// Whether new structures of files wait while the engine's room is full and the card is short of memory (`CLANCY_NATIVE_RAYS_WAIT=0`: none does).
+pub(super) fn new_ones_wait() -> bool {
+    super::stays_on("CLANCY_NATIVE_RAYS_WAIT")
+}
 
 /// What reads and writes structures, and what builds them, waits for what did before.
 pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
@@ -524,7 +534,7 @@ impl Rays {
         unsafe { std::ptr::write_bytes(places.cpu as *mut u8, 0xff, places.bytes as usize) };
         let least = if builds { ask(&own, &inputs(BOTTOM, FAST_TRACE, 0, 0, &[]))[0] } else { NOBODY };
         // (Without builds an address with memory behind it, which no program looks at.)
-        let nothing = if builds { empty(device, &own, &queue, &structures, mapper)? } else { structures.va + structures.take(NOBODY)? };
+        let nothing = if builds { empty(device, &own, &queue, &structures, mapper, far::far(radeon))? } else { structures.va + structures.take(NOBODY)? };
         // (The first of the pool is nobody's and stays noughts: where a program is led there, no triangle is found.)
         pool.take(ALIGN)?;
         Ok(Rays {
@@ -542,6 +552,7 @@ impl Rays {
             taken: Mutex::default(),
             fading: Mutex::default(),
             dealt: Mutex::default(),
+            turns: Turns::new(new_ones_wait()),
             signature,
             programs,
             frame: AtomicU64::new(0),
@@ -630,13 +641,6 @@ impl Rays {
             }
             self.sizes(&of, &of.geometries())
         }
-    }
-
-    /// Backed heaps holding ray tracing structures and triangle pool, for residency reclaim.
-    pub(crate) fn pageables(&self) -> Vec<(ID3D12Pageable, u64)> {
-        let mut out = self.structures.pageables();
-        out.extend(self.pool.pageables());
-        out
     }
 
     /// Memory for a structure: its address.
@@ -835,7 +839,18 @@ impl Rays {
         self.old.lock().unwrap_or_else(|e| e.into_inner()).push((self.frame.load(Relaxed), buffer));
     }
 
-    /// How full the engine's own lists for rays were in a frame ([`Counts`]).
+    /// Whether a new structure of a file the engine is about to take into the frame waits for a later one ([`turns`]). `most`: the bytes there is room
+    /// for in the engine's books.
+    pub(super) fn waits(&self, most: u64) -> bool {
+        self.on && self.turns.waits(most, super::card::short())
+    }
+
+    /// One that did not wait was counted with so many bytes.
+    pub(super) fn came(&self, bytes: u64) {
+        self.turns.came(bytes);
+    }
+
+    /// How full the engine's own lists for rays were in a frame ([`Counts`]), now that it is over.
     pub(super) fn full(&self, materials: u64, files: [u64; 2], bytes: [u64; 2]) {
         let c = &self.counts;
         c.materials.fetch_max(materials, Relaxed);
@@ -843,6 +858,9 @@ impl Rays {
         c.files_full.fetch_add(u64::from(files[0] != 0 && files[0] >= files[1]), Relaxed);
         c.counted.fetch_max(bytes[0], Relaxed);
         c.allowed.store(bytes[1], Relaxed);
+        let waited = self.turns.ended(bytes[0], bytes[1], super::card::short());
+        c.waited.fetch_add(waited, Relaxed);
+        c.waited_most.fetch_max(waited, Relaxed);
     }
 
     pub(super) fn frame(&self) {
@@ -902,6 +920,7 @@ impl Rays {
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; at most in a frame since the last line: \
              {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; \
+             {} times a new one of files waited for room, at most {} in a frame; {} MiB of structures and {} of triangles given back and waiting their frames; \
              the builds work in {} buffers of {} MiB{}",
             n(&c.built),
             n(&c.of_files),
@@ -928,6 +947,10 @@ impl Rays {
             n(&c.files_full),
             c.counted.swap(0, Relaxed) >> 20,
             n(&c.allowed) >> 20,
+            n(&c.waited),
+            c.waited_most.swap(0, Relaxed),
+            self.structures.leaving() >> 20,
+            self.pool.leaving() >> 20,
             n(&c.benches),
             n(&c.bench_bytes) >> 20,
             c.corners.line(),
@@ -988,9 +1011,10 @@ fn of_nvidia(device: &ID3D12Device) -> bool {
 /// What a structure takes on a card that builds none: the engine keeps memory for it, and nobody ever fills or reads it.
 const NOBODY: u64 = 1024;
 
-/// Builds a structure without instances, and waits for it: its address.
-fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue, structures: &Field, mapper: &Mapper) -> Result<u64, String> {
-    let of = inputs(TOP, FAST_TRACE, 0, 0, &[]);
+/// Builds a structure without instances, or with one unreachable triangle (`far`: [`far`]), and waits for it: its address.
+fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue, structures: &Field, mapper: &Mapper, far: bool) -> Result<u64, String> {
+    let far = if far { Some(Far::new(device, own, structures)?) } else { None };
+    let of = far.as_ref().map_or_else(|| inputs(TOP, FAST_TRACE, 0, 0, &[]), Far::top);
     let [bytes, notes, _] = ask(own, &of);
     let at = structures.va + structures.take(bytes)?;
     let scratch = own_buffer(device, notes)?;
@@ -1004,6 +1028,10 @@ fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue,
             SourceAccelerationStructureData: 0,
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
+        if let Some(far) = &far {
+            tracing::info!("PC renderer: rays that have no scene walk one with a single triangle out of their reach (CLANCY_RT_EMPTY_TOP)");
+            far.build(&list);
+        }
         list.BuildRaytracingAccelerationStructure(&desc, None);
         list.Close().map_err(err("the empty structure's list"))?;
         mapper.before(queue)?;
@@ -1015,6 +1043,14 @@ fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue,
     }
     Ok(at)
 }
+
+#[path = "rays_far.rs"]
+pub(super) mod far;
+use far::Far;
+
+#[path = "rays_turns.rs"]
+mod turns;
+use turns::Turns;
 
 #[cfg(test)]
 #[path = "rays_tests.rs"]

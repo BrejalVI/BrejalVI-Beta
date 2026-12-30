@@ -58,7 +58,7 @@ fn note_panics(logs: &std::path::Path) {
             startfail::keep_panic(&info.to_string());
             return;
         }
-        let text = format!("BrejalVI Beta v0.4 launcher {} crashed at {}\n{info}\n", env!("CARGO_PKG_VERSION"), paths::stamp_now());
+        let text = format!("BrejalVI Beta v0.6 launcher {} crashed at {}\n{info}\n", env!("CARGO_PKG_VERSION"), paths::stamp_now());
         let _ = std::fs::create_dir_all(&logs);
         let _ = std::fs::write(logs.join("launcher-crash.log"), text);
         default(info);
@@ -120,7 +120,7 @@ fn main() -> eframe::Result<()> {
             viewport: eframe::egui::ViewportBuilder::default()
                 .with_inner_size([940.0, 720.0])
                 .with_min_inner_size([760.0, 540.0])
-                .with_title("BrejalVI Beta v0.4")
+                .with_title("BrejalVI Beta v0.6")
                 .with_icon(std::sync::Arc::new(ui::window_icon())),
             centered: true,
             renderer,
@@ -138,7 +138,7 @@ fn main() -> eframe::Result<()> {
         // the first frame was drawn: after it, a panic or an error is the launcher's own, and goes
         // as it went before (the crash log, the process closed), with nothing tried again.
         let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eframe::run_native(
-            "BrejalVI Beta v0.4",
+            "BrejalVI Beta v0.6",
             options,
             Box::new(move |cc| {
                 let mut app = ui::App::new(root, lang, page);

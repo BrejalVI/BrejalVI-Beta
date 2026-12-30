@@ -21,10 +21,12 @@
 //!   [`broken`]: those its compiler crashes on.
 mod ahead;
 mod alike;
+mod apart;
 pub mod bindings;
 pub(crate) mod beside;
 mod broken;
 pub(crate) mod buffers;
+mod by_depth;
 mod cached;
 mod carry;
 pub(crate) mod canvas;
@@ -44,6 +46,7 @@ pub mod desc;
 pub(crate) mod dlss;
 pub(crate) mod neural;
 mod neural_direct;
+mod asleep;
 mod dlssg;
 mod many;
 pub(crate) mod mfg;
@@ -56,6 +59,7 @@ pub mod pipelines;
 pub mod plan;
 pub(crate) mod pool;
 pub mod rootsig;
+pub(crate) mod rayregen;
 pub(crate) mod rr;
 pub mod values;
 pub(crate) mod decode;
@@ -70,9 +74,11 @@ mod filling;
 mod finished;
 pub mod generate;
 mod given_back;
+mod hair;
 pub(crate) mod files;
 pub(crate) mod host_cache;
 mod files_card;
+mod files_heat;
 mod files_tiles;
 pub mod frames;
 pub(crate) mod fsr;
@@ -109,6 +115,7 @@ mod sheet;
 pub(crate) mod places;
 mod prepare;
 pub(crate) mod refresh;
+mod by_clock;
 pub(crate) mod programs;
 pub(crate) mod promise;
 pub(crate) mod rays;
@@ -146,6 +153,7 @@ mod usual;
 mod tick;
 mod turns;
 pub(crate) mod views;
+mod written;
 pub(crate) mod warp;
 pub(crate) mod xess;
 mod work;
@@ -213,6 +221,8 @@ pub(crate) fn compiles() -> bool {
 pub(crate) fn pictures_given_up() -> u64 {
     hooks::pictures_given_up()
 }
+
+pub(crate) use pipelines::being_set;
 
 /// How far the card has come with what it was given, for a game that stands still.
 pub(crate) fn how_far() -> String {

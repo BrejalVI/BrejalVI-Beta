@@ -109,6 +109,14 @@ fn asked() -> Choice {
 /// Those of ours were looked for: one that is not there will not come in this start.
 static LOOKED: AtomicBool = AtomicBool::new(false);
 
+/// For the menu: whose upscaler is in use, the inner none for the engine's own. Nothing before those of ours were looked for.
+pub(crate) fn in_use() -> Option<Option<&'static str>> {
+    LOOKED.load(Relaxed).then(|| {
+        let who = asked().who;
+        (who != Who::Own).then(|| who.name())
+    })
+}
+
 /// For the menu: that the one chosen is not to be had. Nothing where it works, or where nothing certain is known.
 pub(crate) fn status() -> String {
     if !LOOKED.load(Relaxed) {
@@ -189,6 +197,12 @@ pub(super) fn who_asked() -> Who {
 pub(super) fn is_dlss() -> bool {
     let taken = *held(&TAKEN);
     taken.unwrap_or_else(asked).who == Who::Dlss
+}
+
+/// Whether that is FSR; before the engine asks: whether it would be.
+pub(super) fn is_fsr() -> bool {
+    let taken = *held(&TAKEN);
+    taken.unwrap_or_else(asked).who == Who::Fsr
 }
 
 /// The engine makes its picture as large as the screen by itself. (Not before it has asked.)

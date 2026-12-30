@@ -1,6 +1,6 @@
-# BrejalVI Beta 0.5
+# BrejalVI Beta 0.6
 
-**BrejalVI Beta 0.5** é um fork experimental de camada de compatibilidade para **Windows / D3D12** baseado em **`ka1qux/clancy-larp v3.1.3` (`Motor Nativo`)** (`a835f044`, licença **GPL-3.0-or-later**), otimizado especialmente para **GPUs de 8 GB VRAM e PCs com 16 GB RAM**, com foco em **fluidez estável (~54–60 FPS com FSR 3.1 FG 2x)**, **texturas nítidas sem desfoque**, **0 travamentos em sessões longas** e interface limpa no **`BrejalVI-Launcher.exe`**.
+**BrejalVI Beta 0.6** é um fork experimental de camada de compatibilidade para **Windows / D3D12** baseado em **`ka1qux/clancy-larp v3.1.11` (`Motor Nativo`)** (`4dd41feb`, licença **GPL-3.0-or-later**), otimizado especialmente para **GPUs de 8 GB VRAM e PCs com 16 GB RAM**, com foco em **fluidez cravada (`58,7 FPS` médios / `p50 = 60 FPS` com `Intel XeSS FG 2x + XeLL`)**, **imagem limpa sem recorte sob veículos**, **proteção automática contra estouro de VRAM** e interface limpa no **`BrejalVI-Launcher.exe`**.
 
 > **Aviso legal:** este repositório e suas *Releases* **não contêm** arquivos do jogo (`game_scarlett_master.exe`, `clancy-game.exe`, `render.pack`), saves, caches de shader nem DLLs proprietárias de terceiros. Cada usuário gera os arquivos nativos localmente a partir da sua própria cópia legal do jogo.
 
@@ -8,53 +8,57 @@
 
 ## Como baixar (Update ou Full)
 
-Acesse [**Releases → `v0.5-beta`**](https://github.com/BrejalVI/BrejalVI-Beta/releases/latest):
+Acesse [**Releases → `v0.6-beta`**](https://github.com/BrejalVI/BrejalVI-Beta/releases/latest):
 
-- **Já tem a `v0.4-beta` (ou anterior)?**
-  Baixe **`BrejalVI-Beta-v0.5-update.zip`**, extraia dentro da sua pasta antiga e clique em **Substituir os arquivos no destino**. *(Preserva seus saves em `data\` / `run-data\`, seu `launcher-settings.ini` e suas DLLs em `bin\`!)*
-  - *Dica ao atualizar da `v0.4`:* abra o launcher, vá em **Gráficos** e clique em **`8 GB Campeão`** para aplicar o novo perfil otimizado (`GI Low` + `FSR 3.1 FG 2x`) no seu `settings.ini`.
+- **Já tem a `v0.5-beta` (ou anterior)?**
+  Baixe **`BrejalVI-Beta-v0.6-update.zip`**, extraia dentro da sua pasta antiga e clique em **Substituir os arquivos no destino**. *(Preserva seus saves em `data\` / `run-data\`, seu `launcher-settings.ini` e suas DLLs em `bin\`!)*
+  - *Dica ao atualizar:* abra o launcher, vá em **Gráficos** e clique em **`8 GB Campeão`** para aplicar o novo perfil `v0.6` (`FSR 4 Quality 0.667` + `Intel XeSS FG 2x + XeLL` + `GI Low`). Na aba **Update**, certifique-se de ter baixado o **XeSS** (`Baixar FSR / XeSS / DLSS`).
 - **Primeira instalação?**
-  Baixe **`BrejalVI-Beta-v0.5-full.zip`**, extraia em uma pasta simples e abra **`BrejalVI-Launcher.exe`**.
+  Baixe **`BrejalVI-Beta-v0.6-full.zip`**, extraia em uma pasta simples e abra **`BrejalVI-Launcher.exe`**.
 
 ---
 
-## Novidades da Beta 0.5
+## Novidades da Beta 0.6
 
-### 1. Base atualizada para `ka1qux/clancy-larp v3.1.3` + Patches BrejalVI de Memória 8 GB
-- **Base `v3.1.3` (`a835f044`, `lto = "thin"` estável):** todas as correções upstream de streaming, texturas, RT e estabilidade.
-- **Patch BrejalVI de Reclaim de Residência (`files_card.rs`, `strayed.rs`, `carry.rs`, `mapper.rs`, `space.rs`, `rays.rs`, `hooks.rs`):**
-  - Corrige trava do `Back::Over` em `files_card.rs` que podia bloquear permanentemente reclaims futuros de VRAM.
-  - Inclui **heaps de espaço (`space`) e pool de raios (`rays.pool`)** no reclaim seguro de residência (`MakeResident` sincronizado sem deadlocks), recuperando até **`4.054 MiB`** em `< 40 ms` sem panics nem TDR.
-  - Limiares ajustados (`OUTSIDE = 64 MiB`, `ROOM = 256 MiB`, `STEADY = 6 s`, cooldown de `60 s`).
-- **Ajustes nativos automáticos para 8 GB VRAM / 16 GB RAM no Launcher:**
-  - `CLANCY_SERIES_S_POOL=0` (**`-922 MiB` VRAM** preservados frente ao pool expandido da `v3.1.3`).
-  - `CLANCY_NATIVE_RENDER_GPU_UPLOAD=0` (**`-1,3 GB` VRAM** economizados em placas de 8 GB).
-  - `CLANCY_HOST_CACHE=512` (reduz uso de RAM compartilhada em ~2,4 GB em PCs de 16 GB).
-  - `CLANCY_STREAM_BUDGET_MB=2200` (mantém ~2 GB de RAM física livres sem paginação pesada).
-  - Limpeza automática de chaves antigas (`rrb` / `stream_budget`) em `menu_style.ini`.
+### 1. Base atualizada de `v3.1.3` → `ka1qux/clancy-larp v3.1.11` (`4dd41feb`, `lto = "thin"`)
+Salto de **8 versões upstream** de estabilidade e gestão de VRAM para placas de 8 GB:
+- **Liberação nativa de heaps RT ociosos em placas AMD Radeon (`v3.1.10+`):** quando a VRAM aperta, blocos de *render targets* inativos há `300` frames (`5 s`) voltam automaticamente para o sistema, evitando o acúmulo silencioso de `~670–800 MiB` em RDNA 3 — **sem as travas de `Evict+MakeResident`** das versões intermediárias (`v3.1.6–v3.1.9`).
+- **Alívio progressivo de texturas por uso (`v3.1.11`):** quando a placa chega perto do limite real do Windows, as texturas bem distantes baixam suavemente de nível (mantendo as de perto nítidas) para impedir o despejo abrupto de VRAM que derrubava o FPS para `6–15`.
+- **Estruturas de Ray Tracing aguardam espaço livre + correções de falhas conhecidas do título (`v3.1.11`).**
+- **Mantidos os ajustes BrejalVI para 8 GB VRAM / 16 GB RAM:**
+  - `CLANCY_HOST_CACHE=512` (`rows.rs` com controle via variável de ambiente no launcher).
+  - `CLANCY_SERIES_S_POOL=0` (`-922 MiB` VRAM preservados).
+  - `CLANCY_NATIVE_RENDER_GPU_UPLOAD=0` (`-1,3 GB` VRAM economizados em 8 GB).
+  - `CLANCY_STREAM_BUDGET_MB=2200` (mantém RAM física livre sem paginação pesada).
 
-### 2. Perfil **`8 GB Campeão`** embutido (validado em 1h35m contínuos!)
-- **Resultado real medido (RX 7600 8 GB / Ryzen 7 3800X / 16 GB RAM / Windows 11 24H2 com SAM ativo):**
-  - **Sessão contínua:** **`1h34m37s`** (`152.734` frames) — **`0` crashes, `0` panics, `0` TDRs, `0` frames descartados pela GPU!**
-  - **Gameplay ativo após `global_illumination_quality = low` + `FSR 3.1 FG 2x`:**
-    - **FPS mostrados (FSR 3.1 FG 2x):** **`54,2 FPS` média** (`p50 = 57 FPS`, `p10 = 45 FPS`, `máx = 63 FPS`)
-    - **FPS base nativo:** **`27,3–29,1 FPS` média** (`p50 = 28,7–30,0 FPS`), com `< 20 FPS` caindo de **40,3%** para apenas **0,6%**!
-    - **VRAM média:** **`6.757 MiB`**, com **`0` eventos de reclaim de emergência** nos últimos **71 minutos seguidos**!
-- **Descoberta-chave da `v0.5`:** em placas AMD RDNA 3 de 8 GB, **`global_illumination_quality = low`** libera **`~670 MiB` de VRAM** e elimina o gargalo de 40x no shader `CS_ScreenProbes_ActivateRays` em estacionamentos/áreas densas — mantendo **`ray_tracing = hardware`**, interiores bem iluminados, **sombras limpas** (`shadow_soft_shadows = default`, `shadow_alpha_shadow_quality = default`) e **zero objetos piscando** (`small_cull_threshold = default`).
-- **Frame Generation padrão alterado para `AMD FSR 3.1 FG 2x`:** usa apenas **`104 MB` de VRAM** (vs `213 MB` do `XeSS FG` = **`-109 MB` de VRAM livres**).
+### 2. Troca do Frame Generation padrão para **`Intel XeSS FG 2x + XeLL`**
+- **Fim do glitch de recorte branco embaixo dos carros em movimento:** testes A/B em alta velocidade comprovaram que o `AMD FSR 3.1 FG` gerava um recorte serrilhado claro na sombra sob a traseira/rodas dos veículos em desoclusão.
+- **`Intel XeSS FG 2x + XeLL`** eliminou **100%** desse artefato visual e, combinado à gestão de VRAM da `v3.1.11`, ainda manteve **`-433 MiB` a menos de VRAM média** do que na `v0.5-beta`!
 
-### 3. `BrejalVI-Launcher.exe` Beta 0.5
-- **Novo `Modo Boost`:** fecha automaticamente navegadores, Discord, Spotify, Epic, OBS, **Steam** (via `steam.exe -shutdown`) e a janela do **Adrenalin** antes de iniciar o jogo — e reabre automaticamente ao fechar o jogo *(exceto o Adrenalin)*.
-- **Novo seletor `Cache RAM→VRAM`** (`512 MB` padrão ideal para 16 GB RAM).
-- **Novo botão de perfil rápido `8 GB Campeão`** na aba **Gráficos** (e geração automática do perfil 8 GB no primeiro arranque se `settings.ini` ainda não existir).
-- Botões da aba **Ferramentas** (`Logs`, `Saves`, `settings.ini`) apontam automaticamente para as pastas do Motor Nativo (`logs\`, `data\7952987A\`).
-- **Sem `Clancy Launcher.exe`**, sem links de apoio/Discord/Ko-Fi/Pix, com logo e ícone próprios e **`0` vazamentos de caminho local**.
+### 3. Resultado real validado em **`1h15m`** contínuos (`RX 7600 8 GB / Ryzen 7 3800X / 16 GB RAM`)
+Medição contínua no `native.log` (`132.634` frames em `4.521 s`, Windows 11 Build 26100 com SAM ativo, perfil **`8 GB Campeão`**: `FSR 4 Quality 0.667` + `nitidez 0.7` + `Intel XeSS FG 2x + XeLL` + `GI Low`):
+
+| Métrica | `v0.5-beta` (`v3.1.3` + FSR FG) | **`v0.6-beta` (`v3.1.11` + XeSS FG)** |
+| --- | ---: | ---: |
+| **Estabilidade** | `0` crashes / `0` panics | **`0` crashes / `0` panics / `0` frames descartados** |
+| **FPS mostrados (FG 2x)** | `54,2` média (`p50 = 57`) | **`58,7` média (`p50 = 60`, `p10 = 54`, máx `62`)** |
+| **FPS base nativo** | `27,3–29,1` média | **`29,35` média (`p50 = 30,00`, mín absoluto `20,00`)** |
+| **Amostras `< 20 FPS`** | `0,6%` | **`0,0%` (`0` de `901` amostras!)** |
+| **VRAM média** | `6.757 MiB` | **`6.324 MiB` (`-433 MiB` mais leve!)** |
+| **Recorte branco sob carros** | Presente (`FSR 3.1 FG`) | **Eliminado (`Intel XeSS FG 2x`)** |
+
+### 4. `BrejalVI-Launcher.exe` Beta 0.6
+- Atualizado para **`Motor Nativo v3.1.11`** (e modo Normal `brejalvi.exe` também compilado na base `v3.1.11`).
+- **Perfil `8 GB Campeão`** atualizado com **`FSR 4 Quality` (`0.667`, nitidez `0.7`)**, **`Intel XeSS FG 2x + XeLL`**, `draw_distance = 90%`, `car_detail_distance = 75%`, `texture_detail = 1 level down`, `sharper_textures = on`, `GI/mirror/reflection/volumetrics/bvh/deepsurface = low` e sombras limpas (`shadow_soft_shadows = default`, `shadow_alpha_shadow_quality = default`, `small_cull_threshold = default`).
+- Removido o workaround temporário de `CLANCY_RT_STAYS_MAPPED` (agora nativo na `v3.1.10+`).
+- **`Modo Boost`** fecha navegadores, Discord, Spotify, Epic, OBS, **Steam** (`steam.exe -shutdown`) e a janela do **Adrenalin** antes de iniciar — e reabre automaticamente ao sair *(exceto o Adrenalin)*.
+- **Sem `Clancy Launcher.exe`**, sem links de apoio/Discord/Ko-Fi/Pix, com logo e ícone próprios e **`0` vazamentos de caminhos locais**.
 
 ---
 
 ## Projetos usados como referência
 
-- **[`ka1qux/clancy-larp`](https://github.com/ka1qux/clancy-larp)** *(base `v3.1.3`, commit `a835f044` — GPL-3.0-or-later)*
+- **[`ka1qux/clancy-larp`](https://github.com/ka1qux/clancy-larp)** *(base `v3.1.11`, commit `4dd41feb` — GPL-3.0-or-later)*
 - **`PengVIn`** *(`0.3.1` — referência conceitual)*
 - **`victory-bogdy`** *(`V2.6` / `V2.7.0`)*
 - **[`larp-more-better`](https://github.com/larp-more-better/larp-more-better)** *(`v0.8.1`)*
@@ -64,13 +68,13 @@ Acesse [**Releases → `v0.5-beta`**](https://github.com/BrejalVI/BrejalVI-Beta/
 
 ## Passo a passo para instalar e jogar (Full)
 
-1. Baixe **`BrejalVI-Beta-v0.5-full.zip`** em [**Releases**](https://github.com/BrejalVI/BrejalVI-Beta/releases/latest) e extraia (ex.: `C:\Jogos\BrejalVI-Beta-0.5`).
+1. Baixe **`BrejalVI-Beta-v0.6-full.zip`** em [**Releases**](https://github.com/BrejalVI/BrejalVI-Beta/releases/latest) e extraia (ex.: `C:\Jogos\BrejalVI-Beta-0.6`).
 2. Abra **`BrejalVI-Launcher.exe`**.
 3. Clique em **Procurar** e aponte para a pasta que contém **`game_scarlett_master.exe`**.
 4. Na aba **Update**, clique em **`Baixar FSR / XeSS / DLSS`** *(1 clique — download oficial verificado com SHA-256)*.
-5. Na aba **Gráficos**, confira **`Motor: Nativo v3.1.3`**, **`Series S`**, **`FSR 4 Quality`**, **`AMD FSR 3.1 FG 2x`**, **`AF 16x`**, **`VRAM 6800` (automático)**, **`Stream 2200`**, **`Cache 512 MB`**, **`Modo Boost` marcado** e **`HDR` / `Anti-Lag 2` desmarcados** *(ou clique no botão **`8 GB Campeão`**)*.
+5. Na aba **Gráficos**, confira **`Motor: Nativo v3.1.11`**, **`Series S`**, **`FSR 4 Quality`**, **`Intel XeSS FG 2x + XeLL`**, **`AF 16x`**, **`VRAM 6800` (automático)**, **`Stream 2200`**, **`Cache 512 MB`**, **`Modo Boost` marcado** e **`HDR` / `Anti-Lag 2` desmarcados** *(ou clique no botão **`8 GB Campeão`**)*.
 6. Na aba **Início**, clique em **`▶ JOGAR`**!
-   - *Na 1ª vez no Motor Nativo (ou ao atualizar da `v3.1.0` para `v3.1.3`), o `clancy-native.exe` prepara/atualiza os arquivos nativos localmente. Depois abre em segundos!*
+   - *Na 1ª vez no Motor Nativo (ou ao atualizar de versões anteriores para `v3.1.11`), o `clancy-native.exe` prepara/atualiza os arquivos nativos localmente. Depois abre em segundos!*
 
 **Atalhos:** `F9` painel de desempenho • `F10` menu gráfico com mouse • `Alt+Enter` tela cheia.
 
