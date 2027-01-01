@@ -259,6 +259,9 @@ pub(super) fn memory_used() -> Option<[u64; 2]> {
     memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL).map(|[used, room]| [used, super::limit::of(room)])
 }
 
+/// Proactive 8 GB threshold: start sleeping dead render targets before `SHORT` triggers distant texture downgrade.
+const TIGHT: u64 = 1024 << 20;
+static IS_TIGHT: AtomicBool = AtomicBool::new(false);
 /// So much of what Windows gives us is left free, or the card's memory is short.
 const SHORT: u64 = 768 << 20;
 /// And so much more until it is not any longer: what goes back at once would else come and go from frame to frame.
@@ -276,6 +279,7 @@ pub(super) fn look() {
     let refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|until| Instant::now() < until);
     let was = IS_SHORT.load(Relaxed);
     let there = memory_used();
+    IS_TIGHT.store(refused || there.is_some_and(|[used, room]| used + TIGHT > room), Relaxed);
     IS_SHORT.store(refused || there.is_some_and(|[used, room]| is_short(was, used, room)), Relaxed);
     IS_FULL.store(refused || there.is_some_and(|[used, room]| is_full(used, room)), Relaxed);
 }
@@ -310,6 +314,11 @@ pub(super) fn again<T>(mut make: impl FnMut() -> windows::core::Result<T>, give:
         tracing::warn!("PC renderer: memory was refused ({why}); tried once more: {}{memory}", if second.is_ok() { "there" } else { "refused again" });
     }
     second
+}
+
+/// Whether the card's memory is getting tight (< 1 GiB free): proactive sweep for dead render targets on 8 GB GPUs.
+pub(super) fn tight() -> bool {
+    IS_TIGHT.load(Relaxed)
 }
 
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.
@@ -355,6 +364,12 @@ pub(super) fn stays(device: &ID3D12Device, heap: &ID3D12Heap, above: bool) {
     let _ = unsafe { device.cast::<ID3D12Device1>().and_then(|d| d.SetResidencyPriority(1, &heap.cast().ok(), &how)) };
 }
 
+/// The same, above the rest, for a buffer that has memory of its own. (Never for one in a heap: Windows takes the device away for that. There it is the heap: [`stays`].)
+pub(super) fn stays_whole(device: &ID3D12Device, buffer: &ID3D12Resource) {
+    // SAFETY: a live buffer with memory of its own; both lists live for the call. (If it fails the buffer counts as others do.)
+    let _ = unsafe { device.cast::<ID3D12Device1>().and_then(|d| d.SetResidencyPriority(1, &buffer.cast().ok(), &D3D12_RESIDENCY_PRIORITY_MAXIMUM)) };
+}
+
 /// The bytes in the card's memory, how many there is room for, and how many lie beside it: ordinary memory the card reads, slowly. Some are there on
 /// purpose, and what was put away for want of room comes on top.
 pub(super) fn memory() -> Option<[u64; 3]> {
@@ -362,7 +377,7 @@ pub(super) fn memory() -> Option<[u64; 3]> {
     Some([used, room, beside])
 }
 
-/// The same in a few words, for the log.
+/// [`memory`] in a few words, for the log.
 pub(super) fn memory_line([used, room, beside]: [u64; 3]) -> String {
     let strayed = super::strayed::bytes();
     let moved = if strayed < super::strayed::WORTH_A_WORD { String::new() } else { format!(" ({} MiB of the card's moved out by Windows)", strayed >> 20) };
@@ -572,6 +587,9 @@ pub(super) fn make() -> Result<(), String> {
             );
         }
         hear(&device);
+        if said.VendorId == 0x1002 {
+            super::drivers_own::stays();
+        }
         // (What the game's heaps are made of is opened from here on, before the game has it.)
         crate::system::pieces::open_with(&device)?;
         // (Before anything else is made with the device.)

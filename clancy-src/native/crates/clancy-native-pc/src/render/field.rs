@@ -115,6 +115,23 @@ impl Books {
         Some(at)
     }
 
+    /// The same from the other end, if `spare` bytes stay free: the end of the last place that is long enough and has memory there already, else of the last.
+    fn addresses_behind(&mut self, bytes: u64, spare: u64) -> Option<u64> {
+        if self.free.values().sum::<u64>() < bytes + spare {
+            return None;
+        }
+        let fits = |(_, len): &(&u64, &u64)| **len >= bytes;
+        let ready = |(at, len): &(&u64, &u64)| self.blocks.get(blocks_of(**at + **len - bytes, bytes)).is_some_and(|b| b.iter().all(|b| b.heap.is_some()));
+        let found = self.free.iter().rev().filter(fits).find(ready).or_else(|| self.free.iter().rev().find(fits));
+        let (&at, &len) = found?;
+        self.free.remove(&at);
+        if len > bytes {
+            self.free.insert(at, len - bytes);
+        }
+        self.taken += bytes;
+        Some(at + len - bytes)
+    }
+
     fn join(&mut self, at: u64, bytes: u64) {
         self.taken -= bytes;
         let (mut at, mut len) = (at, bytes);
@@ -180,6 +197,15 @@ impl Field {
         Ok(at)
     }
 
+    /// The same at the other end of the addresses, if so many `spare` bytes of them stay free.
+    pub(super) fn take_behind(&self, bytes: u64, spare: u64) -> Option<u64> {
+        let bytes = Self::whole(bytes);
+        let mut b = self.lock();
+        let at = b.addresses_behind(bytes, spare)?;
+        self.put_memory(&mut b, at, bytes).inspect_err(|_| b.join(at, bytes)).ok()?;
+        Some(at)
+    }
+
     /// Memory stands behind these bytes until it is given back ([`Self::leave_memory`], once for each time).
     pub(super) fn back(&self, at: u64, bytes: u64) -> Result<(), String> {
         self.put_memory(&mut self.lock(), at, bytes)
@@ -196,7 +222,11 @@ impl Field {
             }
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: BLOCK,
-                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Properties: if super::probe::away("field", BLOCK) {
+                    super::cvv::ORDINARY
+                } else {
+                    D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+                },
                 Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
                 ..Default::default()
             };
@@ -205,6 +235,7 @@ impl Field {
             card::again(|| unsafe { self.device.CreateHeap(&desc, &mut heap) }, super::files_card::empties).map_err(err("a field's memory"))?;
             let heap = heap.ok_or("no memory for a field")?;
             card::stays(&self.device, &heap, true);
+            super::probe::heap(&self.device, "field", &heap);
             self.map(n, Some(&heap));
             b.blocks[n].heap = Some(heap);
             b.backed += 1;

@@ -18,7 +18,10 @@ const LIBRARY: &str = "clancy_native.dll";
 const PACK: &str = "render.pack";
 const PACK_TAG: &[u8; 8] = b"CLNPACK2";
 /// Another number, and every player's pack is made again; what comes out the same is taken from the one before.
-const PACK_VERSION: u32 = 6;
+/// (9: the power cables and their shadows; on AMD's RX 6000 and RX 7000 kinds every program, which came out shorter.)
+const PACK_VERSION: u32 = 9;
+/// That of AMD's RX 7000 kind: wider cables. The others keep their packs.
+const PACK_VERSION_RDNA3: u32 = 10;
 /// The oldest version anything is taken from. (With the fourth most programs for NVIDIA's cards came out otherwise, and two thousand for AMD's:
 /// packs from before it are of no use, whatever `clancy_native_pack` has in its lists.)
 const TAKEN_SINCE: u32 = 4;
@@ -62,9 +65,11 @@ pub fn run(game: &Path, told: &Path, stamp: &str, name: &str) -> i32 {
     }
 }
 
-/// `clancy-native compile <the folder for how far it is> [behind]`, in the environment of a game: the game's program compiles every pipeline the engine
+/// `clancy-native compile <the folder for how far it is> [behind | alone]`, in the environment of a game: the game's program compiles every pipeline the engine
 /// may draw with, so that no game compiles one. Asked to stop, or when whoever started it is gone (its standard input ends), it keeps what is made.
-pub fn compile(told: &Path, behind: bool) -> i32 {
+/// `behind`: with what the PC has to spare. `alone`: its standard input says nothing (a script's on Linux, which has none).
+pub fn compile(told: &Path, how: &str) -> i32 {
+    let (behind, heard) = (how == "behind", how != "alone");
     let far = Far { file: told.join("prepare-progress.txt"), stop: told.join("prepare-stop"), said: Cell::new(None) };
     far.write("listing", 0, 0, "");
     let Some(program) = std::env::current_exe().ok().and_then(|own| Some(own.parent()?.join(PROGRAM))).filter(|p| p.is_file()) else {
@@ -75,6 +80,9 @@ pub fn compile(told: &Path, behind: bool) -> i32 {
     let alone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let gone = alone.clone();
     std::thread::spawn(move || {
+        if !heard {
+            return;
+        }
         let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
         gone.store(true, std::sync::atomic::Ordering::Relaxed);
     });
@@ -184,6 +192,7 @@ impl Far {
 }
 
 /// Microsoft's Direct3D runtime for the game's program, in `D3D12` beside it: the one the launcher fetched for Clancy, a folder above.
+/// Under Wine Direct3D is somebody else's, and that file is not looked for.
 fn direct3d(folder: &Path) -> Result<(), Refusal> {
     let to = folder.join("D3D12");
     let have = std::fs::read(to.join("D3D12Core.dll")).ok();
@@ -192,8 +201,18 @@ fn direct3d(folder: &Path) -> Result<(), Refusal> {
             std::fs::create_dir_all(&to).map_err(of(&to))?;
             put(&to.join("D3D12Core.dll"), &core)
         }
-        None if have.is_none() => Err(Refusal { kind: "files", why: "Microsoft's D3D12Core.dll is not there".into() }),
+        None if have.is_none() && !on_wine() => Err(Refusal { kind: "files", why: "Microsoft's D3D12Core.dll is not there".into() }),
         _ => Ok(()),
+    }
+}
+
+/// Whether this is Wine, whose `ntdll` says so.
+fn on_wine() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    // SAFETY: plain lookups in a library that is always there.
+    unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
     }
 }
 
@@ -240,13 +259,24 @@ fn fits(folder: &Path, kind: &str, versions: std::ops::RangeInclusive<u32>) -> b
     versions.into_iter().any(|version| said.trim() == note(kind, version, bytes))
 }
 
+/// The version of the pack for a kind of card.
+fn version_for(card: clancy_native_pack::Card) -> u32 {
+    if card.rdna3 { PACK_VERSION_RDNA3 } else { PACK_VERSION }
+}
+
+/// The oldest version of the pack for a kind of card that programs are taken from.
+fn taken_since(card: clancy_native_pack::Card) -> u32 {
+    if card.rdna2 || card.rdna3 { 9 } else { TAKEN_SINCE }
+}
+
 fn pack(folder: &Path, game: &Path, kind: &str, far: &Far) -> Result<(), Refusal> {
-    if fits(folder, kind, PACK_VERSION..=PACK_VERSION) {
+    let card = kind.parse().map_err(|()| other(format!("no kind of card to make programs for: `{kind}`")))?;
+    let version = version_for(card);
+    if fits(folder, kind, version..=version) {
         return Ok(());
     }
-    let card = kind.parse().map_err(|()| other(format!("no kind of card to make programs for: `{kind}`")))?;
     // (What was begun for another card or version is of no use here.)
-    let (making, here) = (folder.join("making"), format!("{kind}-{PACK_VERSION}"));
+    let (making, here) = (folder.join("making"), format!("{kind}-{version}"));
     for begun in std::fs::read_dir(&making).into_iter().flatten().flatten().filter(|e| e.file_name() != here.as_str()) {
         let _ = std::fs::remove_dir_all(begun.path());
     }
@@ -266,7 +296,7 @@ fn pack(folder: &Path, game: &Path, kind: &str, far: &Far) -> Result<(), Refusal
     let all = containers.len() as u64;
     let out = folder.join("render.pack.part");
     let before = folder.join(PACK);
-    let before = fits(folder, kind, TAKEN_SINCE..=PACK_VERSION - 1).then_some(before.as_path());
+    let before = fits(folder, kind, taken_since(card)..=version - 1).then_some(before.as_path());
     let tell = |done: u64, of: u64| far.say("compiling", (u128::from(done) * u128::from(all) / u128::from(of.max(1))) as u64, all);
     let went = clancy_native_pack::make(&containers, card, before, &work, &out, threads, &|_| Ok(()), &tell).map_err(other)?;
     let made: usize = went.made.iter().sum();
@@ -281,7 +311,7 @@ fn pack(folder: &Path, game: &Path, kind: &str, far: &Far) -> Result<(), Refusal
         let _ = std::fs::remove_file(folder.join(old));
     }
     std::fs::rename(&out, folder.join(PACK)).map_err(of(&out))?;
-    put(&folder.join("render.pack.from"), note(kind, PACK_VERSION, bytes).as_bytes())?;
+    put(&folder.join("render.pack.from"), note(kind, version, bytes).as_bytes())?;
     let _ = std::fs::remove_dir_all(&making);
     Ok(())
 }

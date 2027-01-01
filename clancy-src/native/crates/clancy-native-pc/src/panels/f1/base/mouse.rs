@@ -890,7 +890,7 @@ impl Profile {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Profile::Clancy => "BrejalVI Beta v0.6 (default)",
+            Profile::Clancy => "BrejalVI Beta v0.7 (default)",
             Profile::Modern => "Modern PC",
             Profile::Classic => "Classic PC",
             Profile::Custom => "Custom",

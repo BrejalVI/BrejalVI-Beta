@@ -245,7 +245,7 @@ pub(super) fn empties() {
 }
 
 /// How far the textures are with new heaps for those Windows moved out ([`Card::fetch_back`]).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Back {
     /// Nothing to do, or not since when there is.
     #[default]
@@ -255,6 +255,21 @@ enum Back {
     Moving(Instant, u64),
     /// All did, then.
     Over(Instant, u64),
+}
+
+/// Next state of [`Card::back`] for `outside` demoted bytes, `used`/`room` VRAM, and whether relief to ordinary memory is active.
+fn step_back((now, stayed): (Back, u64), outside: u64, used: u64, room: u64, relieves: bool, at: Instant) -> Option<(Back, u64)> {
+    let has_room = used.saturating_add(ROOM) <= room && !relieves;
+    let wanted = outside >= stayed.saturating_add(OUTSIDE) && has_room;
+    Some(match now {
+        Back::No if wanted => (Back::Wanted(at), stayed),
+        Back::No => (Back::No, stayed.min(outside)),
+        Back::Wanted(_) if !wanted => (Back::No, stayed),
+        Back::Wanted(since) if at.saturating_duration_since(since) >= STEADY => (Back::Moving(at, outside), stayed),
+        Back::Moving(_, _) if !has_room => (Back::No, stayed),
+        Back::Over(since, _) if at.saturating_duration_since(since) >= STEADY => (Back::No, outside),
+        _ => return None,
+    })
 }
 
 /// Where a texture is to lie.
@@ -983,9 +998,12 @@ impl Card {
         // its heap may not, or a card with nothing but hot ones would never be done.)
         let more = if by_heat && to == To::New && cold <= heat::HOT { limit::lent() } else { 0 };
         let full = since.is_none() && limit::beside() && self.left.load(Relaxed) + more < size as i64;
+        // (What leaves its heap for want of room leaves the card: in the holes of its other heaps it would only be in the way of the next.)
+        let relief = to == To::Elsewhere && since.is_none() && self.relieves();
         let places: &[bool] = match to {
             To::Back => &[false],
             To::Beside => &[true],
+            _ if relief && limit::ordinary_has(size) => &[true],
             _ if !full => &[false],
             // (What is free on the card is for the hot ones that lie beside it.)
             _ if away && self.hot_beside.load(Relaxed) => &[true, false],
@@ -1030,6 +1048,9 @@ impl Card {
                 let of_the_card = || make(D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() });
                 let heap = super::card::again(of_the_card, || drop(without_empty(&mut *heaps))).map_err(err("a heap for textures"))?;
                 self.left.fetch_sub(size as i64, Relaxed);
+                if let Some(heap) = &heap {
+                    super::probe::heap(&self.device, "of textures", heap);
+                }
                 heap
             }
         };
@@ -1049,6 +1070,11 @@ impl Card {
             }
         };
         Ok((heap, Place { kind, heap: n, at, bytes }))
+    }
+
+    /// Whether textures have to go beside the card now.
+    fn relieves(&self) -> bool {
+        limit::beside() && self.left.load(Relaxed) < 0
     }
 
     fn empties(&self) {
@@ -1076,7 +1102,7 @@ impl Card {
             return;
         }
         let short = self.short.load(Relaxed);
-        let since = self.moving();
+        let since = (!self.relieves()).then(|| self.moving()).flatten();
         let (mut moves, mut busy) = (Vec::new(), false);
         for (kind, heaps) in lock(&self.heaps).iter_mut().enumerate() {
             let (mut all, mut free, mut closing) = (0, 0, 0);
@@ -1106,7 +1132,9 @@ impl Card {
             // (A texture with a heap of its own size goes the same way, and comes back when there is room for that much.)
             let own_size = |h: &Heap, from: bool| self.by_heat.load(Relaxed) && (!from || self.left.load(Relaxed) >= limit::comfort(COMFORT) + h.bytes as i64);
             let fitting = |h: &Heap, from: bool| h.bytes == HEAP[kind] || own_size(h, from);
-            if closing == 0
+            // (Far over the limit three at a time: one after the other they took a quarter of a minute, and Windows does not wait.)
+            let far = limit::beside() && self.left.load(Relaxed) < -(limit::FAR as i64);
+            if closing < if far { 3 } else { 1 }
                 && let Some(from) = turns(limit::beside(), self.left.load(Relaxed), limit::comfort(COMFORT), HEAP[kind])
                 && (from || limit::ordinary_has(HEAP[kind]))
                 && let Some(h) = heaps.iter_mut().flatten().filter(|h| h.beside == from && rested(h) && fitting(h, from)).min_by_key(|h| self.turn_of(h))
@@ -1207,7 +1235,7 @@ impl Card {
             if missed && free > HEAP[kind] {
                 continue;
             }
-            let [back, leave] = heat::exchange(out, here, if missed { 0 } else { free }, (SWAPS, HEAP[kind]));
+            let [back, leave] = heat::exchange(out, here, if missed || left < 0 { 0 } else { free }, (SWAPS, HEAP[kind]));
             let go = |all: Vec<Arc<Tex>>, to: To| all.into_iter().map(move |t| (Arc::downgrade(&t), to));
             lock(&self.swaps).extend(go(back, To::Back).chain(go(leave, To::Beside)));
         }
@@ -1229,22 +1257,21 @@ impl Card {
             return;
         }
         let mut back = lock(&self.back);
-        let wanted = |stayed: u64| outside >= stayed + OUTSIDE && used + ROOM <= room;
-        let (now, stayed) = *back;
-        *back = match now {
-            Back::No if wanted(stayed) => (Back::Wanted(Instant::now()), stayed),
-            Back::No => (Back::No, stayed.min(outside)),
-            Back::Wanted(_) if !wanted(stayed) => (Back::No, stayed),
-            Back::Wanted(since) if since.elapsed() >= STEADY => {
+        let prev = *back;
+        let Some(next) = step_back(prev, outside, used, room, self.relieves(), Instant::now()) else { return };
+        match (prev.0, next.0) {
+            (Back::Wanted(_), Back::Moving(_, _)) => {
                 tracing::info!("PC renderer: Windows moved {} MiB of the card's memory out, and there is room again: the files' textures move into new memory", outside >> 20);
-                (Back::Moving(Instant::now(), outside), stayed)
             }
-            Back::Over(at, before) if at.elapsed() >= STEADY => {
+            (Back::Moving(_, _), Back::No) => {
+                tracing::info!("PC renderer: stopping texture move-back ({} of {} MiB used); {} MiB still outside", used >> 20, room >> 20, outside >> 20);
+            }
+            (Back::Over(_, before), Back::No) => {
                 tracing::info!("PC renderer: of {} MiB outside the card {} are left", before >> 20, outside >> 20);
-                (Back::No, outside)
             }
-            _ => return,
-        };
+            _ => {}
+        }
+        *back = next;
     }
 
     /// Some of the textures that are to move, and where to: those that have to leave their heap, and when there are none those that change places.
@@ -2176,7 +2203,7 @@ impl Worker {
         if some.is_empty() {
             return;
         }
-        let since = card.moving();
+        let since = (!card.relieves()).then(|| card.moving()).flatten();
         // (Copies of whole textures nobody writes. What was in their places before is of no interest.)
         let (mut moves, mut held) = (Vec::with_capacity(some.len()), Vec::with_capacity(some.len()));
         let now = card.began.elapsed().as_millis() as u64;
@@ -2315,7 +2342,9 @@ impl Worker {
             let moving = card.moving().is_some();
             // (No more at a time: Windows is at it a while for each, and nobody else gets to the card's memory meanwhile.)
             'outer: for (kind, heaps) in lock(&card.heaps).iter_mut().enumerate() {
-                let mut spare = !moving;
+                // (Nor does one while textures go beside the card. It took what left the next heap, and that one the next one's: on a player's card of 8 GB
+                // four heaps a second became empty for four minutes, with 700 MiB too many on it all the while, and not one of them went.)
+                let mut spare = !moving && !card.relieves();
                 for h in heaps {
                     if gone.len() == GONE_AT_ONCE {
                         break 'outer;
@@ -2341,7 +2370,9 @@ impl Worker {
         let chunks = lock(&card.room).too_many(Instant::now());
         card.snapshot_trim();
         // (Outside the locks: it takes a while.)
-        drop((gone, chunks));
+        if !gone.is_empty() || !chunks.is_empty() {
+            super::slow::freed((gone, chunks));
+        }
     }
 
     /// Sleeps until there is something to do.
@@ -2869,6 +2900,45 @@ mod tests {
         limit::set_beside(false);
         for t in &textures {
             assert_eq!(card.read(t, &l, 0).expect("read"), painted[&(0, 0)]);
+        }
+        assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0), "{:?}", lock(&card.failures));
+    }
+
+    /// On a card that is short of memory as well, with holes in its heaps: what leaves a heap leaves the card, and the heap goes.
+    #[test]
+    fn a_heap_that_became_empty_for_want_of_room_goes() {
+        let _alone = lock(&ALLOWED_BESIDE);
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        card.keep_heaps.store(false, Relaxed);
+        let mut worker = Worker::default();
+        let mut all: Vec<_> = Vec::new();
+        while card.memory().0 < 5 * HEAP[1] {
+            all.push(near_or_far(&card, &mut worker, false, all.len() as u32));
+        }
+        // (A hole for every fourth.)
+        let mut n = 0;
+        all.retain(|_| {
+            n += 1;
+            n % 4 != 0
+        });
+        settle(&card, &mut worker);
+        card.short.store(true, Relaxed);
+        limit::set_beside(true);
+        card.left.store(-1, Relaxed);
+        let (before, began) = (card.memory().0, Instant::now());
+        while card.memory().0 > 0 && began.elapsed() < Duration::from_secs(10) {
+            worker.turn(&card, &mut |_| ());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        println!("{} MiB in {:.1} s: {}", before >> 20, began.elapsed().as_secs_f32(), card.line());
+        let (left, emptied) = (card.memory().0, card.counts.emptied.load(Relaxed));
+        limit::set_beside(false);
+        assert_eq!(left, 0, "{}", card.line());
+        assert!(emptied <= before / HEAP[1] + 1, "{emptied} heaps emptied for {} MiB", before >> 20);
+        settle(&card, &mut worker);
+        for (n, (t, l, rows)) in all.iter().enumerate() {
+            assert!(card.read(t, l, t.held).expect("read") == *rows, "texture {n}");
         }
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0), "{:?}", lock(&card.failures));
     }
@@ -3482,6 +3552,70 @@ mod tests {
             assert!(t.there().is_some());
         }
         assert_eq!(card.memory().0, before_all, "reused allocations should fit in retained heaps: {}", card.line());
+        assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn fetch_back_aborts_moving_when_room_drops_or_relieving() {
+        const MIB: u64 = 1 << 20;
+        let t0 = Instant::now();
+        let room = 14347 * MIB;
+        let stayed = 64 * MIB;
+        let outside = 486 * MIB;
+
+        // With enough room and not relieving, Back::Moving stays active.
+        let moving = (Back::Moving(t0, outside), stayed);
+        assert_eq!(step_back(moving, outside, 13500 * MIB, room, false, t0 + Duration::from_secs(5)), None);
+
+        // When headroom drops below ROOM (14042 + 384 > 14347), Back::Moving aborts and preserves `stayed`.
+        let aborted = step_back(moving, outside, 14042 * MIB, room, false, t0 + Duration::from_secs(5));
+        assert_eq!(aborted, Some((Back::No, stayed)));
+
+        // While headroom is still gone, `stayed` is not overwritten with `outside`.
+        assert_eq!(step_back((Back::No, stayed), outside, 14042 * MIB, room, false, t0 + Duration::from_secs(6)), Some((Back::No, stayed)));
+
+        // Once headroom returns, move-back can start again because `stayed` stayed low.
+        let t_retry = t0 + Duration::from_secs(20);
+        assert_eq!(step_back((Back::No, stayed), outside, 13500 * MIB, room, false, t_retry), Some((Back::Wanted(t_retry), stayed)));
+
+        // When `relieves` is true, Back::Moving aborts even if `used + ROOM <= room`, and does not re-enter Back::Wanted.
+        assert_eq!(step_back(moving, outside, 13500 * MIB, room, true, t0 + Duration::from_secs(5)), Some((Back::No, stayed)));
+        assert_eq!(step_back((Back::No, stayed), outside, 13500 * MIB, room, true, t0 + Duration::from_secs(6)), Some((Back::No, stayed)));
+    }
+
+    #[test]
+    fn choose_prioritizes_relief_eviction_over_moving() {
+        let _alone = lock(&ALLOWED_BESIDE);
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        card.keep_heaps.store(false, Relaxed);
+        let mut worker = Worker::default();
+        let mut all = vec![near_or_far(&card, &mut worker, false, 0)];
+        let one = all[0].0.bytes();
+        while card.memory().1 >= one {
+            all.push(near_or_far(&card, &mut worker, false, all.len() as u32));
+        }
+        (0..20).for_each(|n| all.push(near_or_far(&card, &mut worker, true, 100 + n)));
+
+        // Force Back::Moving with a timestamp newer than both heaps, plus active relief (`beside` && `left < 0`).
+        let stayed = 64 << 20;
+        let outside = 486 << 20;
+        *lock(&card.back) = (Back::Moving(Instant::now() + Duration::from_secs(60), outside), stayed);
+        limit::set_beside(true);
+        card.left.store(-1, Relaxed);
+        // With `by_heat = false`, `turns()` chooses the least-used heap (heap 1), whereas `Back::Moving` would choose the oldest-born heap (heap 0).
+        card.by_heat.store(false, Relaxed);
+        card.choose();
+        let closing: Vec<usize> = lock(&card.heaps)[1].iter().flatten().enumerate().filter(|(_, h)| h.closing.is_some()).map(|(n, _)| n).collect();
+        let back_after_choose = *lock(&card.back);
+        // Calling `fetch_back` under relief aborts Back::Moving to Back::No while keeping `stayed`.
+        card.fetch_back(outside, 13500 << 20, 14347 << 20);
+        let back_after_fetch = *lock(&card.back);
+        limit::set_beside(false);
+
+        assert_eq!(closing, [1], "relief eviction must take priority over Back::Moving");
+        assert!(matches!(back_after_choose.0, Back::Moving(_, _)), "choose() must not mark Back::Moving as Back::Over during relief");
+        assert_eq!(back_after_fetch, (Back::No, stayed));
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
     }
 }

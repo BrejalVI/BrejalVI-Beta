@@ -13,11 +13,11 @@ use std::time::{Duration, Instant};
 
 /// So many steps lead to things counting as twice as far away. (Each of the engine's levels is about that.)
 const STEPS: u32 = 4;
-/// Seconds the card is over its memory before the next step: what the last one gave back takes a while to go.
-const WAITS: u32 = 4;
-/// So much has to be left, for so many seconds, before a step is taken back. (Taking it back costs memory again.)
-const ROOM: i64 = 640 << 20;
-const RESTS: u32 = 60;
+/// Seconds the card is over its memory before the next step: ignore brief streaming spikes.
+const WAITS: u32 = 6;
+/// So much has to be left, for so many seconds, before a step is taken back (tuned for 8 GB cards so distant textures recover cleanly).
+const ROOM: i64 = 320 << 20;
+const RESTS: u32 = 25;
 
 /// What every squared distance is multiplied by.
 static FARTHER: AtomicU32 = AtomicU32::new(1.0f32.to_bits());

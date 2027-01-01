@@ -16,7 +16,7 @@ use super::{card, stale};
 /// Frames until the card is through with a copy for certain.
 const FRAMES: u32 = 8;
 /// Frames to wait before scanning again when no stale picture was found.
-const QUIET: u32 = 300;
+const QUIET: u32 = 120;
 
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -64,7 +64,7 @@ impl Beds {
             self.wait -= 1;
             return;
         }
-        if !on() || !card::small() || !card::short() {
+        if !on() || !card::small() || !card::tight() {
             return;
         }
         let Some((object, tex, last)) = r.renderer().textures.over_with(now) else {

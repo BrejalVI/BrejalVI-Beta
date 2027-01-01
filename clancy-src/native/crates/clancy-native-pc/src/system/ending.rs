@@ -38,8 +38,8 @@ pub(super) fn imports() -> Vec<Ours> {
 }
 
 /// Where the engine writes to address nought on purpose, to end itself: when it has made no progress for half a minute ([`super::window`]). The first
-/// is a routine that the thread with the clock calls before it would do so itself, at the other two. (It has always been the first.)
-const STOOD_STILL: [usize; 3] = [0x23C_F683, 0x221_5C35, 0x221_5DA9];
+/// two are routines that the thread with the clock calls before it would do so itself, at the other two.
+const STOOD_STILL: [usize; 4] = [0x23C_F683, 0x29E_0880, 0x221_5C35, 0x221_5DA9];
 
 /// Where the engine stops the game itself (int3), and why, as far as that is known. The launcher says the same if it was at the start.
 const KNOWN_ENDS: [(usize, &str); 4] = [
@@ -94,11 +94,24 @@ pub(crate) fn card_is_gone() {
     CARD_IS_GONE.store(true, Release);
 }
 
+/// Whether it is so by then. (In players' reports the card was found to be gone a tenth of a second after the game's half minute was over, and they
+/// named the game's own way out for it.)
+fn comes_within(time: Duration, what: &AtomicBool) -> bool {
+    let began = std::time::Instant::now();
+    while !what.load(Acquire) {
+        if began.elapsed() >= time {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
 /// Before the crash at `at` is written down. The game ends itself after half a minute without a frame, which looks like a crash of its own. If it is the
 /// card that is gone, whoever is finding out why gets the time for that, writes it down and ends the game ([`lost`]).
 fn waits_for_the_card(at: usize) {
     const LONGEST: Duration = Duration::from_secs(60);
-    if STOOD_STILL.contains(&at.wrapping_sub(super::base())) && CARD_IS_GONE.load(Acquire) {
+    if STOOD_STILL.contains(&at.wrapping_sub(super::base())) && comes_within(Duration::from_secs(4), &CARD_IS_GONE) {
         std::thread::sleep(LONGEST);
         lost("nothing that was sent to the card comes back; the card's device is gone, and Windows did not say why within a minute");
     }
@@ -372,6 +385,17 @@ pub fn after_the_one_before() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_card_found_gone_a_little_late_still_counts() {
+        static GONE: AtomicBool = AtomicBool::new(false);
+        assert!(!comes_within(Duration::from_millis(50), &GONE));
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            GONE.store(true, Release);
+        });
+        assert!(comes_within(Duration::from_secs(10), &GONE));
+    }
 
     /// What crashed may never let go of a lock.
     #[test]

@@ -503,8 +503,8 @@ fn draw(v: &MenuView, output: (u32, u32)) -> (Canvas, Hits) {
 
     // The build in Clancy's red, and the cross that closes the menu, or leaves the page.
     let mut y = PAD_TOP;
-    let name = pen.wide(BRAND, "BrejalVI Beta v0.6");
-    pen.write(left, y + 10.0, BRAND, ACCENT, "BrejalVI Beta v0.6");
+    let name = pen.wide(BRAND, "BrejalVI Beta v0.7");
+    pen.write(left, y + 10.0, BRAND, ACCENT, "BrejalVI Beta v0.7");
     pen.write(left + name + 5.0, y + 10.0, SMALL, LABEL, &v.build);
     let close = (right - 16.0, y - 2.0, 18.0, 18.0);
     let (cx, cy) = (close.0 + 9.0, close.1 + 9.0);

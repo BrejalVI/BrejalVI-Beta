@@ -471,7 +471,7 @@ pub(super) fn paint(v: &HubView, [w, h]: [u32; 2]) -> Option<super::Pane> {
 /// The build, the title, all progress at the right, and the tabs.
 fn head(p: &mut Paint, v: &HubView) {
     let (left, right) = (LIST.0, CARD.1);
-    let name = p.write(left, 74.0, BRAND, ACCENT, Align::Left, "BrejalVI Beta v0.6");
+    let name = p.write(left, 74.0, BRAND, ACCENT, Align::Left, "BrejalVI Beta v0.7");
     p.write(left + name + 8.0, 74.0, ty(Face::Ui, 16.0, 400, 0.0, false), QUIET, Align::Left, env!("CARGO_PKG_VERSION"));
     let title = p.fit(TITLE, &v.title, LIST.1 - LIST.0);
     p.write(left - 2.0, 126.0, TITLE, WHITE, Align::Left, &title);

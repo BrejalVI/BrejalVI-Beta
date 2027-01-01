@@ -161,7 +161,7 @@ fn page(now: &Now, over: Spot) -> Page {
     page.more(SIZE_OF[1]);
     // (A window of its own, over whatever there is.)
     page.covers = 1.0;
-    page.words([MARGIN, 1.0], [ROOM / 2.0, 1.4], "BrejalVI Beta v0.6", How::of(ACCENT).em(0.8).bold());
+    page.words([MARGIN, 1.0], [ROOM / 2.0, 1.4], "BrejalVI Beta v0.7", How::of(ACCENT).em(0.8).bold());
     let mark = How::of(if over == Spot::Close { TEXT } else { QUIET }).em(1.4).at(Side::Middle);
     page.words(CLOSE[0], CLOSE[1], "\u{d7}", mark);
     page.words([MARGIN, 2.7], [ROOM, 2.4], i18n::text("waiting.title"), How::of(TEXT).em(1.6).bold());
@@ -218,7 +218,7 @@ pub(super) fn em(window: HWND) -> f32 {
 
 fn make() -> Option<HWND> {
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (class, name) = (wide("clancy-waiting"), wide("BrejalVI Beta v0.6"));
+    let (class, name) = (wide("clancy-waiting"), wide("BrejalVI Beta v0.7"));
     // SAFETY: plain creations, with texts that have an end; the window belongs to this thread.
     unsafe {
         let module = GetModuleHandleW(null());
@@ -265,13 +265,15 @@ fn show(window: HWND) {
 
 /// Paints a page into a layered window of this thread.
 pub(super) fn put(window: HWND, page: &Page, em: f32) {
-    let painted = paint(page, em);
-    let there = painted.and_then(|(size, texels)| {
-        let mut canvas = Canvas::new(size.map(|n| n as usize))?;
-        canvas.texels().copy_from_slice(&texels);
-        Ok((size, canvas))
-    });
-    let Ok((size, canvas)) = there else { return };
+    if let Ok((size, texels)) = paint(page, em) {
+        put_texels(window, size, &texels);
+    }
+}
+
+/// The same with what is painted already.
+pub(super) fn put_texels(window: HWND, size: [u32; 2], texels: &[u32]) {
+    let Ok(mut canvas) = Canvas::new(size.map(|n| n as usize)) else { return };
+    canvas.texels().copy_from_slice(texels);
     let size = SIZE { cx: size[0] as i32, cy: size[1] as i32 };
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
     // SAFETY: a window of this thread and a picture as large as is said.

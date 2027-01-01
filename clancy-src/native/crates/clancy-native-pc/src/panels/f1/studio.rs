@@ -922,7 +922,7 @@ fn entries(s: &State, page: PageId) -> Vec<(String, String)> {
             list
         }
         PageId::About => vec![
-            row("BrejalVI Beta v0.6", crate::panels::f1::base::gpu::build_name()),
+            row("BrejalVI Beta v0.7", crate::panels::f1::base::gpu::build_name()),
             row(tr("tools.project"), "github.com/ka1qux/clancy-larp"),
             row(tr("look.foot.back"), ""),
         ],
