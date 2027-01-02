@@ -224,7 +224,7 @@ namespace BrejalVILauncher
         private readonly string _launcherSrcDir;
         private readonly string _settingsFile;
 
-        private const string CurrentVersionTag = "v0.7-beta";
+        private const string CurrentVersionTag = "v0.7.1-beta";
         private const string RepoReleasesUrl = "https://github.com/BrejalVI/BrejalVI-Beta/releases/latest";
         private const string RepoLatestApiUrl = "https://api.github.com/repos/BrejalVI/BrejalVI-Beta/releases/latest";
         private const string DonateUrl = "https://tipa.ai/BrejalVI";
@@ -320,7 +320,7 @@ namespace BrejalVILauncher
             _launcherSrcDir = Path.Combine(_rootDir, "launcher-src");
             _settingsFile = Path.Combine(_rootDir, "launcher-settings.ini");
 
-            Text = "BrejalVI Beta 0.7";
+            Text = "BrejalVI Beta 0.7.1";
             ClientSize = new Size(860, 560);
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
@@ -521,7 +521,7 @@ namespace BrejalVILauncher
 
             var lblHeroTitle = new Label
             {
-                Text = "BETA 0.7  •  MOTOR NATIVO v3.1.18",
+                Text = "BETA 0.7.1  •  MOTOR NATIVO v3.1.18",
                 Font = new Font("Segoe UI", 10.5f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(255, 118, 178),
                 AutoSize = true,
@@ -1552,7 +1552,7 @@ namespace BrejalVILauncher
                     }
                     catch (Exception ex)
                     {
-                        MessageBox.Show("Erro ao adicionar " + Path.GetFileName(src) + ":\n" + ex.Message, "BrejalVI Beta 0.7", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        MessageBox.Show("Erro ao adicionar " + Path.GetFileName(src) + ":\n" + ex.Message, "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     }
                 }
                 RefreshModsList();
@@ -1576,7 +1576,7 @@ namespace BrejalVILauncher
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Não foi possível alternar o mod:\n" + ex.Message, "BrejalVI Beta 0.7", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("Não foi possível alternar o mod:\n" + ex.Message, "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
@@ -1585,7 +1585,7 @@ namespace BrejalVILauncher
             if (_lvMods.SelectedItems.Count == 0) return;
             string path = _lvMods.SelectedItems[0].Tag as string;
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
-            if (MessageBox.Show("Remover o mod:\n" + Path.GetFileName(path) + "?", "BrejalVI Beta 0.7", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            if (MessageBox.Show("Remover o mod:\n" + Path.GetFileName(path) + "?", "BrejalVI Beta 0.7.1", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             try
             {
                 File.Delete(path);
@@ -1593,7 +1593,7 @@ namespace BrejalVILauncher
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Erro ao remover mod:\n" + ex.Message, "BrejalVI Beta 0.7", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("Erro ao remover mod:\n" + ex.Message, "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
@@ -1977,7 +1977,7 @@ namespace BrejalVILauncher
         private static void OpenUrl(string url)
         {
             try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
-            catch (Exception ex) { MessageBox.Show("Erro ao abrir link:\n" + ex.Message, "BrejalVI Beta 0.7", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+            catch (Exception ex) { MessageBox.Show("Erro ao abrir link:\n" + ex.Message, "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         }
 
         private void BuildToolsPage()
@@ -2075,12 +2075,12 @@ namespace BrejalVILauncher
             {
                 MessageBox.Show(
                     string.Format("Listas enxugadas com sucesso!\n{0} arquivo(s) limpo(s) ({1:N0} entradas removidas).\nBackup salvo como .bak.\n\nOs shaders e o cache dstorage permanecem intactos!", trimmed, linesCleared),
-                    "BrejalVI Beta 0.7", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 _lblFooter.Text = string.Format("Pipelines enxugados ({0:N0} entradas liberadas)!", linesCleared);
             }
             else
             {
-                MessageBox.Show("As listas de pipelines já estão limpas!", "BrejalVI Beta 0.7", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("As listas de pipelines já estão limpas!", "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
         }
 
@@ -2470,7 +2470,7 @@ namespace BrejalVILauncher
             var gameDir = _txtGameDir.Text.Trim();
             if (string.IsNullOrEmpty(gameDir) || !File.Exists(Path.Combine(gameDir, "game_scarlett_master.exe")))
             {
-                MessageBox.Show("Selecione a pasta do jogo (onde está game_scarlett_master.exe) usando o botão 'Procurar'.", "BrejalVI Beta 0.7", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("Selecione a pasta do jogo (onde está game_scarlett_master.exe) usando o botão 'Procurar'.", "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             SaveSettings();
@@ -2572,6 +2572,37 @@ namespace BrejalVILauncher
                 MessageBox.Show("Caminho não encontrado:\n" + path, "BrejalVI Beta", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
+        private static string FormatSetupRefusal(string fullOut, int code)
+        {
+            if (string.IsNullOrWhiteSpace(fullOut))
+                return "O preparador encerrou sem mensagem (código " + code + "). Verifique se o antivírus não bloqueou clancy-native.exe.";
+
+            foreach (var rawLine in fullOut.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (rawLine.StartsWith("refused\t", StringComparison.OrdinalIgnoreCase))
+                {
+                    var parts = rawLine.Split('\t');
+                    string kind = parts.Length > 1 ? parts[1].Trim().ToLowerInvariant() : "other";
+                    string why = parts.Length > 2 ? parts[2].Trim() : rawLine;
+                    switch (kind)
+                    {
+                        case "files":
+                            return "Arquivo obrigatório faltando:\n" + why + "\n\nDica: extraia o pacote v0.7.1 completo mantendo a pasta bin\\D3D12\\ intacta.";
+                        case "space":
+                            return "Espaço em disco insuficiente (precisa de pelo menos 3 GB livres no disco do BrejalVI):\n" + why;
+                        case "game":
+                            return "Versão ou arquivo game_scarlett_master.exe incompatível:\n" + why;
+                        case "card":
+                            return "Placa de vídeo ou driver recusado pelo DirectX 12:\n" + why + "\n\nAtualize o driver da GPU (AMD/NVIDIA/Intel) e tente novamente.";
+                        default:
+                            return why;
+                    }
+                }
+            }
+            string trimmed = fullOut.Length > 500 ? fullOut.Substring(fullOut.Length - 500) : fullOut;
+            return trimmed;
+        }
+
         private void LaunchNativeEngine(string gameDir, bool prepareOnly)
         {
             string nativeDir = Path.Combine(_rootDir, @"bin\native");
@@ -2613,59 +2644,193 @@ namespace BrejalVILauncher
             {
                 if (!File.Exists(makerExe))
                 {
-                    MessageBox.Show("bin\\native\\clancy-native.exe não encontrado.", "BrejalVI Beta 0.7", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show("bin\\native\\clancy-native.exe não encontrado.\n\nBaixe o pacote Full ou Update novamente em Releases.", "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return;
                 }
                 string gameExeSrc = Path.Combine(gameDir, "game_scarlett_master.exe");
+                if (!File.Exists(gameExeSrc))
+                {
+                    MessageBox.Show("game_scarlett_master.exe não encontrado em:\n" + gameDir + "\n\nUse o botão 'Procurar' na aba Início e selecione a pasta correta do jogo.", "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                if (Process.GetProcessesByName("clancy-game").Length > 0)
+                {
+                    MessageBox.Show("O jogo (clancy-game.exe) ainda está aberto em segundo plano.\n\nFeche o jogo antes de atualizar o Motor Nativo.", "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+
+                // Auto-heal bin\D3D12\D3D12Core.dll (fixes exit code 3 when updating from v0.1-v0.3 or extracting update.zip cleanly)
+                string targetD3d = Path.Combine(_rootDir, @"bin\D3D12\D3D12Core.dll");
+                if (!File.Exists(targetD3d))
+                {
+                    string[] d3dCandidates = new[]
+                    {
+                        Path.Combine(_rootDir, @"D3D12\D3D12Core.dll"),
+                        Path.Combine(nativeDir, @"D3D12\D3D12Core.dll"),
+                        Path.Combine(gameDir, @"clancy\bin\D3D12\D3D12Core.dll")
+                    };
+                    foreach (var cand in d3dCandidates)
+                    {
+                        if (File.Exists(cand))
+                        {
+                            try
+                            {
+                                string candDir = Path.GetDirectoryName(cand);
+                                string destDir = Path.Combine(_rootDir, @"bin\D3D12");
+                                Directory.CreateDirectory(destDir);
+                                foreach (var f in Directory.GetFiles(candDir))
+                                    File.Copy(f, Path.Combine(destDir, Path.GetFileName(f)), true);
+                                break;
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                if (!File.Exists(targetD3d) && !File.Exists(Path.Combine(nativeDir, @"D3D12\D3D12Core.dll")))
+                {
+                    MessageBox.Show(
+                        "Arquivo obrigatório ausente: bin\\D3D12\\D3D12Core.dll\n\n" +
+                        "Sem ele o Motor Nativo encerra com código 3.\n" +
+                        "Extraia o pacote BrejalVI-Beta-v0.7.1-full.zip (ou v0.7.1-update.zip) mantendo todas as pastas intactas.",
+                        "BrejalVI Beta 0.7.1",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error);
+                    return;
+                }
+
+                // Clean stale prepare-stop flag so setup does not abort immediately
+                try
+                {
+                    string stopFlag = Path.Combine(nativeDir, "prepare-stop");
+                    if (File.Exists(stopFlag)) File.Delete(stopFlag);
+                }
+                catch { }
+
                 string nativeCmd = needsSetup
                     ? string.Format("setup \"{0}\" \"{1}\" \"{2}\" \"{2}\"", gameExeSrc, nativeDir, engineVer)
-                    : string.Format("compile \"{0}\"", nativeDir);
+                    : string.Format("compile \"{0}\" alone", nativeDir);
                 if (needsSetup)
                 {
                     string msg = !File.Exists(gameExe)
-                        ? "Primeira vez no Motor Nativo!\n\nO BrejalVI vai montar os arquivos do jogo em bin\\native\\ (10–15 min uma única vez). Aguarde a janela concluir."
-                        : string.Format("Atualização do Motor Nativo para v{0}!\n\nO BrejalVI vai atualizar os arquivos do motor em bin\\native\\ (reaproveitando o que não mudou). Aguarde a janela concluir.", engineVer);
-                    MessageBox.Show(msg, "BrejalVI Beta 0.7", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        ? "Primeira vez no Motor Nativo!\n\nO BrejalVI vai montar os arquivos do jogo em bin\\native\\ (5–15 min uma única vez). Acompanhe o progresso no rodapé."
+                        : string.Format("Atualização do Motor Nativo para v{0}!\n\nO BrejalVI vai atualizar os arquivos do motor em bin\\native\\ (reaproveitando o que não mudou). Acompanhe o progresso no rodapé.", engineVer);
+                    MessageBox.Show(msg, "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 }
+                string setupLogPath = Path.Combine(logsDir, needsSetup ? "native-setup.log" : "native-compile.log");
                 var prepPsi = new ProcessStartInfo(makerExe, nativeCmd)
                 {
                     WorkingDirectory = nativeDir,
-                    UseShellExecute = false
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
                 };
                 prepPsi.EnvironmentVariables["CLANCY_HOME"] = _rootDir;
                 prepPsi.EnvironmentVariables["CLANCY_GAME_DIR"] = gameDir;
                 prepPsi.EnvironmentVariables["CLANCY_DATA_DIR"] = dataDir;
                 prepPsi.EnvironmentVariables["CLANCY_CACHE_DIR"] = cacheDir;
-                try
+                prepPsi.EnvironmentVariables["CLANCY_LOG_FILE"] = Path.Combine(logsDir, "native-compile.log");
+
+                _lblFooter.Text = needsSetup
+                    ? string.Format("Preparando Motor Nativo v{0}... aguarde (0%)", engineVer)
+                    : "Preparando pipelines do Motor Nativo... aguarde";
+
+                string progFile = Path.Combine(nativeDir, "prepare-progress.txt");
+                var progTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+                progTimer.Tick += (ts, te) =>
                 {
-                    var prepProc = Process.Start(prepPsi);
-                    _lblFooter.Text = needsSetup
-                        ? string.Format("Preparando Motor Nativo v{0}...", engineVer)
-                        : "Preparando pipelines do Motor Nativo...";
-                    if (prepProc != null)
+                    try
                     {
-                        prepProc.EnableRaisingEvents = true;
-                        prepProc.Exited += (s, e) =>
+                        if (!File.Exists(progFile)) return;
+                        long made = 0, total = 0;
+                        string phase = "";
+                        foreach (var pl in File.ReadAllLines(progFile))
                         {
-                            try
-                            {
-                                int code = prepProc.ExitCode;
-                                BeginInvoke((Action)(() =>
-                                {
-                                    RefreshExeStatus();
-                                    _lblFooter.Text = code == 0
-                                        ? "Motor Nativo pronto! Clique em JOGAR."
-                                        : string.Format("Preparo encerrado (código {0}).", code);
-                                }));
-                            }
-                            catch { }
-                        };
+                            var parts = pl.Split('\t');
+                            if (parts.Length < 2) continue;
+                            if (parts[0] == "made") long.TryParse(parts[1], out made);
+                            else if (parts[0] == "total") long.TryParse(parts[1], out total);
+                            else if (parts[0] == "phase") phase = parts[1];
+                        }
+                        if (total > 0)
+                        {
+                            int pct = (int)Math.Min(100, (made * 100) / total);
+                            _lblFooter.Text = string.Format("Preparando Motor Nativo v{0} ({1}): {2}%  ({3:N0} / {4:N0})", engineVer, phase, pct, made, total);
+                        }
+                        else if (!string.IsNullOrEmpty(phase))
+                        {
+                            _lblFooter.Text = string.Format("Preparando Motor Nativo v{0} ({1})...", engineVer, phase);
+                        }
                     }
-                }
-                catch (Exception ex)
+                    catch { }
+                };
+                progTimer.Start();
+
+                ThreadPool.QueueUserWorkItem(_ =>
                 {
-                    MessageBox.Show("Erro ao preparar Motor Nativo:\n" + ex.Message, "BrejalVI Beta 0.7", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                }
+                    int code = -1;
+                    var outBuf = new StringBuilder();
+                    var errBuf = new StringBuilder();
+                    string launchErr = null;
+                    try
+                    {
+                        using (var prepProc = Process.Start(prepPsi))
+                        {
+                            if (prepProc != null)
+                            {
+                                prepProc.OutputDataReceived += (s, e) => { if (e.Data != null) lock (outBuf) outBuf.AppendLine(e.Data); };
+                                prepProc.ErrorDataReceived += (s, e) => { if (e.Data != null) lock (errBuf) errBuf.AppendLine(e.Data); };
+                                prepProc.BeginOutputReadLine();
+                                prepProc.BeginErrorReadLine();
+                                prepProc.WaitForExit();
+                                code = prepProc.ExitCode;
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        launchErr = ex.Message;
+                    }
+
+                    string fullOut = (outBuf.ToString() + "\n" + errBuf.ToString()).Trim();
+                    try
+                    {
+                        File.WriteAllText(setupLogPath,
+                            string.Format("cmd: {0} {1}\nexit: {2}\n---\n{3}\n", makerExe, nativeCmd, code, fullOut),
+                            new UTF8Encoding(false));
+                    }
+                    catch { }
+
+                    try
+                    {
+                        BeginInvoke((Action)(() =>
+                        {
+                            try { progTimer.Stop(); progTimer.Dispose(); } catch { }
+                            RefreshExeStatus();
+                            if (launchErr != null)
+                            {
+                                _lblFooter.Text = "Erro ao iniciar preparo do Motor Nativo.";
+                                MessageBox.Show("Erro ao iniciar preparo do Motor Nativo:\n" + launchErr, "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            }
+                            else if (code == 0)
+                            {
+                                _lblFooter.Text = string.Format("Motor Nativo v{0} pronto! Clique em JOGAR.", engineVer);
+                                MessageBox.Show(string.Format("Motor Nativo v{0} atualizado e pronto!\n\nAgora clique em '▶ JOGAR'.", engineVer), "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                            }
+                            else
+                            {
+                                string detail = FormatSetupRefusal(fullOut, code);
+                                _lblFooter.Text = string.Format("Preparo encerrado (código {0}) — veja o aviso.", code);
+                                MessageBox.Show(
+                                    string.Format("O preparo do Motor Nativo falhou (código {0}).\n\nMotivo:\n{1}\n\nLog salvo em:\n{2}", code, detail, setupLogPath),
+                                    "BrejalVI Beta 0.7.1",
+                                    MessageBoxButtons.OK,
+                                    MessageBoxIcon.Error);
+                            }
+                        }));
+                    }
+                    catch { }
+                });
                 return;
             }
 
@@ -2828,7 +2993,7 @@ namespace BrejalVILauncher
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Erro ao iniciar Motor Nativo:\n" + ex.Message, "BrejalVI Beta 0.7", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("Erro ao iniciar Motor Nativo:\n" + ex.Message, "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 

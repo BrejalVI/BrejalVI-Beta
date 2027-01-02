@@ -1,6 +1,6 @@
-# BrejalVI Beta 0.7
+# BrejalVI Beta 0.7.1
 
-**BrejalVI Beta 0.7** é um fork experimental de camada de compatibilidade para **Windows / D3D12** baseado em **`ka1qux/clancy-larp v3.1.18` (`Motor Nativo` e `Modo Normal`)** (`11a2ac68`, licença **GPL-3.0-or-later**), otimizado especialmente para **GPUs AMD de 8 GB VRAM e PCs com 16 GB RAM**, com foco em **alta fluidez (`64–72 FPS` com `Intel XeSS FG 2x + XeLL`)**, **resolução interna `0.72x` (`1384×776`) em `FSR 4.1.2 INT8`**, **nitidez reforçada (`Clarity` + `LOD Bias Auto suave`)** e **0 crashes em sessões longas**.
+**BrejalVI Beta 0.7.1** é um fork experimental de camada de compatibilidade para **Windows / D3D12** baseado em **`ka1qux/clancy-larp v3.1.18` (`Motor Nativo` e `Modo Normal`)** (`11a2ac68`, licença **GPL-3.0-or-later**), otimizado especialmente para **GPUs AMD de 8 GB VRAM e PCs com 16 GB RAM**, com foco em **alta fluidez (`64–72 FPS` com `Intel XeSS FG 2x + XeLL`)**, **resolução interna `0.72x` (`1384×776`) em `FSR 4.1.2 INT8`**, **nitidez reforçada (`Clarity` + `LOD Bias Auto suave`)** e **0 crashes em sessões longas**.
 
 > **Aviso legal:** este repositório e suas *Releases* **não contêm** arquivos do jogo (`game_scarlett_master.exe`, `clancy-game.exe`, `render.pack`), saves, caches de shader nem DLLs proprietárias de terceiros. Cada usuário gera os arquivos nativos localmente a partir da sua própria cópia legal do jogo.
 
@@ -8,13 +8,13 @@
 
 ## Como baixar (Update ou Full)
 
-Acesse [**Releases → `v0.7-beta`**](https://github.com/BrejalVI/BrejalVI-Beta/releases/latest):
+Acesse [**Releases → `v0.7.1-beta`**](https://github.com/BrejalVI/BrejalVI-Beta/releases/latest):
 
-- **Já tem a `v0.6-beta` (ou anterior)?**
-  Baixe **`BrejalVI-Beta-v0.7-update.zip`**, extraia dentro da sua pasta antiga e clique em **Substituir os arquivos no destino**. *(Preserva seus saves em `data\` / `run-data\`, seu `launcher-settings.ini` e suas DLLs em `bin\`!)*
+- **Já tem a `v0.7-beta`, `v0.6-beta` ou anterior?**
+  Baixe **`BrejalVI-Beta-v0.7.1-update.zip`**, extraia dentro da sua pasta antiga e clique em **Substituir os arquivos no destino**. *(Inclui `bin\D3D12\` para evitar erro código 3 em upgrades antigos e preserva seus saves em `data\` / `run-data\`, seu `launcher-settings.ini` e suas DLLs de FSR/XeSS/DLSS!)*
   - *Dica ao atualizar:* abra o launcher, vá em **Gráficos** e clique em **`8 GB Campeão`** para aplicar o novo perfil **`v0.7`** (`FSR 4 0.72x INT8` + `XeSS FG 2x` + `Clarity 0.2` + `Reflexos Medium`). Na 1ª execução na `v3.1.18`, o preparo nativo atualiza os novos shaders leves da RX 7000 automaticamente.
 - **Primeira instalação?**
-  Baixe **`BrejalVI-Beta-v0.7-full.zip`**, extraia em uma pasta simples e abra **`BrejalVI-Launcher.exe`**.
+  Baixe **`BrejalVI-Beta-v0.7.1-full.zip`**, extraia em uma pasta simples e abra **`BrejalVI-Launcher.exe`**.
 
 ---
 
@@ -45,7 +45,10 @@ Salto de **7 versões upstream** com foco direto em **AMD RX 6000/7000 (8 GB) e 
 | **Sessão longa `1h29m` (`v3.1.17`)** | `0.72x` (`1384×776`) | **`70,8` média (`p50 = 72`, máx `100`)** | `21,5 ms` | `6.460 MiB` | `0` crashes (`206.734` frames) |
 | **Perfil final `v3.1.18` (+ `Clarity 0.2` + `Reflexos Med`)** | `0.72x` (`1384×776`) | **`64,4` média (`p50 = 66`, máx `72`)** | **`25,9 ms`** (`máx 29,0`) | **`5.997 MiB`** (`568/569 MiB` texturas) | `0` crashes / `0` panics |
 
-### 5. `BrejalVI-Launcher.exe` Beta 0.7
+### 5. `BrejalVI-Launcher.exe` Beta 0.7.1 (inclui correção do erro código `3` no update!)
+- **Correção definitiva do erro código `3` ao atualizar o Motor Nativo:**
+  - `bin\D3D12\D3D12Core.dll` agora acompanha **tanto o `full.zip` quanto o `update.zip`** e o launcher também copia automaticamente de pastas antigas (`D3D12\`, `bin\native\D3D12\`, `<jogo>\clancy\bin\D3D12\`).
+  - Limpa automaticamente `prepare-stop` órfão, passa `compile ... alone` + `CLANCY_LOG_FILE`, exibe o **progresso em `%` ao vivo** no rodapé, grava `logs\native-setup.log` e mostra uma janela clara em português com o motivo exato se houver qualquer impedimento (`< 3 GB` livres em disco, pasta errada, jogo aberto em segundo plano, etc.).
 - Atualizado para **`Motor Nativo v3.1.18`** (e `brejalvi.exe` Modo Normal também compilado na `v3.1.18`).
 - Nova opção **`FSR 4 — Quality+ (0.72x / 1376×784)`** na aba **Gráficos** e novo perfil **`8 GB Campeão`** embutido.
 - **`Modo Boost` ampliado:** agora encerra e reabre automaticamente também o **`Seelen UI`** (`seelen-ui.exe` + processos filhos `msedgewebview2`, liberando até **`~980 MB`** de VRAM!), além de navegadores, Discord, Spotify, Epic, OBS, Steam (`-shutdown`) e janela do Adrenalin.
@@ -66,7 +69,7 @@ Salto de **7 versões upstream** com foco direto em **AMD RX 6000/7000 (8 GB) e 
 
 ## Passo a passo para instalar e jogar (Full)
 
-1. Baixe **`BrejalVI-Beta-v0.7-full.zip`** em [**Releases**](https://github.com/BrejalVI/BrejalVI-Beta/releases/latest) e extraia (ex.: `C:\Jogos\BrejalVI-Beta-0.7`).
+1. Baixe **`BrejalVI-Beta-v0.7.1-full.zip`** em [**Releases**](https://github.com/BrejalVI/BrejalVI-Beta/releases/latest) e extraia (ex.: `C:\Jogos\BrejalVI-Beta-0.7.1`).
 2. Abra **`BrejalVI-Launcher.exe`**.
 3. Clique em **Procurar** e aponte para a pasta que contém **`game_scarlett_master.exe`**.
 4. Na aba **Update**, clique em **`Baixar FSR / XeSS / DLSS`** *(1 clique — download oficial verificado com SHA-256)*.
