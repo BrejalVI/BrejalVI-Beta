@@ -320,7 +320,7 @@ namespace BrejalVILauncher
             _launcherSrcDir = Path.Combine(_rootDir, "launcher-src");
             _settingsFile = Path.Combine(_rootDir, "launcher-settings.ini");
 
-            Text = "BrejalVI Beta 0.7.1";
+            Text = "BrejalVI Beta 0.7.2";
             ClientSize = new Size(860, 560);
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
@@ -521,7 +521,7 @@ namespace BrejalVILauncher
 
             var lblHeroTitle = new Label
             {
-                Text = "BETA 0.7.1  •  MOTOR NATIVO v3.1.18",
+                Text = "BETA 0.7.2  •  MOTOR NATIVO v3.1.18",
                 Font = new Font("Segoe UI", 10.5f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(255, 118, 178),
                 AutoSize = true,
@@ -1248,14 +1248,14 @@ namespace BrejalVILauncher
             _pageMods = new Panel { Location = new Point(24, 76), Size = new Size(812, 448), BackColor = Color.Transparent, Visible = false };
 
             var header = new RoundedPanel { Location = new Point(0, 0), Size = new Size(812, 74), Radius = 14, FillColor = CardBg, BorderColor = CardBorder };
-            header.Controls.Add(CreateSectionTitle("MODS NATIVOS (.ASI / .DLL)", 20, 14));
+            header.Controls.Add(CreateSectionTitle("MODS NATIVOS (.ASI / .DLL / .ZIP)", 20, 14));
             _lblModsInfo = new Label
             {
-                Text = "Carrega mods automaticamente da pasta oficial do brejalvi.exe (desativar renomeia para .off).",
+                Text = "Carrega mods (.asi / .dll / .zip completo) da pasta unificada mods\\ — funciona no Motor Nativo e Normal.",
                 Font = new Font("Segoe UI", 8.2f),
                 ForeColor = TextMuted,
                 Location = new Point(20, 38),
-                Size = new Size(510, 22),
+                Size = new Size(515, 22),
                 BackColor = Color.Transparent
             };
             header.Controls.Add(_lblModsInfo);
@@ -1290,6 +1290,7 @@ namespace BrejalVILauncher
             _lvMods.Columns.Add("Arquivo do Mod", 330);
             _lvMods.Columns.Add("Tamanho", 94);
             _lvMods.Columns.Add("Pasta", 242);
+            _lvMods.DoubleClick += (s, e) => ToggleSelectedMod();
             listCard.Controls.Add(_lvMods);
             _pageMods.Controls.Add(listCard);
 
@@ -1432,35 +1433,69 @@ namespace BrejalVILauncher
 
         private string GetPrimaryModsDir()
         {
-            var exe = GetActiveExePath();
-            var exeDir = Path.GetDirectoryName(exe);
-            if (!string.IsNullOrEmpty(exeDir)) return Path.Combine(exeDir, "mods");
             return Path.Combine(_rootDir, "mods");
         }
 
         private List<string> GetAllModDirs()
         {
             var dirs = new List<string>();
+            Action<string> addUnique = d =>
+            {
+                if (string.IsNullOrEmpty(d)) return;
+                string full;
+                try { full = Path.GetFullPath(d); } catch { full = d; }
+                if (!dirs.Contains(full, StringComparer.OrdinalIgnoreCase)) dirs.Add(full);
+            };
+
+            // Ordem exata lida pelo Motor Nativo (clancy-game.exe) e Motor Normal (brejalvi.exe)
+            addUnique(Path.Combine(_rootDir, "mods"));
+            addUnique(Path.Combine(_rootDir, @"bin\mods"));
+            addUnique(Path.Combine(_rootDir, @"bin\native\mods"));
+
+            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrEmpty(localApp))
+                addUnique(Path.Combine(localApp, @"clancy\mods"));
+
             var exe = GetActiveExePath();
             var exeDir = Path.GetDirectoryName(exe);
             if (!string.IsNullOrEmpty(exeDir))
-            {
-                var parent = Directory.GetParent(exeDir);
-                if (parent != null)
-                {
-                    string rootMods = Path.Combine(parent.FullName, "mods");
-                    if (!dirs.Contains(rootMods, StringComparer.OrdinalIgnoreCase)) dirs.Add(rootMods);
-                }
-                string binMods = Path.Combine(exeDir, "mods");
-                if (!dirs.Contains(binMods, StringComparer.OrdinalIgnoreCase)) dirs.Add(binMods);
-            }
-            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            if (!string.IsNullOrEmpty(localApp))
-            {
-                string appMods = Path.Combine(localApp, @"clancy\mods");
-                if (!dirs.Contains(appMods, StringComparer.OrdinalIgnoreCase)) dirs.Add(appMods);
-            }
+                addUnique(Path.Combine(exeDir, "mods"));
+
             return dirs;
+        }
+
+        private string FormatModDirLabel(string dir)
+        {
+            string norm;
+            try { norm = Path.GetFullPath(dir); } catch { norm = dir; }
+            if (string.Equals(norm, Path.GetFullPath(Path.Combine(_rootDir, "mods")), StringComparison.OrdinalIgnoreCase))
+                return @"mods\";
+            if (string.Equals(norm, Path.GetFullPath(Path.Combine(_rootDir, @"bin\mods")), StringComparison.OrdinalIgnoreCase))
+                return @"bin\mods\";
+            if (string.Equals(norm, Path.GetFullPath(Path.Combine(_rootDir, @"bin\native\mods")), StringComparison.OrdinalIgnoreCase))
+                return @"bin\native\mods\";
+            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrEmpty(localApp) &&
+                string.Equals(norm, Path.GetFullPath(Path.Combine(localApp, @"clancy\mods")), StringComparison.OrdinalIgnoreCase))
+                return @"AppData\clancy\mods\";
+            return dir;
+        }
+
+        private void AddModListEntry(string file, string displayName, string displayDir, bool active, ref int countOn, ref int countOff)
+        {
+            long bytes = new FileInfo(file).Length;
+            string sz = bytes >= 1048576
+                ? string.Format("{0:0.0} MB", bytes / 1048576.0)
+                : string.Format("{0:0} KB", Math.Max(1, bytes / 1024.0));
+
+            var item = new ListViewItem(active ? "● Ativo" : "○ Desativado");
+            item.SubItems.Add(displayName);
+            item.SubItems.Add(sz);
+            item.SubItems.Add(displayDir);
+            item.Tag = file;
+            item.ForeColor = active ? PlayGreen1 : TextMuted;
+            _lvMods.Items.Add(item);
+            if (active) countOn++; else countOff++;
         }
 
         private void RefreshModsList()
@@ -1473,6 +1508,8 @@ namespace BrejalVILauncher
             foreach (var dir in GetAllModDirs())
             {
                 if (!Directory.Exists(dir)) continue;
+                string displayDir = FormatModDirLabel(dir);
+
                 foreach (var file in Directory.GetFiles(dir).OrderBy(p => Path.GetFileName(p)))
                 {
                     string fname = Path.GetFileName(file);
@@ -1486,44 +1523,212 @@ namespace BrejalVILauncher
                     string lower = baseName.ToLowerInvariant();
                     if (!lower.EndsWith(".asi") && !lower.EndsWith(".dll")) continue;
 
-                    long bytes = new FileInfo(file).Length;
-                    string sz = bytes >= 1048576 ? string.Format("{0:0.0} MB", bytes / 1048576.0) : string.Format("{0:0} KB", Math.Max(1, bytes / 1024.0));
+                    AddModListEntry(file, baseName, displayDir, active, ref countOn, ref countOff);
+                }
 
-                    string displayDir = string.Equals(dir, GetPrimaryModsDir(), StringComparison.OrdinalIgnoreCase)
-                        ? @"BrejalVI\mods"
-                        : @"BrejalVI (Local)\mods";
-                    var item = new ListViewItem(active ? "● Ativo" : "○ Desativado");
-                    item.SubItems.Add(baseName);
-                    item.SubItems.Add(sz);
-                    item.SubItems.Add(displayDir);
-                    item.Tag = file;
-                    item.ForeColor = active ? PlayGreen1 : TextMuted;
-                    _lvMods.Items.Add(item);
-                    if (active) countOn++; else countOff++;
+                // Também lista o host de scripts VISE (mods\vise\vise_core.dll)
+                string viseDir = Path.Combine(dir, "vise");
+                if (Directory.Exists(viseDir))
+                {
+                    string viseOn = Path.Combine(viseDir, "vise_core.dll");
+                    string viseOff = Path.Combine(viseDir, "vise_core.dll.off");
+                    if (File.Exists(viseOn))
+                        AddModListEntry(viseOn, @"vise\vise_core.dll", displayDir, true, ref countOn, ref countOff);
+                    else if (File.Exists(viseOff))
+                        AddModListEntry(viseOff, @"vise\vise_core.dll", displayDir, false, ref countOn, ref countOff);
                 }
             }
 
             _lvMods.EndUpdate();
             if (_lblModsInfo != null)
             {
-                _lblModsInfo.Text = string.Format("{0} ativo(s), {1} desativado(s)  •  Pasta principal: BrejalVI\\mods",
+                _lblModsInfo.Text = string.Format("{0} ativo(s), {1} desativado(s)  •  Pasta principal: mods\\ (Nativo e Normal)",
                     countOn, countOff);
             }
+        }
+
+        private static bool IsTopModBinary(string relNormalized)
+        {
+            if (string.IsNullOrEmpty(relNormalized)) return false;
+            string lower = relNormalized.ToLowerInvariant();
+            if (lower == "vise/vise_core.dll") return true;
+            if (lower.IndexOf('/') >= 0) return false;
+            return lower.EndsWith(".asi") || lower.EndsWith(".dll");
+        }
+
+        private static string DetectZipModPrefix(List<KeyValuePair<ZipArchiveEntry, string>> entries, out bool restrictToPrefix)
+        {
+            restrictToPrefix = false;
+            if (entries.Count == 0) return "";
+
+            // 1) Detecta se o ZIP possui pasta "mods/" (ex: mods/Kerosene.asi ou Release/mods/Kerosene.asi)
+            var modsPrefixes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in entries)
+            {
+                string rel = kv.Value;
+                string lower = rel.ToLowerInvariant();
+                string candidatePrefix = null;
+                string tail = null;
+
+                if (lower.StartsWith("mods/"))
+                {
+                    candidatePrefix = rel.Substring(0, 5);
+                    tail = rel.Substring(5);
+                }
+                else
+                {
+                    int idx = lower.IndexOf("/mods/");
+                    if (idx >= 0)
+                    {
+                        candidatePrefix = rel.Substring(0, idx + 6);
+                        tail = rel.Substring(idx + 6);
+                    }
+                }
+
+                if (candidatePrefix != null && IsTopModBinary(tail))
+                    modsPrefixes.Add(candidatePrefix);
+            }
+
+            if (modsPrefixes.Count == 1)
+            {
+                restrictToPrefix = true;
+                return modsPrefixes.First();
+            }
+
+            // 2) Detecta pasta wrapper única (ex: MeuMod-v1.0/MeuMod.asi + MeuMod-v1.0/MeuMod.ini)
+            //    sem achatar subpastas estruturais como "vise/"
+            string singleTop = null;
+            bool allUnderOneFolder = true;
+            foreach (var kv in entries)
+            {
+                int slash = kv.Value.IndexOf('/');
+                if (slash <= 0)
+                {
+                    allUnderOneFolder = false;
+                    break;
+                }
+                string top = kv.Value.Substring(0, slash + 1);
+                if (singleTop == null) singleTop = top;
+                else if (!string.Equals(singleTop, top, StringComparison.OrdinalIgnoreCase))
+                {
+                    allUnderOneFolder = false;
+                    break;
+                }
+            }
+
+            if (allUnderOneFolder && !string.IsNullOrEmpty(singleTop))
+            {
+                string folderName = singleTop.TrimEnd('/').ToLowerInvariant();
+                if (folderName != "vise" && folderName != "plugins" && folderName != "scripts" &&
+                    folderName != "themes" && folderName != "locales")
+                {
+                    bool hasTopModInside = entries.Any(kv => IsTopModBinary(kv.Value.Substring(singleTop.Length)));
+                    if (hasTopModInside)
+                    {
+                        restrictToPrefix = true;
+                        return singleTop;
+                    }
+                }
+            }
+
+            return "";
+        }
+
+        private bool ExtractModZip(string zipPath, string targetDir, out int modFiles, out int extraFiles)
+        {
+            modFiles = 0;
+            extraFiles = 0;
+
+            string fullTargetRoot = Path.GetFullPath(targetDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+
+            using (var zip = ZipFile.OpenRead(zipPath))
+            {
+                var fileEntries = new List<KeyValuePair<ZipArchiveEntry, string>>();
+                foreach (var entry in zip.Entries)
+                {
+                    if (string.IsNullOrEmpty(entry.Name)) continue;
+                    string rel = entry.FullName.Replace('\\', '/').TrimStart('/');
+                    if (string.IsNullOrEmpty(rel) || rel.EndsWith("/")) continue;
+                    if (rel.StartsWith("__MACOSX/", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (string.Equals(entry.Name, ".DS_Store", StringComparison.OrdinalIgnoreCase)) continue;
+                    fileEntries.Add(new KeyValuePair<ZipArchiveEntry, string>(entry, rel));
+                }
+
+                if (fileEntries.Count == 0) return false;
+
+                bool restrictToPrefix;
+                string stripPrefix = DetectZipModPrefix(fileEntries, out restrictToPrefix);
+
+                var selected = new List<KeyValuePair<ZipArchiveEntry, string>>();
+                foreach (var kv in fileEntries)
+                {
+                    string rel = kv.Value;
+                    if (restrictToPrefix)
+                    {
+                        if (!rel.StartsWith(stripPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                        rel = rel.Substring(stripPrefix.Length);
+                    }
+                    if (string.IsNullOrEmpty(rel)) continue;
+                    selected.Add(new KeyValuePair<ZipArchiveEntry, string>(kv.Key, rel));
+                }
+
+                if (selected.Count == 0) return false;
+
+                bool hasAnyBinary = selected.Any(kv =>
+                {
+                    string l = kv.Value.ToLowerInvariant();
+                    return l.EndsWith(".asi") || l.EndsWith(".dll");
+                });
+
+                if (!hasAnyBinary)
+                {
+                    var res = MessageBox.Show(
+                        "O arquivo \"" + Path.GetFileName(zipPath) + "\" não contém arquivos .asi ou .dll.\n\n" +
+                        "Deseja extrair os " + selected.Count + " arquivo(s) mesmo assim para mods\\?",
+                        "BrejalVI Beta 0.7.2",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Question);
+                    if (res != DialogResult.Yes) return false;
+                }
+
+                foreach (var kv in selected)
+                {
+                    string relPath = kv.Value.Replace('/', Path.DirectorySeparatorChar);
+                    string fullDst = Path.GetFullPath(Path.Combine(targetDir, relPath));
+                    if (!fullDst.StartsWith(fullTargetRoot, StringComparison.OrdinalIgnoreCase))
+                        continue; // Proteção contra Zip Slip
+
+                    string parentDir = Path.GetDirectoryName(fullDst);
+                    if (!string.IsNullOrEmpty(parentDir))
+                        Directory.CreateDirectory(parentDir);
+
+                    kv.Key.ExtractToFile(fullDst, true);
+
+                    if (IsTopModBinary(kv.Value))
+                        modFiles++;
+                    else
+                        extraFiles++;
+                }
+            }
+
+            return (modFiles + extraFiles) > 0;
         }
 
         private void AddModDialog()
         {
             using (var dlg = new OpenFileDialog
             {
-                Title = "Selecione um mod (.asi, .dll ou .zip)",
-                Filter = "Mods (*.asi;*.dll;*.zip)|*.asi;*.dll;*.zip|Todos os arquivos (*.*)|*.*",
+                Title = "Selecione um mod (.asi, .dll ou .zip completo)",
+                Filter = "Mods (*.asi;*.dll;*.zip)|*.asi;*.dll;*.zip|Configs (*.ini;*.toml;*.json)|*.ini;*.toml;*.json|Todos os arquivos (*.*)|*.*",
                 Multiselect = true
             })
             {
                 if (dlg.ShowDialog() != DialogResult.OK) return;
                 string targetDir = GetPrimaryModsDir();
                 Directory.CreateDirectory(targetDir);
-                int added = 0;
+                int totalMods = 0;
+                int totalExtras = 0;
 
                 foreach (var src in dlg.FileNames)
                 {
@@ -1531,32 +1736,39 @@ namespace BrejalVILauncher
                     {
                         if (src.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
                         {
-                            using (var zip = ZipFile.OpenRead(src))
+                            int zipMods, zipExtras;
+                            if (ExtractModZip(src, targetDir, out zipMods, out zipExtras))
                             {
-                                foreach (var entry in zip.Entries)
-                                {
-                                    string el = entry.Name.ToLowerInvariant();
-                                    if (!el.EndsWith(".asi") && !el.EndsWith(".dll")) continue;
-                                    string dst = Path.Combine(targetDir, entry.Name);
-                                    entry.ExtractToFile(dst, true);
-                                    added++;
-                                }
+                                totalMods += zipMods;
+                                totalExtras += zipExtras;
                             }
                         }
                         else
                         {
-                            string dst = Path.Combine(targetDir, Path.GetFileName(src));
+                            string fileName = Path.GetFileName(src);
+                            string dst = Path.Combine(targetDir, fileName);
                             File.Copy(src, dst, true);
-                            added++;
+                            string lower = fileName.ToLowerInvariant();
+                            if (lower.EndsWith(".asi") || lower.EndsWith(".dll"))
+                                totalMods++;
+                            else
+                                totalExtras++;
                         }
                     }
                     catch (Exception ex)
                     {
-                        MessageBox.Show("Erro ao adicionar " + Path.GetFileName(src) + ":\n" + ex.Message, "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        MessageBox.Show("Erro ao adicionar " + Path.GetFileName(src) + ":\n" + ex.Message, "BrejalVI Beta 0.7.2", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     }
                 }
                 RefreshModsList();
-                _lblFooter.Text = string.Format("{0} arquivo(s) de mod adicionado(s) em {1}.", added, targetDir);
+                if (totalMods > 0 && totalExtras > 0)
+                    _lblFooter.Text = string.Format("{0} mod(s) e {1} arquivo(s) de dados/config instalados em mods\\.", totalMods, totalExtras);
+                else if (totalMods > 0)
+                    _lblFooter.Text = string.Format("{0} mod(s) instalado(s) em mods\\.", totalMods);
+                else if (totalExtras > 0)
+                    _lblFooter.Text = string.Format("{0} arquivo(s) copiado(s) para mods\\.", totalExtras);
+                else
+                    _lblFooter.Text = "Nenhum arquivo de mod foi instalado.";
             }
         }
 
@@ -1576,7 +1788,7 @@ namespace BrejalVILauncher
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Não foi possível alternar o mod:\n" + ex.Message, "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("Não foi possível alternar o mod:\n" + ex.Message, "BrejalVI Beta 0.7.2", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
@@ -1585,15 +1797,51 @@ namespace BrejalVILauncher
             if (_lvMods.SelectedItems.Count == 0) return;
             string path = _lvMods.SelectedItems[0].Tag as string;
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
-            if (MessageBox.Show("Remover o mod:\n" + Path.GetFileName(path) + "?", "BrejalVI Beta 0.7.1", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            string fname = Path.GetFileName(path);
+            if (MessageBox.Show("Remover o mod:\n" + fname + "?", "BrejalVI Beta 0.7.2", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             try
             {
+                string parentDir = Path.GetDirectoryName(path);
                 File.Delete(path);
+
+                // Se existir subpasta de dados com o mesmo nome do mod (ex: Kerosene\ ou vise\), oferece remover também
+                string baseName = fname.EndsWith(".off", StringComparison.OrdinalIgnoreCase)
+                    ? fname.Substring(0, fname.Length - 4)
+                    : fname;
+                if (!string.IsNullOrEmpty(parentDir))
+                {
+                    if (string.Equals(baseName, "vise_core.dll", StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(Path.GetFileName(parentDir), "vise", StringComparison.OrdinalIgnoreCase) &&
+                        Directory.Exists(parentDir))
+                    {
+                        if (MessageBox.Show(
+                            "Deseja também remover a pasta de dados/scripts do VISE?\n" + parentDir,
+                            "BrejalVI Beta 0.7.2", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                        {
+                            Directory.Delete(parentDir, true);
+                        }
+                    }
+                    else
+                    {
+                        string stem = Path.GetFileNameWithoutExtension(baseName);
+                        string dataDir = Path.Combine(parentDir, stem);
+                        if (!string.IsNullOrEmpty(stem) && Directory.Exists(dataDir))
+                        {
+                            if (MessageBox.Show(
+                                "Foi encontrada uma pasta de dados/configs deste mod:\n" + stem + "\\\n\nDeseja removê-la também?",
+                                "BrejalVI Beta 0.7.2", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                            {
+                                Directory.Delete(dataDir, true);
+                            }
+                        }
+                    }
+                }
+
                 RefreshModsList();
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Erro ao remover mod:\n" + ex.Message, "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("Erro ao remover mod:\n" + ex.Message, "BrejalVI Beta 0.7.2", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
@@ -1977,7 +2225,7 @@ namespace BrejalVILauncher
         private static void OpenUrl(string url)
         {
             try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
-            catch (Exception ex) { MessageBox.Show("Erro ao abrir link:\n" + ex.Message, "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+            catch (Exception ex) { MessageBox.Show("Erro ao abrir link:\n" + ex.Message, "BrejalVI Beta 0.7.2", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         }
 
         private void BuildToolsPage()
@@ -2075,12 +2323,12 @@ namespace BrejalVILauncher
             {
                 MessageBox.Show(
                     string.Format("Listas enxugadas com sucesso!\n{0} arquivo(s) limpo(s) ({1:N0} entradas removidas).\nBackup salvo como .bak.\n\nOs shaders e o cache dstorage permanecem intactos!", trimmed, linesCleared),
-                    "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    "BrejalVI Beta 0.7.2", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 _lblFooter.Text = string.Format("Pipelines enxugados ({0:N0} entradas liberadas)!", linesCleared);
             }
             else
             {
-                MessageBox.Show("As listas de pipelines já estão limpas!", "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("As listas de pipelines já estão limpas!", "BrejalVI Beta 0.7.2", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
         }
 
@@ -2470,7 +2718,7 @@ namespace BrejalVILauncher
             var gameDir = _txtGameDir.Text.Trim();
             if (string.IsNullOrEmpty(gameDir) || !File.Exists(Path.Combine(gameDir, "game_scarlett_master.exe")))
             {
-                MessageBox.Show("Selecione a pasta do jogo (onde está game_scarlett_master.exe) usando o botão 'Procurar'.", "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("Selecione a pasta do jogo (onde está game_scarlett_master.exe) usando o botão 'Procurar'.", "BrejalVI Beta 0.7.2", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             SaveSettings();
@@ -2644,18 +2892,18 @@ namespace BrejalVILauncher
             {
                 if (!File.Exists(makerExe))
                 {
-                    MessageBox.Show("bin\\native\\clancy-native.exe não encontrado.\n\nBaixe o pacote Full ou Update novamente em Releases.", "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show("bin\\native\\clancy-native.exe não encontrado.\n\nBaixe o pacote Full ou Update novamente em Releases.", "BrejalVI Beta 0.7.2", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return;
                 }
                 string gameExeSrc = Path.Combine(gameDir, "game_scarlett_master.exe");
                 if (!File.Exists(gameExeSrc))
                 {
-                    MessageBox.Show("game_scarlett_master.exe não encontrado em:\n" + gameDir + "\n\nUse o botão 'Procurar' na aba Início e selecione a pasta correta do jogo.", "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show("game_scarlett_master.exe não encontrado em:\n" + gameDir + "\n\nUse o botão 'Procurar' na aba Início e selecione a pasta correta do jogo.", "BrejalVI Beta 0.7.2", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
                 if (Process.GetProcessesByName("clancy-game").Length > 0)
                 {
-                    MessageBox.Show("O jogo (clancy-game.exe) ainda está aberto em segundo plano.\n\nFeche o jogo antes de atualizar o Motor Nativo.", "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show("O jogo (clancy-game.exe) ainda está aberto em segundo plano.\n\nFeche o jogo antes de atualizar o Motor Nativo.", "BrejalVI Beta 0.7.2", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
 
@@ -2692,7 +2940,7 @@ namespace BrejalVILauncher
                         "Arquivo obrigatório ausente: bin\\D3D12\\D3D12Core.dll\n\n" +
                         "Sem ele o Motor Nativo encerra com código 3.\n" +
                         "Extraia o pacote BrejalVI-Beta-v0.7.1-full.zip (ou v0.7.1-update.zip) mantendo todas as pastas intactas.",
-                        "BrejalVI Beta 0.7.1",
+                        "BrejalVI Beta 0.7.2",
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Error);
                     return;
@@ -2714,7 +2962,7 @@ namespace BrejalVILauncher
                     string msg = !File.Exists(gameExe)
                         ? "Primeira vez no Motor Nativo!\n\nO BrejalVI vai montar os arquivos do jogo em bin\\native\\ (5–15 min uma única vez). Acompanhe o progresso no rodapé."
                         : string.Format("Atualização do Motor Nativo para v{0}!\n\nO BrejalVI vai atualizar os arquivos do motor em bin\\native\\ (reaproveitando o que não mudou). Acompanhe o progresso no rodapé.", engineVer);
-                    MessageBox.Show(msg, "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    MessageBox.Show(msg, "BrejalVI Beta 0.7.2", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 }
                 string setupLogPath = Path.Combine(logsDir, needsSetup ? "native-setup.log" : "native-compile.log");
                 var prepPsi = new ProcessStartInfo(makerExe, nativeCmd)
@@ -2810,12 +3058,12 @@ namespace BrejalVILauncher
                             if (launchErr != null)
                             {
                                 _lblFooter.Text = "Erro ao iniciar preparo do Motor Nativo.";
-                                MessageBox.Show("Erro ao iniciar preparo do Motor Nativo:\n" + launchErr, "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                                MessageBox.Show("Erro ao iniciar preparo do Motor Nativo:\n" + launchErr, "BrejalVI Beta 0.7.2", MessageBoxButtons.OK, MessageBoxIcon.Error);
                             }
                             else if (code == 0)
                             {
                                 _lblFooter.Text = string.Format("Motor Nativo v{0} pronto! Clique em JOGAR.", engineVer);
-                                MessageBox.Show(string.Format("Motor Nativo v{0} atualizado e pronto!\n\nAgora clique em '▶ JOGAR'.", engineVer), "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                                MessageBox.Show(string.Format("Motor Nativo v{0} atualizado e pronto!\n\nAgora clique em '▶ JOGAR'.", engineVer), "BrejalVI Beta 0.7.2", MessageBoxButtons.OK, MessageBoxIcon.Information);
                             }
                             else
                             {
@@ -2823,7 +3071,7 @@ namespace BrejalVILauncher
                                 _lblFooter.Text = string.Format("Preparo encerrado (código {0}) — veja o aviso.", code);
                                 MessageBox.Show(
                                     string.Format("O preparo do Motor Nativo falhou (código {0}).\n\nMotivo:\n{1}\n\nLog salvo em:\n{2}", code, detail, setupLogPath),
-                                    "BrejalVI Beta 0.7.1",
+                                    "BrejalVI Beta 0.7.2",
                                     MessageBoxButtons.OK,
                                     MessageBoxIcon.Error);
                             }
@@ -2993,7 +3241,7 @@ namespace BrejalVILauncher
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Erro ao iniciar Motor Nativo:\n" + ex.Message, "BrejalVI Beta 0.7.1", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("Erro ao iniciar Motor Nativo:\n" + ex.Message, "BrejalVI Beta 0.7.2", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
