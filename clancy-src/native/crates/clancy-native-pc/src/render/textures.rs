@@ -653,7 +653,7 @@ impl Textures {
 
     /// Allocates a GPU-visible system-RAM stand-in texture with the same shape and format as `t`.
     pub(super) fn stand_beside(&self, t: &Tex) -> Result<Tex, String> {
-        if !super::limit::ordinary_has(t.bytes) {
+        if !super::limit::ordinary_has_for_sleep(t.bytes) {
             return Err("the PC has no memory to spare".into());
         }
         let list: Vec<DXGI_FORMAT> = t.casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();

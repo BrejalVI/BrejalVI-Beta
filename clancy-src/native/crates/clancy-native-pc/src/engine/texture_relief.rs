@@ -13,11 +13,16 @@ use std::time::{Duration, Instant};
 
 /// So many steps lead to things counting as twice as far away. (Each of the engine's levels is about that.)
 const STEPS: u32 = 4;
-/// Seconds the card is over its memory before the next step: ignore brief streaming spikes.
-const WAITS: u32 = 6;
-/// So much has to be left, for so many seconds, before a step is taken back (tuned for 8 GB cards so distant textures recover cleanly).
-const ROOM: i64 = 320 << 20;
-const RESTS: u32 = 25;
+/// Only treat the card as genuinely tight once VRAM goes 256 MiB past `limit::left`'s 10% line
+/// (still leaving ~450 MiB of real VRAM headroom on an 8 GB card, avoiding false blur on load spikes).
+const OVER_AT: i64 = -(256 << 20);
+/// Seconds the card stays over `OVER_AT` before the next step: ignore brief streaming spikes.
+const WAITS: u32 = 10;
+/// So much has to be left above `limit::left`, for so many seconds, before a step is taken back
+/// (~710 MiB real free on an 8 GB card, keeping a 256 MiB hysteresis band below `OVER_AT` so
+/// textures snap back to sharp in ~10-20s once VRAM settles instead of lingering blurry).
+const ROOM: i64 = 0;
+const RESTS: u32 = 10;
 
 /// What every squared distance is multiplied by.
 static FARTHER: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
@@ -41,7 +46,7 @@ impl Relief {
 
     /// A second has passed. `left`: what the card has before it is near its limit (below nought: what is over); `least`: nothing else gives any back.
     fn second(&mut self, left: Option<i64>, least: bool) -> u32 {
-        let (over, calm) = left.map_or((false, false), |left| (left < 0 && least, left >= ROOM));
+        let (over, calm) = left.map_or((false, false), |left| (left < OVER_AT && least, left >= ROOM));
         self.over = if over { self.over + 1 } else { 0 };
         self.calm = if calm { self.calm + 1 } else { 0 };
         if self.over >= WAITS {
@@ -99,10 +104,11 @@ mod tests {
     fn textures_get_coarser_step_by_step_while_the_card_is_over_its_memory() {
         let mut r = Relief::NEW;
         let mut after = |seconds: u32, left: Option<i64>, least: bool| (0..seconds).map(|_| r.second(left, least)).last();
-        assert_eq!(after(20, Some(-1), false), Some(0), "the budgets go first");
-        assert_eq!((after(WAITS - 1, Some(-1), true), after(1, Some(-1), true)), (Some(0), Some(1)));
-        assert_eq!((after(3 * WAITS, Some(-1), true), after(99, Some(-1), true)), (Some(STEPS), Some(STEPS)));
-        // It stays while there is little room, or nobody knows, and comes back slowly.
+        assert_eq!(after(20, Some(OVER_AT - 1), false), Some(0), "the budgets go first");
+        assert_eq!(after(20, Some(OVER_AT), true), Some(0), "mild dips inside headroom do not blur");
+        assert_eq!((after(WAITS - 1, Some(OVER_AT - 1), true), after(1, Some(OVER_AT - 1), true)), (Some(0), Some(1)));
+        assert_eq!((after(3 * WAITS, Some(OVER_AT - 1), true), after(99, Some(OVER_AT - 1), true)), (Some(STEPS), Some(STEPS)));
+        // It stays while there is little room, or nobody knows, and comes back cleanly once roomy.
         assert_eq!((after(500, Some(ROOM - 1), true), after(500, None, true)), (Some(STEPS), Some(STEPS)));
         assert_eq!((after(RESTS, Some(ROOM), true), after(RESTS - 1, Some(ROOM), true)), (Some(STEPS - 1), Some(STEPS - 1)));
         assert_eq!(after(1 + 9 * RESTS, Some(ROOM), true), Some(0));
@@ -112,8 +118,8 @@ mod tests {
     fn a_peak_of_a_second_changes_nothing() {
         let mut r = Relief::NEW;
         for _ in 0..100 {
-            (0..WAITS - 1).for_each(|_| assert_eq!(r.second(Some(-1), true), 0));
-            r.second(Some(0), true);
+            (0..WAITS - 1).for_each(|_| assert_eq!(r.second(Some(OVER_AT - 1), true), 0));
+            r.second(Some(OVER_AT), true);
         }
     }
 

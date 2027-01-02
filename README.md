@@ -1,6 +1,6 @@
-# BrejalVI Beta 0.7.2
+# BrejalVI Beta 0.7.3
 
-**BrejalVI Beta 0.7.2** é um fork experimental de camada de compatibilidade para **Windows / D3D12** baseado em **`ka1qux/clancy-larp v3.1.18` (`Motor Nativo` e `Modo Normal`)** (`11a2ac68`, licença **GPL-3.0-or-later**), otimizado especialmente para **GPUs AMD de 8 GB VRAM e PCs com 16 GB RAM**, com foco em **alta fluidez (`64–72 FPS` com `Intel XeSS FG 2x + XeLL`)**, **resolução interna `0.72x` (`1384×776`) em `FSR 4.1.2 INT8`**, **nitidez reforçada (`Clarity` + `LOD Bias Auto suave`)** e **0 crashes em sessões longas**.
+**BrejalVI Beta 0.7.3** é um fork experimental de camada de compatibilidade para **Windows / D3D12** baseado em **`ka1qux/clancy-larp v3.1.18` (`Motor Nativo` e `Modo Normal`)** (`11a2ac68`, licença **GPL-3.0-or-later**), otimizado especialmente para **GPUs AMD de 8 GB VRAM e PCs com 16 GB RAM**, com foco em **alta fluidez (`~73 FPS` média com `Intel XeSS FG 2x + XeLL`)**, **resolução interna `0.72x` (`1384×776`) em `FSR 4.1.2 INT8`**, **Pack Series X Leve**, **verificador real de compatibilidade de mods (PE x64 + dependências + log)** e **0 avisos falsos de VRAM cheia / 0 crashes em sessões longas**.
 
 > **Aviso legal:** este repositório e suas *Releases* **não contêm** arquivos do jogo (`game_scarlett_master.exe`, `clancy-game.exe`, `render.pack`), saves, caches de shader nem DLLs proprietárias de terceiros. Cada usuário gera os arquivos nativos localmente a partir da sua própria cópia legal do jogo.
 
@@ -8,57 +8,50 @@
 
 ## Como baixar (Update ou Full)
 
-Acesse [**Releases → `v0.7.2-beta`**](https://github.com/BrejalVI/BrejalVI-Beta/releases/latest):
+Acesse [**Releases → `v0.7.3-beta`**](https://github.com/BrejalVI/BrejalVI-Beta/releases/latest):
 
-- **Já tem a `v0.7.1-beta`, `v0.7-beta`, `v0.6-beta` ou anterior?**
-  Baixe **`BrejalVI-Beta-v0.7.2-update.zip`**, extraia dentro da sua pasta antiga e clique em **Substituir os arquivos no destino**. *(Inclui `bin\D3D12\` para evitar erro código 3 em upgrades antigos e preserva seus saves em `data\` / `run-data\`, seus mods em `mods\`, seu `launcher-settings.ini` e suas DLLs de FSR/XeSS/DLSS!)*
-  - *Dica ao atualizar:* abra o launcher, vá em **Gráficos** e clique em **`8 GB Campeão`** para aplicar o novo perfil **`v0.7`** (`FSR 4 0.72x INT8` + `XeSS FG 2x` + `Clarity 0.2` + `Reflexos Medium`). Na 1ª execução na `v3.1.18`, o preparo nativo atualiza os novos shaders leves da RX 7000 automaticamente.
+- **Já tem a `v0.7.2-beta`, `v0.7.1-beta`, `v0.7-beta` ou anterior?**
+  Baixe **`BrejalVI-Beta-v0.7.3-update.zip`**, extraia dentro da sua pasta antiga e clique em **Substituir os arquivos no destino**. *(Inclui `bin\D3D12\` e preserva seus saves em `data\` / `run-data\`, seus mods em `mods\`, seu `launcher-settings.ini` e suas DLLs de FSR/XeSS/DLSS!)*
+  - *Dica ao atualizar:* abra o launcher, vá em **Gráficos** e clique em **`8 GB Campeão`** para aplicar o novo perfil **`v0.7.3`** (`FSR 4 0.72x INT8` + `XeSS FG 2x` + `Pack Series X Leve`).
 - **Primeira instalação?**
-  Baixe **`BrejalVI-Beta-v0.7.2-full.zip`**, extraia em uma pasta simples e abra **`BrejalVI-Launcher.exe`**.
+  Baixe **`BrejalVI-Beta-v0.7.3-full.zip`**, extraia em uma pasta simples e abra **`BrejalVI-Launcher.exe`**.
 
 ---
 
-## Novidades da Beta 0.7
+## Novidades da Beta 0.7.3
 
-### 1. Base atualizada de `v3.1.11` → `ka1qux/clancy-larp v3.1.18` (`11a2ac68`, `lto = "thin"`)
-Salto de **7 versões upstream** com foco direto em **AMD RX 6000/7000 (8 GB) e PCs com 16 GB RAM**:
-- **Compactação de estruturas RT (`v3.1.12`, `rays_packed`):** reduz drasticamente a VRAM ocupada pelas estruturas de Ray Tracing (até **`-1,26 GB`** economizados em sessão real!).
-- **Correções específicas para RX 7000 (`v3.1.13` / `v3.1.17` / `v3.1.18`):** para de descartar pixels em shaders interrompidos, **shaders mais leves em RX 6000/7000** e **fios de energia 100% inteiros na RX 7000**.
-- **Estabilidade de FPS em VRAM cheia (`v3.1.14` / `v3.1.15`):** placas Radeon mantêm o FPS estável quando a memória aperta.
-- **Menos micro-stutters em `16 GB` de RAM (`v3.1.16`).**
-- **Correções de estabilidade e qualidade (`v3.1.18`):** fim da luz piscando em prateleiras/lojas (`drawn_beside.rs`), **`3` crashes a menos** (`wheel_contacts.rs` / `title_faults.rs`), feedback de gatilhos e limite de FPS em segundo plano.
+### 1. Novos patches Rust na `clancy_native.dll` (gestão real de VRAM para 8 GB / 16 GB RAM)
+- **Reciclagem destravada de *render targets* ociosos em PCs de 16 GB RAM (`render/limit.rs` + `render/textures.rs`):**
+  - Adicionado `ordinary_has_for_sleep(bytes)` com reserva de **1 GiB de RAM física + 2 GiB de commit** para `asleep.rs` (antes exigia 2 GiB de RAM física livre, bloqueando a limpeza **136×** por sessão em PCs de 16 GB).
+  - Em teste real de 22 min, reduziu bloqueios de **`136 → 0`** e reciclou **`1.260 MiB`** de alvos antigos da VRAM com **`0 MiB` de eviction do Windows (`p50`/`p95`)**!
+- **Fim do borramento preso e do aviso falso `"A placa de vídeo está cheia"` (`engine/texture_relief.rs`):**
+  - Calibrado para 8 GB: só atua quando a VRAM realmente aperta (`OVER_AT = -256 MiB`, `< ~450 MiB` livres reais por `WAITS = 10 s`), ignorando picos curtos de carregamento.
+  - Recuperação rápida assim que a VRAM volta ao normal (`ROOM = 0`, `≥ ~710 MiB` livres por `RESTS = 10 s`, mantendo 256 MiB de histerese anti-oscilação) — **0 avisos vermelhos de VRAM cheia** em 22 min de jogo!
+- Mantidos todos os patches da `v0.7` sobre **`ka1qux/clancy-larp v3.1.18`** (`11a2ac68`, `lto = "thin"`): escala customizada `0.72x` (`1384×776`), compactação RT (`rays_packed`), fios inteiros e shaders leves na RX 7000, `CLANCY_HOST_CACHE=512`, `CLANCY_SERIES_S_POOL=0`, `CLANCY_NATIVE_RENDER_GPU_UPLOAD=0` e `CLANCY_STREAM_BUDGET_MB=2200`.
 
-### 2. Novos patches BrejalVI em código Rust (nitidez + gestão de VRAM para 8 GB)
-- **Escala intermediária customizada no upscaler (`settings/mod.rs`):** `CLANCY_UPSCALER_SCALE` e `upscaler_mode` agora aceitam qualquer fator entre `0.333` e `1.0` — habilitando **`0.72x` (`1384×776`)**, que entrega **`+17%` mais pixels reais** que `Quality` (`0.667x`) sem o estouro de VRAM do `Ultra Quality` (`0.77x`).
-- **Recuperação preventiva de *render targets* ociosos (`card.rs` + `asleep.rs`):** em placas de 8 GB, começa a mover alvos mortos da VRAM para RAM quando sobra `< 1 GiB` (`card::tight()`, varredura `QUIET = 120`), antes de encostar no teto.
-- **Recuperação mais rápida das texturas distantes (`texture_relief.rs`):** ignora picos rápidos de carregamento (`WAITS = 6 s`) e recupera a nitidez das texturas ao longe bem mais rápido quando a VRAM folga (`ROOM = 320 MiB`, `RESTS = 25 s`).
-- Mantido **`CLANCY_HOST_CACHE=512`** (`rows.rs`), **`CLANCY_SERIES_S_POOL=0`**, **`CLANCY_NATIVE_RENDER_GPU_UPLOAD=0`** e **`CLANCY_STREAM_BUDGET_MB=2200`**.
+### 2. Perfil **`8 GB Campeão`** com **Pack Series X Leve** (qualidade de Series X no orçamento de memória do Series S)
+- Mantém o esqueleto de memória seguro do **`Series S`** (`stream_mb = 2200`, `host_cache = 512`), elevando seletivamente os efeitos visuais de alto impacto e baixo custo de VRAM do **Series X**:
+  - `lighting_quality = high`, `subsurface_scatter_quality = high`, `pom_quality = high`, `alpha_transmission = high`, `decal_quality = high`
+  - `directional_shadow_quality = high`, `shadow_soft_shadows = high`, `shadow_alpha_shadow_quality = medium`, `ssro_sample_count = 2`
+  - `tree_quality = medium`, `object_detail_distance = 1`, `reflection_quality = medium`, `volumetrics_quality = default` *(elimina blocos de neblina em interiores)*
+  - `water_lighting_quality = high`, `water_surface_wave_sim_quality = high`, `map_msaa = on`
+  - `upscaler_sharpening = 0.9`, `color_clarity = 0.2`, `color_contrast = 1.1`, `color_saturation = 1.1`, `motion_blur = off` *(valores válidos em passos de `0.1`, sem avisos ignorados no log)*
+- Limpeza do aviso de `upscaler_mode = 0.72` no `settings.ini` (`upscaler_mode = quality` no INI enquanto `CLANCY_UPSCALER_SCALE=0.72` aplica `1384×776` limpo).
 
-### 3. Melhoria visual sem perder fluidez (perfil **`8 GB Campeão`** v0.7)
-- **`FSR 4.1.2 INT8` em `0.72x` (`1384×776`)** + **`Intel XeSS FG 2x + XeLL`** (`frame_rate = 60`, sem recorte branco sob carros).
-- **Filtro nativo de pós-processamento (`< 0,2 ms`, `0 MB` VRAM):** `color_clarity = 0.2`, `color_contrast = 1.05`, `color_saturation = 1.05` (mais relevo e profundidade em asfalto, paredes, vegetação e rostos, aplicado também nos quadros gerados!).
-- **`reflection_quality = medium`** + **`mip_bias = auto-soft`** + **`water_filter = 1`** combinados ao streaming leve para 8 GB / 16 GB (`texture_distance_all = 0.75`, `object_detail_distance = 0.75`, `draw_distance = 90%`, `car_detail_distance = 75%`, `crowd/traffic = 50%`, `mirror/GI/volumetrics/deepsurface/bvh = low`).
+### 3. `BrejalVI-Launcher.exe` Beta 0.7.3 (Verificador de Compatibilidade de Mods + `Modo Boost` com `slu.exe quit`)
+- **Verificador real de Compatibilidade de Mods na aba `Mods`:**
+  - Nova coluna **`Compatibilidade (Motor)`**, botão **`Verificar Mods`** com relatório completo e alerta automático ao instalar novos mods.
+  - Inspeciona cabeçalhos PE reais (**x64 vs 32-bit vs arquivo corrompido**) e tabelas de **Imports / Delay-Load Imports** (detecta dependência de `ViceHook.dll`, VC++ x64, DLLs ausentes, proxies gráficos como `dxgi.dll`/`version.dll` na pasta errada, `vise_core.dll` solto fora de `mods\vise\`, subpastas ausentes e duplicatas sombreadas).
+  - Lê `logs\native.log` / `logs\play.log` da última execução e exibe o status real de carregamento (`mod loaded`, `mod left to its plugin host`, `Erro 126`, etc.).
+- **Correção definitiva do `Seelen UI` no `Modo Boost`:**
+  - Agora encerra o **Seelen UI** via comando oficial **`slu.exe quit`** (em vez de `taskkill /F`, que fazia o serviço `slu-service.exe` reabrir o Seelen 1 segundo depois!), liberando de fato **`~1 GB` de VRAM (`msedgewebview2` + DWM)** e **`~1,5 GB` de RAM** durante toda a partida, e reabre o Seelen UI automaticamente ao fechar o jogo.
+- Mantém o **instalador inteligente de `.zip` completos** (`v0.7.2`), correção do **erro código `3`** ao atualizar o Motor Nativo (`v0.7.1`) e botão **"Faça sua doação"** (`https://tipa.ai/BrejalVI`).
 
 ### 4. Resultados reais validados (`RX 7600 8 GB / Ryzen 7 3800X / 16 GB RAM`)
-| Teste | Resolução interna | FPS mostrados (`XeSS FG 2x`) | GPU / frame | VRAM média | Estabilidade |
+| Teste | Resolução interna | FPS mostrados (`XeSS FG 2x`) | GPU / frame | VRAM média / Orçamento | Eviction / Avisos |
 | --- | --- | ---: | ---: | ---: | --- |
+| **Beta 0.7.3 (`22 min`, `49.998` frames, Pack Series X Leve)** | `0.72x` (`1384×776`) | **`73,2` média (`p50 = 74`, `p95 = 88`, máx `94`)** | **`27,4 ms`** *(CPU `10–12 ms`)* | **`6.339 / 7.106 MiB`** | **`0 MiB` (`p95`) • `0` avisos VRAM • `0` crashes** |
 | **Sessão longa `1h29m` (`v3.1.17`)** | `0.72x` (`1384×776`) | **`70,8` média (`p50 = 72`, máx `100`)** | `21,5 ms` | `6.460 MiB` | `0` crashes (`206.734` frames) |
-| **Perfil final `v3.1.18` (+ `Clarity 0.2` + `Reflexos Med`)** | `0.72x` (`1384×776`) | **`64,4` média (`p50 = 66`, máx `72`)** | **`25,9 ms`** (`máx 29,0`) | **`5.997 MiB`** (`568/569 MiB` texturas) | `0` crashes / `0` panics |
-
-### 5. `BrejalVI-Launcher.exe` Beta 0.7.2 (Gerenciador de Mods completo + correção do erro código `3`)
-- **Novo Gerenciador de Mods na aba `Mods` (`v0.7.2`):**
-  - **Extração inteligente de `.zip` completos:** ao clicar em **`+ Adicionar Mod`** com um `.zip`, agora extrai também subpastas, `.ini`, `.toml`, `.json`, temas, idiomas e DLLs auxiliares — detectando automaticamente pacotes com pasta `mods/` ou wrapper de release (sem criar `mods\mods\`), preservando `vise\vise_core.dll` e bloqueando caminhos inválidos (*Zip Slip*).
-  - **Pasta unificada `mods\`:** instala e abre a pasta `mods\` na raiz do BrejalVI (lida em 1º lugar no Motor Nativo e no Modo Normal, intacta após updates em `bin\`).
-  - **Listagem unificada das 4 pastas oficiais:** mostra mods de `mods\`, `bin\mods\`, `bin\native\mods\` e `AppData\clancy\mods\`, incluindo **`vise\vise_core.dll`**.
-  - **Duplo clique** ativa/desativa o mod rapidamente; ao **Remover**, pergunta também se deseja apagar a pasta de dados homônima (ex.: `Kerosene\`, `vicex\`, `vise\`).
-- **Correção definitiva do erro código `3` ao atualizar o Motor Nativo:**
-  - `bin\D3D12\D3D12Core.dll` agora acompanha **tanto o `full.zip` quanto o `update.zip`** e o launcher também copia automaticamente de pastas antigas (`D3D12\`, `bin\native\D3D12\`, `<jogo>\clancy\bin\D3D12\`).
-  - Limpa automaticamente `prepare-stop` órfão, passa `compile ... alone` + `CLANCY_LOG_FILE`, exibe o **progresso em `%` ao vivo** no rodapé, grava `logs\native-setup.log` e mostra uma janela clara em português com o motivo exato se houver qualquer impedimento (`< 3 GB` livres em disco, pasta errada, jogo aberto em segundo plano, etc.).
-- Atualizado para **`Motor Nativo v3.1.18`** (e `brejalvi.exe` Modo Normal também compilado na `v3.1.18`).
-- Nova opção **`FSR 4 — Quality+ (0.72x / 1376×784)`** na aba **Gráficos** e novo perfil **`8 GB Campeão`** embutido.
-- **`Modo Boost` ampliado:** agora encerra e reabre automaticamente também o **`Seelen UI`** (`seelen-ui.exe` + processos filhos `msedgewebview2`, liberando até **`~980 MB`** de VRAM!), além de navegadores, Discord, Spotify, Epic, OBS, Steam (`-shutdown`) e janela do Adrenalin.
-- Botão **"Faça sua doação"** na aba **Início** para apoiar o trabalho de otimização: https://tipa.ai/BrejalVI
-- **`0` vazamentos de caminhos locais** em todos os binários e código-fonte.
 
 ---
 
@@ -74,11 +67,11 @@ Salto de **7 versões upstream** com foco direto em **AMD RX 6000/7000 (8 GB) e 
 
 ## Passo a passo para instalar e jogar (Full)
 
-1. Baixe **`BrejalVI-Beta-v0.7.2-full.zip`** em [**Releases**](https://github.com/BrejalVI/BrejalVI-Beta/releases/latest) e extraia (ex.: `C:\Jogos\BrejalVI-Beta-0.7.2`).
+1. Baixe **`BrejalVI-Beta-v0.7.3-full.zip`** em [**Releases**](https://github.com/BrejalVI/BrejalVI-Beta/releases/latest) e extraia (ex.: `C:\Jogos\BrejalVI-Beta-0.7.3`).
 2. Abra **`BrejalVI-Launcher.exe`**.
 3. Clique em **Procurar** e aponte para a pasta que contém **`game_scarlett_master.exe`**.
 4. Na aba **Update**, clique em **`Baixar FSR / XeSS / DLSS`** *(1 clique — download oficial verificado com SHA-256)*.
-5. Na aba **Gráficos**, confira **`Motor: Nativo v3.1.18`**, **`Series S`**, **`FSR 4 — Quality+ (0.72x)`**, **`Intel XeSS FG 2x + XeLL`**, **`FPS 60`**, **`AF 16x`**, **`VRAM 6800` (automático)**, **`Stream 2200`**, **`Cache 512 MB`**, **`Modo Boost` marcado** e **`HDR` / `Anti-Lag 2` desmarcados** *(ou clique no botão **`8 GB Campeão`**)*.
+5. Na aba **Gráficos**, clique em **`8 GB Campeão`** *(aplica `Motor Nativo v3.1.18`, `Series S`, `FSR 4 — Quality+ (0.72x)`, `Intel XeSS FG 2x + XeLL`, `FPS 60`, `AF 16x`, `Stream 2200`, `Cache 512 MB`, `Modo Boost` marcado e `Pack Series X Leve`)*.
 6. Na aba **Início**, clique em **`▶ JOGAR`**!
    - *Na 1ª vez no Motor Nativo (ou ao atualizar de versões anteriores para `v3.1.18`), o `clancy-native.exe` prepara/atualiza os arquivos nativos localmente. Depois abre em segundos!*
 
@@ -86,14 +79,15 @@ Salto de **7 versões upstream** com foco direto em **AMD RX 6000/7000 (8 GB) e 
 
 ---
 
-## Configurações recomendadas na BIOS (Resizable BAR / SAM)
+## Configurações recomendadas na BIOS (XMP + Resizable BAR / SAM)
 
 > **Antes:** pressione `Win+R` → `msinfo32` e confira se **`Modo da BIOS`** está em **`UEFI`** (disco em **GPT**).
 
-1. **`Above 4G Decoding`** → **`Enabled`**
-2. **`CSM Support`** → **`Disabled`**
-3. **`Re-Size BAR Support` / `Smart Access Memory`** → **`Enabled`** *(em placas **Gigabyte**, deixe **`Auto`**)*
-4. Salve com **`F10`**.
+1. **Memória RAM (`XMP` / `DOCP` / `EXPO`)** → **`Profile 1`** *(ex.: 3200 MT/s — evita rodar travado em 2666 MT/s e melhora bastante os 1% lows e streaming em CPUs Ryzen)*
+2. **`Above 4G Decoding`** → **`Enabled`**
+3. **`CSM Support`** → **`Disabled`**
+4. **`Re-Size BAR Support` / `Smart Access Memory`** → **`Enabled`** *(em placas **Gigabyte**, deixe **`Auto`**)*
+5. Salve com **`F10`**.
 
 ## Apoie o projeto
 

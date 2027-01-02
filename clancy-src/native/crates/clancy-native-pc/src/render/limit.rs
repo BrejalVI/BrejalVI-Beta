@@ -17,6 +17,9 @@ static BESIDE: AtomicBool = AtomicBool::new(false);
 const FREE: u64 = 512 << 20;
 /// So much of the PC's memory, and of what Windows can promise of it, is left to others.
 const OTHERS: u64 = 2 << 30;
+/// Lower physical RAM reserve for evicting dead render targets (`asleep.rs`) on 16 GB RAM PCs
+/// while still keeping >= 2 GiB of Windows commit headroom (`OTHERS`).
+const OTHERS_SLEEP: u64 = 1 << 30;
 
 /// The game is to stay under so many MiB of the card's memory; none: under what Windows gives it. Counts at once.
 pub(crate) fn set_most(mib: Option<u64>) {
@@ -170,6 +173,24 @@ pub(super) fn ordinary_has(bytes: u64) -> bool {
     said.is_some_and(|all| all.ullAvailPhys.min(all.ullAvailPageFile) >= bytes + OTHERS)
 }
 
+fn sleep_memory_ok(avail_phys: u64, avail_page: u64, bytes: u64) -> bool {
+    avail_phys >= bytes + OTHERS_SLEEP && avail_page >= bytes + OTHERS
+}
+
+/// Whether the PC has room to park a dead render target (`asleep.rs`) in L0 system memory.
+/// On 16 GB RAM PCs, Windows routinely keeps 1.5–1.9 GiB of physical RAM free while holding
+/// plenty of commit headroom, which blocked `ordinary_has` (`2 GiB`) and trapped 300+ MiB of
+/// dead render targets on 8 GB GPUs.
+pub(super) fn ordinary_has_for_sleep(bytes: u64) -> bool {
+    // SAFETY: a plain question with a structure that says how large it is.
+    let said = unsafe {
+        let mut all: MEMORYSTATUSEX = std::mem::zeroed();
+        all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        (GlobalMemoryStatusEx(&mut all) != 0).then_some(all)
+    };
+    said.is_some_and(|all| sleep_memory_ok(all.ullAvailPhys, all.ullAvailPageFile, bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,5 +243,16 @@ mod tests {
         assert_eq!(left([4 * GIB, 10 * GIB]), 5 * GIB as i64);
         assert_eq!(left([4 * GIB, 4 * GIB]), -(FREE as i64));
         assert_eq!(left([GIB, 0]), -(GIB as i64));
+    }
+
+    #[test]
+    fn stale_sleep_works_on_16gb_ram_with_commit_headroom() {
+        const MIB: u64 = 1 << 20;
+        // 16 GB PC with 1.6 GiB physical free and 4 GiB commit free can park a 32 MiB dead RT
+        assert!(sleep_memory_ok(1600 * MIB, 4096 * MIB, 32 * MIB));
+        // Still refuses if physical RAM is below 1 GiB + size
+        assert!(!sleep_memory_ok(900 * MIB, 4096 * MIB, 32 * MIB));
+        // Still refuses if Windows commit headroom is below 2 GiB + size
+        assert!(!sleep_memory_ok(1600 * MIB, 1800 * MIB, 32 * MIB));
     }
 }
